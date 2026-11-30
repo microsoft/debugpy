@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from _thread import _local
 import os
+import platform
 import re
 import shutil
+import struct
 import sys
 from typing import Generator
 from _pydev_bundle._pydev_saved_modules import threading
@@ -325,15 +327,18 @@ def _which(command, path=None, cwd=None):
     return None
 
 
-def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool] | None:
+def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool, str] | None:
     """
     :return:
-        A tuple (interpreter, interpreter_args, resolved_path, via_env)
-        if the file at path starts with a shebang pointing at a python
-        interpreter, None otherwise. resolved_path is the path actually
-        read (the script resolved through PATH when path is a bare
-        name). Relative paths are resolved against cwd when it is given
-        (the child process working directory for subprocess launches).
+        A tuple (interpreter, interpreter_args, resolved_path, via_env,
+        program) if the file at path starts with a shebang pointing at a
+        python interpreter, None otherwise. resolved_path is the path
+        actually read (the script resolved through PATH when path is a
+        bare name). Relative paths are resolved against cwd when it is
+        given (the child process working directory for subprocess
+        launches). program is the program named by the shebang itself
+        (the interpreter for a direct shebang, the env program for an
+        env shebang).
     """
     target = path
     if os.path.dirname(os.fsdecode(path)):
@@ -364,6 +369,12 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool]
     except Exception:
         return None
 
+    if len(first_line.rstrip(b"\n")) >= _SHEBANG_WINDOW:
+        # The kernel reads the shebang from a fixed-size buffer
+        # (512 bytes on macOS, 256 elsewhere): a longer first line
+        # cannot be launched as a script at all.
+        return None
+
     if b"\r" in first_line:
         # A carriage return is part of the interpreter name the kernel
         # passes on (i.e.: CRLF scripts fail to launch natively): do
@@ -380,6 +391,7 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool]
 
     parts = line.split(None, 1)
     interpreter = parts[0]
+    program = interpreter
     rest = parts[1] if len(parts) > 1 else ""
     via_env = False
 
@@ -428,37 +440,43 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool]
     if not is_python(interpreter):
         return None
 
-    return interpreter, args, os.fsdecode(target), via_env
+    return interpreter, args, os.fsdecode(target), via_env, program
 
 
 def _get_env_path(env):
     """
     :return:
         The PATH to use for lookups in the child process environment
-        (a dict for execve/spawnve/posix_spawn, a list of "name=value"
+        (a mapping for execve/spawnve/posix_spawn, a list of "name=value"
         entries for fork_exec), or None when the child inherits this
         process's environment.
     """
     if env is None:
         return None
-    if isinstance(env, Mapping):
-        for key in ("PATH", b"PATH"):
-            try:
-                if key in env:
-                    return os.fsdecode(env[key])
-            except TypeError:
-                # i.e.: probing os.environ with a bytes key (or
-                # os.environb with a str key) raises TypeError.
-                continue
-        return os.defpath
+    if not isinstance(env, Mapping):
+        # os.get_exec_path expects a mapping: adapt fork_exec's list of
+        # "name=value" entries (keeping str/bytes as they are).
+        try:
+            adapted = {}
+            for entry in env:
+                if isinstance(entry, bytes):
+                    key, sep, value = entry.partition(b"=")
+                else:
+                    key, sep, value = entry.partition("=")
+                if sep:
+                    adapted[key] = value
+            env = adapted
+        except Exception:
+            return None
     try:
-        for entry in env:
-            entry = os.fsdecode(entry)
-            if entry.startswith("PATH="):
-                return entry[len("PATH=") :]
-    except Exception:
-        return None
-    return os.defpath
+        return os.pathsep.join(os.get_exec_path(env))
+    except (TypeError, ValueError):
+        # A mapping holding both str and bytes PATH keys is rejected by
+        # os.get_exec_path: fall back to the str entry, as before.
+        try:
+            return os.fsdecode(env["PATH"])
+        except Exception:
+            return os.defpath
 
 
 _SAME_AS_ENV = object()
@@ -467,10 +485,13 @@ _SAME_AS_ENV = object()
 def _get_shebang_executable(executable, original_args, new_args, env=None, cwd=None, file_env=_SAME_AS_ENV):
     """
     If patch_args rewrote the args because the executable is a script with
-    a python shebang, the process must be launched through the interpreter
-    from the shebang instead of the script itself: return that interpreter
-    (resolved through the child PATH when it is a bare name), otherwise
-    return None.
+    a python shebang, the process must be launched through the program
+    from the shebang instead of the script itself: return that program,
+    otherwise return None. For a direct shebang that program is the
+    interpreter itself. For an env shebang it is the env program: env
+    then looks the interpreter up in the child process's PATH and
+    working directory when it actually runs, so no interpreter
+    resolution is duplicated here.
     """
     if new_args == original_args:
         return None
@@ -485,32 +506,33 @@ def _get_shebang_executable(executable, original_args, new_args, env=None, cwd=N
     if shebang_info is None:
         return None
 
-    interpreter, _interpreter_args, _script, via_env = shebang_info
-    if not os.path.dirname(interpreter):
-        if via_env:
-            # env searches PATH for the interpreter.
-            resolved = _which(interpreter, path=_get_env_path(env), cwd=cwd)
-            if resolved is None:
-                if env is not None:
-                    # The interpreter cannot be resolved in the child's
-                    # environment: do not rewrite the launch.
-                    return None
-                resolved = interpreter
-            interpreter = resolved
-        else:
-            # A direct shebang with a bare interpreter name is resolved
-            # by the kernel relative to the working directory, not
-            # through PATH.
-            candidate = interpreter
-            if cwd is not None:
-                candidate = os.path.join(os.fsdecode(cwd), interpreter)
-            if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
-                return None
-            interpreter = os.path.abspath(candidate)
+    interpreter, _interpreter_args, _script, via_env, program = shebang_info
+    launch_program = program if via_env else interpreter
+    if not os.path.dirname(launch_program):
+        # A bare program name in a shebang is resolved by the kernel
+        # relative to the working directory, not through PATH.
+        candidate = launch_program
+        if cwd is not None:
+            candidate = os.path.join(os.fsdecode(cwd), launch_program)
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            return None
+        launch_program = os.path.abspath(candidate)
 
     if isinstance(executable, (str, bytes)):
-        return _get_str_type_compatible(executable, interpreter)
-    return interpreter
+        return _get_str_type_compatible(executable, launch_program)
+    return launch_program
+
+
+def _prepend_shebang_program(new_args, shebang_info):
+    """
+    For an env shebang, the patched args must run through the env
+    program so that it performs the interpreter lookup at exec time:
+    insert it ahead of the interpreter named by the shebang.
+    """
+    if not shebang_info[3]:
+        return new_args
+    program = _get_str_type_compatible(new_args[0], shebang_info[4])
+    return [program] + list(new_args)
 
 
 def _uses_path_search(original_name) -> bool:
@@ -523,6 +545,185 @@ def _uses_path_search(original_name) -> bool:
     return name.endswith("p")
 
 
+def _resolve_launch_file(executable, cwd=None, search_path=True, env=None):
+    """
+    :return:
+        The file the selected executable refers to for this launch, or
+        None when there is no such file. A bare name is searched through
+        PATH only for the PATH-searching variants; otherwise it is a
+        path relative to the child's working directory.
+    """
+    path = os.fsdecode(executable)
+    if os.path.dirname(path):
+        if cwd is not None and not os.path.isabs(path):
+            # Make it absolute: the result is resolved further against
+            # the same cwd downstream, which must not apply it twice.
+            path = os.path.abspath(os.path.join(os.fsdecode(cwd), path))
+        return path if os.path.isfile(path) else None
+    if search_path:
+        return _which(path, path=_get_env_path(env), cwd=cwd)
+    candidate = path
+    if cwd is not None:
+        candidate = os.path.join(os.fsdecode(cwd), path)
+    return os.path.abspath(candidate) if os.path.isfile(candidate) else None
+
+
+_PATCH_UNSAFE = object()
+
+
+def _has_unsupported_python_shebang(path):
+    """
+    Whether the file at path has a shebang that _parse_shebang could
+    not handle but that still points at a python interpreter (i.e.:
+    an env form with quoted arguments or unsupported options): such
+    a launch is a python script launch that cannot be patched safely,
+    which is different from an executable that is not a python script
+    at all.
+    """
+    try:
+        with open(path, "rb") as stream:
+            first_line = stream.readline(1024)
+    except Exception:
+        return False
+    if not first_line.startswith(b"#!"):
+        return False
+    tokens = first_line[2:].split()
+    if not tokens:
+        return False
+    # env -S applies its own quoting rules: strip quote characters so
+    # a quoted interpreter name (i.e.: p"ython3") is still recognized.
+    tokens = [token.replace(b'"', b"").replace(b"'", b"").replace(b"\\", b"") for token in tokens]
+    if is_python(os.fsdecode(tokens[0])):
+        return True
+    if os.path.basename(os.fsdecode(tokens[0])) == "env":
+        return any(is_python(os.fsdecode(token)) for token in tokens[1:])
+    return False
+
+
+def _shebang_interpreter_is_script(shebang_info, cwd=None, env=None):
+    """
+    Whether launching through this shebang would run a script before
+    the interpreter: the interpreter itself is a script, or (for an
+    env shebang) the env program is one. Such a launch cannot be
+    patched faithfully: the kernel would run that script with the
+    debugger bootstrap arguments instead of the original ones.
+    """
+    def _is_script(path):
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "rb") as stream:
+                return stream.read(2) == b"#!"
+        except Exception:
+            return False
+
+    def _kernel_path(program):
+        # A shebang program with a directory part is used as given
+        # (relative to the working directory); a bare one is resolved
+        # by the kernel relative to the working directory too.
+        if os.path.dirname(program) and os.path.isabs(program):
+            return program
+        if cwd is not None:
+            return os.path.join(os.fsdecode(cwd), program)
+        return program
+
+    interpreter = shebang_info[0]
+    if os.path.dirname(interpreter):
+        path = interpreter
+        if cwd is not None and not os.path.isabs(path):
+            path = os.path.join(os.fsdecode(cwd), path)
+    elif shebang_info[3]:
+        # env searches PATH for the interpreter.
+        path = _which(interpreter, path=_get_env_path(env), cwd=cwd)
+    else:
+        path = _kernel_path(interpreter)
+    if _is_script(path):
+        return True
+    if shebang_info[3]:
+        return _is_script(_kernel_path(shebang_info[4]))
+    return False
+
+
+def _patch_args_for_selected_executable(
+    executable, args, is_exec=False, env=None, cwd=None, search_path=True, file_env=_SAME_AS_ENV
+):
+    """
+    Patch a launch based on the executable actually selected for it
+    rather than on args[0], which may name something else entirely
+    (i.e.: an explicit executable= override, or a custom argv[0]).
+
+    :return:
+        A tuple (new_args, new_executable) when the selected executable
+        is a script with a python shebang and the launch was patched,
+        _PATCH_UNSAFE when it is such a script but the launch cannot
+        be patched safely (the caller must preserve the original
+        launch), and None when it is not such a script at all.
+    """
+    if executable is None:
+        return None
+
+    if file_env is _SAME_AS_ENV:
+        file_env = env
+
+    is_shebang_script = False
+    try:
+        resolved = _resolve_launch_file(executable, cwd=cwd, search_path=search_path, env=file_env)
+        if resolved is None:
+            return None
+
+        shebang_info = _parse_shebang(resolved, cwd=cwd, env=file_env)
+        if shebang_info is None:
+            if _has_unsupported_python_shebang(resolved):
+                return _PATCH_UNSAFE
+            return None
+        is_shebang_script = True
+
+        if _shebang_interpreter_is_script(shebang_info, cwd=cwd, env=env):
+            return _PATCH_UNSAFE
+
+        base = args[0] if args else executable
+
+        # Build the candidate from the parsed shebang instead of the
+        # script path: patch_args keys its shebang handling off
+        # is_python(args[0]), and a script whose name happens to
+        # contain "python" would otherwise be mistaken for an
+        # interpreter and lose the script as the --file target.
+        if isinstance(base, bytes):
+            fix_type = os.fsencode
+        else:
+            fix_type = lambda s: s
+        candidate_args = (
+            [fix_type(shebang_info[0])]
+            + [fix_type(arg) for arg in shebang_info[1]]
+            + [fix_type(shebang_info[2])]
+            + list(args[1:])
+        )
+        new_args = patch_args(candidate_args, is_exec=is_exec, cwd=cwd, env=file_env)
+        if new_args == candidate_args:
+            return _PATCH_UNSAFE
+
+        # If the interpreter is itself a script, patch_args expands
+        # that second shebang level too and the rewrite retargets to
+        # the interpreter script: the executable selected below would
+        # no longer match the rewritten args, so the launch is left
+        # unchanged instead.
+        decoded_args = [os.fsdecode(arg) for arg in new_args]
+        if "--file" not in decoded_args or decoded_args[decoded_args.index("--file") + 1] != shebang_info[2]:
+            return _PATCH_UNSAFE
+
+        replacement = _get_shebang_executable(
+            resolved, candidate_args, new_args, env=env, cwd=cwd, file_env=file_env
+        )
+        if replacement is None:
+            return _PATCH_UNSAFE
+
+        return _prepend_shebang_program(new_args, shebang_info), replacement
+    except Exception:
+        # Never break a launch because patching it failed (i.e.: a
+        # path that cannot be represented in the args' type).
+        return _PATCH_UNSAFE if is_shebang_script else None
+
+
 def _patch_args_for_launch(
     executable, args, is_exec=False, env=None, cwd=None, search_path=True, file_env=_SAME_AS_ENV
 ):
@@ -532,11 +733,13 @@ def _patch_args_for_launch(
 
     :return:
         A tuple (new_args, new_executable), where new_executable is the
-        interpreter to launch instead of executable, or None when the
-        executable must be kept as is. When the patch_args rewrite was
-        driven by the shebang of args[0] but the executable being launched
-        is a different program (an explicit override), the original args
-        are returned unchanged.
+        program to launch instead of executable, or None when the
+        executable must be kept as is. The executable actually selected
+        for the launch determines what runs: when it is a script with a
+        python shebang the launch is patched based on it even if
+        args[0] names something else, and when it is a different program
+        than the one args[0] describes (an explicit override) the
+        original args are returned unchanged.
     """
     if file_env is _SAME_AS_ENV:
         file_env = env
@@ -545,36 +748,59 @@ def _patch_args_for_launch(
     # against it from the start: the file the child will run may differ
     # from the one visible from this process.
     new_args = patch_args(args, is_exec=is_exec, cwd=cwd, env=file_env)
-    if new_args == args or not args:
-        return new_args, None
+    if new_args != args and args:
+        try:
+            shebang_info = _parse_shebang(args[0], cwd=cwd, env=file_env)
+        except Exception:
+            shebang_info = None
+        if shebang_info is None:
+            # Patched because args[0] names a python executable: the
+            # executable needs no replacement, unless the executable
+            # actually selected is a python shebang script. When it is
+            # one but cannot be patched safely, the original launch is
+            # preserved instead of the args[0]-based rewrite.
+            selected = _patch_args_for_selected_executable(
+                executable, args, is_exec=is_exec, env=env, cwd=cwd, search_path=search_path, file_env=file_env
+            )
+            if isinstance(selected, tuple):
+                return selected
+            return (args, None) if selected is _PATCH_UNSAFE else (new_args, None)
 
-    try:
-        shebang_info = _parse_shebang(args[0], cwd=cwd, env=file_env)
-    except Exception:
-        shebang_info = None
-    if shebang_info is None:
-        # Patched because args[0] names a python executable: the
-        # executable needs no replacement.
-        return new_args, None
+        if executable is None:
+            return args, None
 
-    if executable is None:
-        return args, None
+        executable_path = os.fsdecode(executable)
+        if not os.path.dirname(executable_path) and search_path:
+            executable_path = (
+                _which(executable_path, path=_get_env_path(file_env), cwd=cwd) or executable_path
+            )
+        elif cwd is not None and not os.path.isabs(executable_path):
+            executable_path = os.path.join(os.fsdecode(cwd), executable_path)
+        if os.path.abspath(executable_path) != os.path.abspath(shebang_info[2]):
+            # The selected executable is a different program than the
+            # one args[0] describes: patch based on it when it is a
+            # python shebang script, otherwise respect it unchanged.
+            selected = _patch_args_for_selected_executable(
+                executable, args, is_exec=is_exec, env=env, cwd=cwd, search_path=search_path, file_env=file_env
+            )
+            return selected if isinstance(selected, tuple) else (args, None)
 
-    executable_path = os.fsdecode(executable)
-    if not os.path.dirname(executable_path) and search_path:
-        executable_path = (
-            _which(executable_path, path=_get_env_path(file_env), cwd=cwd) or executable_path
-        )
-    elif cwd is not None and not os.path.isabs(executable_path):
-        executable_path = os.path.join(os.fsdecode(cwd), executable_path)
-    if os.path.abspath(executable_path) != os.path.abspath(shebang_info[2]):
-        return args, None
+        if _shebang_interpreter_is_script(shebang_info, cwd=cwd, env=env):
+            return args, None
 
-    replacement = _get_shebang_executable(executable, args, new_args, env=env, cwd=cwd, file_env=file_env)
-    if replacement is None:
-        return args, None
+        replacement = _get_shebang_executable(executable, args, new_args, env=env, cwd=cwd, file_env=file_env)
+        if replacement is None:
+            return args, None
 
-    return new_args, replacement
+        return _prepend_shebang_program(new_args, shebang_info), replacement
+
+    selected = _patch_args_for_selected_executable(
+        executable, args, is_exec=is_exec, env=env, cwd=cwd, search_path=search_path, file_env=file_env
+    )
+    if isinstance(selected, tuple):
+        return selected
+
+    return new_args, None
 
 
 class InvalidTypeInArgsException(Exception):
@@ -688,15 +914,20 @@ def patch_args(args, is_exec=False, cwd=None, env=None):
         if not unquoted_args:
             return original_args
 
-        if not is_python(unquoted_args[0]):
-            shebang_info = _parse_shebang(unquoted_args[0], cwd=cwd, env=env)
-            if shebang_info is None:
-                pydev_log.debug("Process is not python, returning.")
-                return original_args
+        # A file with a python shebang is a script even when its name
+        # happens to look like an interpreter (is_python matches names
+        # containing "python"), so the shebang is checked first: a real
+        # interpreter binary has no shebang and falls through to the
+        # is_python handling below.
+        shebang_info = _parse_shebang(unquoted_args[0], cwd=cwd, env=env)
+        if shebang_info is None and not is_python(unquoted_args[0]):
+            pydev_log.debug("Process is not python, returning.")
+            return original_args
 
+        if shebang_info is not None:
             # The executable is a script with a python shebang: rewrite the
             # args to run it through that interpreter so it can be patched.
-            interpreter, interpreter_args, script, _via_env = shebang_info
+            interpreter, interpreter_args, script, _via_env, _program = shebang_info
             fix_type = lambda s: _get_str_type_compatible(unquoted_args[0], s)
             unquoted_args = (
                 [fix_type(interpreter)]
@@ -1175,6 +1406,281 @@ def create_posix_spawn(original_name):
     return new_posix_spawn
 
 
+_SHEBANG_WINDOW = 512 if sys.platform == "darwin" else 256
+
+
+def _binfmt_misc_has_handlers():
+    try:
+        entries = os.listdir("/proc/sys/fs/binfmt_misc")
+    except Exception:
+        return False
+    return any(entry not in ("register", "status") for entry in entries)
+
+
+def _elf_candidate_is_viable(chunk, stream, size=None, cwd=None, check_interp=True):
+    """
+    Whether an ELF file can be executed on this host. Only conclusive
+    failures count: a malformed header (bad class or data encoding, a
+    non-executable type, a missing or truncated program header table,
+    no loadable segment), a machine type this host cannot run
+    (compatibility types such as 32-bit x86 on x86_64 do run), or a
+    PT_INTERP loader that does not exist. Anything that cannot be
+    determined from the header is treated as viable.
+    """
+    if len(chunk) < 20:
+        return False
+    ei_class, ei_data = chunk[4], chunk[5]
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
+        return False
+    if len(chunk) < (64 if ei_class == 2 else 52):
+        # The probe reads up to 8192 bytes, so a shorter chunk is the
+        # whole file: its ELF header is conclusively truncated.
+        return False
+    endian = "<" if ei_data == 1 else ">"
+    if struct.unpack(endian + "H", chunk[16:18])[0] not in (2, 3):  # ET_EXEC, ET_DYN
+        return False
+    machine = struct.unpack(endian + "H", chunk[18:20])[0]
+    host_machines = {
+        "x86_64": (62, 3),
+        "AMD64": (62, 3),
+        "aarch64": (183, 40),
+        "arm64": (183, 40),
+        "armv7l": (40,),
+        "i386": (3,),
+        "i686": (3,),
+        "riscv64": (243,),
+        "ppc64le": (21,),
+        "s390x": (22,),
+        "loongarch64": (258,),
+    }
+    host_machine = host_machines.get(platform.machine())
+    if host_machine is not None and machine not in host_machine:
+        # A foreign machine type is only conclusively unexecutable
+        # when no binfmt_misc handler (i.e.: qemu) is registered to
+        # run it: with one, support cannot be ruled out here.
+        return _binfmt_misc_has_handlers()
+    try:
+        if ei_class == 2:
+            phoff = struct.unpack(endian + "Q", chunk[32:40])[0]
+            phentsize = struct.unpack(endian + "H", chunk[54:56])[0]
+            phnum = struct.unpack(endian + "H", chunk[56:58])[0]
+            phentsize_expected = 56
+            offset_at = 8
+            filesz_at = 32
+            offset_fmt = endian + "Q"
+        else:
+            phoff = struct.unpack(endian + "I", chunk[28:32])[0]
+            phentsize = struct.unpack(endian + "H", chunk[42:44])[0]
+            phnum = struct.unpack(endian + "H", chunk[44:46])[0]
+            phentsize_expected = 32
+            offset_at = 4
+            filesz_at = 16
+            offset_fmt = endian + "I"
+        if phnum == 0 or phentsize != phentsize_expected:
+            return False
+        if phnum == 0xFFFF:
+            # Extended program header numbering: the real count is in
+            # the section header table, which is not probed here.
+            return True
+        if phnum * phentsize > 65536:
+            # The kernel rejects larger program header tables.
+            return False
+        if size is not None and phoff + phnum * phentsize > size:
+            return False
+        found_load = False
+        for i in range(min(phnum, 64)):
+            entry_at = phoff + i * phentsize
+            if entry_at + phentsize <= len(chunk):
+                entry = chunk[entry_at : entry_at + phentsize]
+            else:
+                stream.seek(entry_at)
+                entry = stream.read(phentsize)
+            if len(entry) < filesz_at + struct.calcsize(offset_fmt):
+                return True
+            p_type = struct.unpack(endian + "I", entry[:4])[0]
+            if p_type == 1:  # PT_LOAD
+                found_load = True
+            elif p_type == 3 and check_interp:  # PT_INTERP
+                interp_at = struct.unpack(offset_fmt, entry[offset_at : offset_at + struct.calcsize(offset_fmt)])[0]
+                filesz = struct.unpack(offset_fmt, entry[filesz_at : filesz_at + struct.calcsize(offset_fmt)])[0]
+                stream.seek(interp_at)
+                raw_interp = stream.read(filesz if 0 < filesz <= 65536 else 512)
+                if b"\x00" not in raw_interp:
+                    # The pathname could not be read in full: not a
+                    # conclusive failure.
+                    return True
+                interp = os.fsdecode(raw_interp.split(b"\x00", 1)[0])
+                if not interp:
+                    return True
+                if not os.path.isabs(interp):
+                    base = os.fsdecode(cwd) if cwd is not None else os.getcwd()
+                    interp = os.path.join(base, interp)
+                if not (os.path.isfile(interp) and os.access(interp, os.X_OK)):
+                    return False
+                if not _loader_candidate_is_viable(interp):
+                    return False
+        if phnum <= 64 and not found_load:
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def _loader_candidate_is_viable(path):
+    """
+    Whether the PT_INTERP loader itself can be loaded: it must be a
+    binary in a format this platform executes (a script loader fails),
+    with a conclusively valid header. Its own PT_INTERP, if any, is
+    not honored by the kernel and is not checked. A loader that
+    cannot be read here is not a conclusive failure.
+    """
+    try:
+        with open(path, "rb") as stream:
+            chunk = stream.read(8192)
+            if chunk.startswith(b"#!"):
+                return False
+            if sys.platform == "darwin":
+                return _binary_candidate_is_viable(chunk, stream)
+            if not chunk.startswith(b"\x7fELF"):
+                return False
+            try:
+                size = os.fstat(stream.fileno()).st_size
+            except Exception:
+                size = None
+            return _elf_candidate_is_viable(chunk, stream, size=size, check_interp=False)
+    except Exception:
+        return True
+
+
+def _binary_candidate_is_viable(chunk, stream, cwd=None):
+    """
+    Whether a file without a shebang is in a binary format this
+    platform's kernel executes: a plain text file fails with ENOEXEC,
+    and so does a binary for a different platform.
+    """
+    if sys.platform == "darwin":
+        return chunk.startswith((b"\xfe\xed\xfa", b"\xce\xfa\xed", b"\xcf\xfa\xed", b"\xca\xfe\xba\xbe"))
+    if chunk.startswith(b"\x7fELF"):
+        try:
+            size = os.fstat(stream.fileno()).st_size
+        except Exception:
+            size = None
+        return _elf_candidate_is_viable(chunk, stream, size=size, cwd=cwd)
+    # Not a natively executable format: conclusively unexecutable
+    # only when no binfmt_misc handler (i.e.: Wine for PE binaries)
+    # is registered that could run it.
+    return _binfmt_misc_has_handlers()
+
+
+def _execve_candidate_is_viable(candidate_path, cwd=None, _depth=0):
+    """
+    Whether an execve of this file can succeed at all, which is what
+    makes fork_exec move on to the next entry in the executable list.
+    A file that is not executable fails, and so does a script whose
+    shebang program cannot itself be executed (the kernel reports the
+    missing interpreter as the exec failure, recursing through nested
+    shebangs) and a text file without a shebang (ENOEXEC). A file that
+    cannot be read here (an execute-only binary still runs) is treated
+    as viable: its execve succeeds, even if the program it launches
+    then fails on its own.
+    """
+    if not os.access(candidate_path, os.X_OK):
+        return False
+    try:
+        with open(candidate_path, "rb") as stream:
+            chunk = stream.read(8192)
+            if not chunk.startswith(b"#!"):
+                return _binary_candidate_is_viable(chunk, stream, cwd=cwd)
+            # The kernel parses the shebang from a fixed-size window
+            # (512 bytes on macOS, 256 elsewhere): a long optional
+            # argument is truncated, but an interpreter pathname that
+            # is not terminated within the window (by a blank, a
+            # newline, or a NUL) cannot be launched at all.
+            window = chunk[:_SHEBANG_WINDOW]
+            first_line = window.split(b"\n", 1)[0].split(b"\x00", 1)[0]
+            body = first_line[2:].lstrip(b" \t")
+            if (
+                len(window) == _SHEBANG_WINDOW
+                and b"\n" not in window
+                and b"\x00" not in window
+                and b" " not in body
+                and b"\t" not in body
+            ):
+                return False
+    except Exception:
+        return True
+    if _depth >= 5:
+        # The kernel gives up on nested shebangs past a fixed depth.
+        return False
+    # The kernel takes the interpreter pathname up to the first blank:
+    # a carriage return before that blank is part of the pathname (and
+    # makes it not exist), while one after it lands in the argument
+    # passed to an existing interpreter, whose execve still succeeds.
+    line = first_line[2:].rstrip(b"\n").lstrip(b" \t")
+    end = len(line)
+    for sep in (b" ", b"\t"):
+        i = line.find(sep)
+        if i != -1:
+            end = min(end, i)
+    if end == 0:
+        return False
+    program = os.fsdecode(line[:end])
+    if not os.path.isabs(program):
+        base = os.fsdecode(cwd) if cwd is not None else os.getcwd()
+        program = os.path.join(base, program)
+    if not os.path.isfile(program):
+        return False
+    return _execve_candidate_is_viable(program, cwd=cwd, _depth=_depth + 1)
+
+
+def _select_fork_exec_executable(executable_list, cwd=None):
+    """
+    The entry of fork_exec's executable list that will actually run:
+    fork_exec tries each entry in order until an execve succeeds, so
+    this is the first viable entry (relative entries resolve against
+    the child's working directory). When no entry is viable, the first
+    existing entry is returned so the launch fails as it would have
+    without patching.
+    """
+    first_existing = None
+    for candidate in executable_list:
+        candidate_path = candidate
+        if cwd is not None and not os.path.isabs(os.fsdecode(candidate)):
+            candidate_path = os.path.join(os.fsdecode(cwd), os.fsdecode(candidate))
+        if not os.path.isfile(candidate_path):
+            continue
+        if first_existing is None:
+            first_existing = candidate
+        if _execve_candidate_is_viable(candidate_path, cwd=cwd):
+            return candidate
+    return first_existing
+
+
+def _patch_fork_exec_args(args, other_args):
+    """
+    Shared patching for the fork_exec hooks: select the executable
+    that will actually run from the executable list and patch the
+    launch based on it, replacing the list with the program to launch
+    through when the selection is a python shebang script.
+    """
+    env_list = other_args[4] if len(other_args) > 4 else None
+    cwd = other_args[3] if len(other_args) > 3 else None
+    actual_executable = None
+    if other_args:
+        actual_executable = _select_fork_exec_executable(other_args[0], cwd=cwd)
+    # The selected entry is a literal path (the list is already the
+    # result of the caller's PATH expansion): it must not be searched
+    # through PATH again, which could select a different file.
+    args, executable = _patch_args_for_launch(
+        actual_executable, args, env=env_list, cwd=cwd, search_path=False
+    )
+    if executable is not None and other_args:
+        if other_args[0] and isinstance(other_args[0][0], bytes) != isinstance(executable, bytes):
+            executable = _get_str_type_compatible(other_args[0][0], executable)
+        other_args = ((executable,),) + other_args[1:]
+    return args, other_args
+
+
 def create_fork_exec(original_name):
     """
     _posixsubprocess.fork_exec(args, executable_list, close_fds, ... (13 more))
@@ -1184,31 +1690,7 @@ def create_fork_exec(original_name):
         import _posixsubprocess  # @UnresolvedImport
 
         if _get_apply_arg_patching():
-            # The first existing entry in the executable list is the
-            # program that will actually run (relative entries resolve
-            # against the child's working directory).
-            env_list = other_args[4] if len(other_args) > 4 else None
-            cwd = other_args[3] if len(other_args) > 3 else None
-            actual_executable = None
-            if other_args:
-                for candidate in other_args[0]:
-                    candidate_path = candidate
-                    if cwd is not None and not os.path.isabs(os.fsdecode(candidate)):
-                        candidate_path = os.path.join(
-                            os.fsdecode(cwd), os.fsdecode(candidate)
-                        )
-                    if os.path.isfile(candidate_path):
-                        actual_executable = candidate
-                        break
-            args, executable = _patch_args_for_launch(
-                actual_executable, args, env=env_list, cwd=cwd
-            )
-            if executable is not None and other_args:
-                if other_args[0] and isinstance(other_args[0][0], bytes) != isinstance(
-                    executable, bytes
-                ):
-                    executable = _get_str_type_compatible(other_args[0][0], executable)
-                other_args = ((executable,),) + other_args[1:]
+            args, other_args = _patch_fork_exec_args(args, other_args)
             send_process_created_message()
 
         return getattr(_posixsubprocess, original_name)(args, *other_args)
@@ -1242,31 +1724,7 @@ def create_subprocess_fork_exec(original_name):
         import subprocess
 
         if _get_apply_arg_patching():
-            # The first existing entry in the executable list is the
-            # program that will actually run (relative entries resolve
-            # against the child's working directory).
-            env_list = other_args[4] if len(other_args) > 4 else None
-            cwd = other_args[3] if len(other_args) > 3 else None
-            actual_executable = None
-            if other_args:
-                for candidate in other_args[0]:
-                    candidate_path = candidate
-                    if cwd is not None and not os.path.isabs(os.fsdecode(candidate)):
-                        candidate_path = os.path.join(
-                            os.fsdecode(cwd), os.fsdecode(candidate)
-                        )
-                    if os.path.isfile(candidate_path):
-                        actual_executable = candidate
-                        break
-            args, executable = _patch_args_for_launch(
-                actual_executable, args, env=env_list, cwd=cwd
-            )
-            if executable is not None and other_args:
-                if other_args[0] and isinstance(other_args[0][0], bytes) != isinstance(
-                    executable, bytes
-                ):
-                    executable = _get_str_type_compatible(other_args[0][0], executable)
-                other_args = ((executable,),) + other_args[1:]
+            args, other_args = _patch_fork_exec_args(args, other_args)
             send_process_created_message()
 
         return getattr(subprocess, original_name)(args, *other_args)
