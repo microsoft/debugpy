@@ -3,10 +3,8 @@ from __future__ import annotations
 
 from _thread import _local
 import os
-import platform
 import re
 import shutil
-import struct
 import sys
 from typing import Generator
 from _pydev_bundle._pydev_saved_modules import threading
@@ -327,6 +325,37 @@ def _which(command, path=None, cwd=None):
     return None
 
 
+def _binfmt_misc_has_handlers():
+    try:
+        entries = os.listdir("/proc/sys/fs/binfmt_misc")
+    except Exception:
+        return False
+    return any(entry not in ("register", "status") for entry in entries)
+
+
+def _shebang_program_is_launchable(path):
+    """
+    Whether the file at path is in a format the kernel can execute
+    at all: a script (a #! line, whose own launch the caller checks
+    separately) or a native binary (an ELF or Mach-O magic). A plain
+    file in neither format fails with ENOEXEC, unless a binfmt_misc
+    handler is registered that could run it (i.e.: Wine for a PE
+    binary), which cannot be ruled out from the magic alone. A file
+    that cannot be read here (i.e.: an execute-only binary) is
+    treated as launchable, since its format cannot be determined.
+    """
+    try:
+        with open(path, "rb") as stream:
+            magic = stream.read(4)
+    except Exception:
+        return True
+    if magic.startswith(
+        (b"#!", b"\x7fELF", b"\xfe\xed\xfa", b"\xce\xfa\xed", b"\xcf\xfa\xed", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
+    ):
+        return True
+    return _binfmt_misc_has_handlers()
+
+
 def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool, str] | None:
     """
     :return:
@@ -383,16 +412,29 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool,
 
     if not first_line.startswith(b"#!"):
         return None
-    first_line = first_line.strip()
 
-    line = first_line[2:].decode("utf-8", "ignore").strip()
+    # Parse at the byte level, following the kernel: the shebang ends
+    # at the first newline or NUL, and blanks (space and tab) are the
+    # only separators. Any other byte stays part of the interpreter
+    # pathname or of the argument: a vertical tab or form feed is not
+    # a separator, and bytes that are not valid UTF-8 in the pathname
+    # make it a name that cannot be launched. Neither may be
+    # normalized into a valid python launch here.
+    line = first_line[2:].split(b"\n", 1)[0].split(b"\x00", 1)[0].strip(b" \t")
     if not line:
         return None
 
-    parts = line.split(None, 1)
-    interpreter = parts[0]
+    blank = len(line)
+    for sep in (b" ", b"\t"):
+        i = line.find(sep)
+        if i != -1:
+            blank = min(blank, i)
+    try:
+        interpreter = line[:blank].decode("utf-8")
+        rest = line[blank:].strip(b" \t").decode("utf-8")
+    except UnicodeDecodeError:
+        return None
     program = interpreter
-    rest = parts[1] if len(parts) > 1 else ""
     via_env = False
 
     program_path = interpreter
@@ -402,6 +444,12 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool,
         # The program named by the shebang cannot be launched at all
         # (i.e.: #!/nonexistent/env python3): preserve the native
         # launch failure instead of rewriting it into a working one.
+        return None
+    if not _shebang_program_is_launchable(program_path):
+        # The program is not in an executable format at all (i.e.: a
+        # plain text file without a shebang of its own): its exec
+        # fails with ENOEXEC, so preserve the native launch instead
+        # of rewriting it into one that cannot run either.
         return None
 
     if os.path.basename(interpreter) == "env":
@@ -413,11 +461,21 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool,
         # handled.
         if '"' in rest or "'" in rest or "\\" in rest or "$" in rest:
             return None
-        args = rest.split()
-        split_args = False
-        if args and args[0] == "-S":
-            split_args = True
-            args = args[1:]
+        # Without -S, env receives the rest as a single argument: it
+        # is split here on blanks (space and tab) only, like the
+        # kernel, and other whitespace stays part of a token (i.e.: a
+        # vertical tab used as a separator makes it one long name for
+        # env, not separate arguments, so such launches are left
+        # unchanged). env -S instead re-splits the argument it
+        # receives with its own rules, which treat all ASCII
+        # whitespace as a separator.
+        split_args = rest.startswith("-S") and (len(rest) == 2 or rest[2] in " \t\x0b\x0c")
+        if split_args:
+            args = [token for token in re.split("[ \t\x0b\x0c]+", rest[2:]) if token]
+        else:
+            args = [token for token in rest.replace("\t", " ").split(" ") if token]
+            if any(any(ch.isspace() for ch in token) for token in args):
+                return None
         if not args or args[0].startswith("-") or "=" in args[0]:
             return None
         interpreter = args[0]
@@ -1409,271 +1467,64 @@ def create_posix_spawn(original_name):
 _SHEBANG_WINDOW = 512 if sys.platform == "darwin" else 256
 
 
-def _binfmt_misc_has_handlers():
-    try:
-        entries = os.listdir("/proc/sys/fs/binfmt_misc")
-    except Exception:
-        return False
-    return any(entry not in ("register", "status") for entry in entries)
-
-
-def _elf_candidate_is_viable(chunk, stream, size=None, cwd=None, check_interp=True):
-    """
-    Whether an ELF file can be executed on this host. Only conclusive
-    failures count: a malformed header (bad class or data encoding, a
-    non-executable type, a missing or truncated program header table,
-    no loadable segment), a machine type this host cannot run
-    (compatibility types such as 32-bit x86 on x86_64 do run), or a
-    PT_INTERP loader that does not exist. Anything that cannot be
-    determined from the header is treated as viable.
-    """
-    if len(chunk) < 20:
-        return False
-    ei_class, ei_data = chunk[4], chunk[5]
-    if ei_class not in (1, 2) or ei_data not in (1, 2):
-        return False
-    if len(chunk) < (64 if ei_class == 2 else 52):
-        # The probe reads up to 8192 bytes, so a shorter chunk is the
-        # whole file: its ELF header is conclusively truncated.
-        return False
-    endian = "<" if ei_data == 1 else ">"
-    if struct.unpack(endian + "H", chunk[16:18])[0] not in (2, 3):  # ET_EXEC, ET_DYN
-        return False
-    machine = struct.unpack(endian + "H", chunk[18:20])[0]
-    host_machines = {
-        "x86_64": (62, 3),
-        "AMD64": (62, 3),
-        "aarch64": (183, 40),
-        "arm64": (183, 40),
-        "armv7l": (40,),
-        "i386": (3,),
-        "i686": (3,),
-        "riscv64": (243,),
-        "ppc64le": (21,),
-        "s390x": (22,),
-        "loongarch64": (258,),
-    }
-    host_machine = host_machines.get(platform.machine())
-    if host_machine is not None and machine not in host_machine:
-        # A foreign machine type is only conclusively unexecutable
-        # when no binfmt_misc handler (i.e.: qemu) is registered to
-        # run it: with one, support cannot be ruled out here.
-        return _binfmt_misc_has_handlers()
-    try:
-        if ei_class == 2:
-            phoff = struct.unpack(endian + "Q", chunk[32:40])[0]
-            phentsize = struct.unpack(endian + "H", chunk[54:56])[0]
-            phnum = struct.unpack(endian + "H", chunk[56:58])[0]
-            phentsize_expected = 56
-            offset_at = 8
-            filesz_at = 32
-            offset_fmt = endian + "Q"
-        else:
-            phoff = struct.unpack(endian + "I", chunk[28:32])[0]
-            phentsize = struct.unpack(endian + "H", chunk[42:44])[0]
-            phnum = struct.unpack(endian + "H", chunk[44:46])[0]
-            phentsize_expected = 32
-            offset_at = 4
-            filesz_at = 16
-            offset_fmt = endian + "I"
-        if phnum == 0 or phentsize != phentsize_expected:
-            return False
-        if phnum == 0xFFFF:
-            # Extended program header numbering: the real count is in
-            # the section header table, which is not probed here.
-            return True
-        if phnum * phentsize > 65536:
-            # The kernel rejects larger program header tables.
-            return False
-        if size is not None and phoff + phnum * phentsize > size:
-            return False
-        found_load = False
-        for i in range(min(phnum, 64)):
-            entry_at = phoff + i * phentsize
-            if entry_at + phentsize <= len(chunk):
-                entry = chunk[entry_at : entry_at + phentsize]
-            else:
-                stream.seek(entry_at)
-                entry = stream.read(phentsize)
-            if len(entry) < filesz_at + struct.calcsize(offset_fmt):
-                return True
-            p_type = struct.unpack(endian + "I", entry[:4])[0]
-            if p_type == 1:  # PT_LOAD
-                found_load = True
-            elif p_type == 3 and check_interp:  # PT_INTERP
-                interp_at = struct.unpack(offset_fmt, entry[offset_at : offset_at + struct.calcsize(offset_fmt)])[0]
-                filesz = struct.unpack(offset_fmt, entry[filesz_at : filesz_at + struct.calcsize(offset_fmt)])[0]
-                stream.seek(interp_at)
-                raw_interp = stream.read(filesz if 0 < filesz <= 65536 else 512)
-                if b"\x00" not in raw_interp:
-                    # The pathname could not be read in full: not a
-                    # conclusive failure.
-                    return True
-                interp = os.fsdecode(raw_interp.split(b"\x00", 1)[0])
-                if not interp:
-                    return True
-                if not os.path.isabs(interp):
-                    base = os.fsdecode(cwd) if cwd is not None else os.getcwd()
-                    interp = os.path.join(base, interp)
-                if not (os.path.isfile(interp) and os.access(interp, os.X_OK)):
-                    return False
-                if not _loader_candidate_is_viable(interp):
-                    return False
-        if phnum <= 64 and not found_load:
-            return False
-        return True
-    except Exception:
-        return True
-
-
-def _loader_candidate_is_viable(path):
-    """
-    Whether the PT_INTERP loader itself can be loaded: it must be a
-    binary in a format this platform executes (a script loader fails),
-    with a conclusively valid header. Its own PT_INTERP, if any, is
-    not honored by the kernel and is not checked. A loader that
-    cannot be read here is not a conclusive failure.
-    """
-    try:
-        with open(path, "rb") as stream:
-            chunk = stream.read(8192)
-            if chunk.startswith(b"#!"):
-                return False
-            if sys.platform == "darwin":
-                return _binary_candidate_is_viable(chunk, stream)
-            if not chunk.startswith(b"\x7fELF"):
-                return False
-            try:
-                size = os.fstat(stream.fileno()).st_size
-            except Exception:
-                size = None
-            return _elf_candidate_is_viable(chunk, stream, size=size, check_interp=False)
-    except Exception:
-        return True
-
-
-def _binary_candidate_is_viable(chunk, stream, cwd=None):
-    """
-    Whether a file without a shebang is in a binary format this
-    platform's kernel executes: a plain text file fails with ENOEXEC,
-    and so does a binary for a different platform.
-    """
-    if sys.platform == "darwin":
-        return chunk.startswith((b"\xfe\xed\xfa", b"\xce\xfa\xed", b"\xcf\xfa\xed", b"\xca\xfe\xba\xbe"))
-    if chunk.startswith(b"\x7fELF"):
-        try:
-            size = os.fstat(stream.fileno()).st_size
-        except Exception:
-            size = None
-        return _elf_candidate_is_viable(chunk, stream, size=size, cwd=cwd)
-    # Not a natively executable format: conclusively unexecutable
-    # only when no binfmt_misc handler (i.e.: Wine for PE binaries)
-    # is registered that could run it.
-    return _binfmt_misc_has_handlers()
-
-
-def _execve_candidate_is_viable(candidate_path, cwd=None, _depth=0):
-    """
-    Whether an execve of this file can succeed at all, which is what
-    makes fork_exec move on to the next entry in the executable list.
-    A file that is not executable fails, and so does a script whose
-    shebang program cannot itself be executed (the kernel reports the
-    missing interpreter as the exec failure, recursing through nested
-    shebangs) and a text file without a shebang (ENOEXEC). A file that
-    cannot be read here (an execute-only binary still runs) is treated
-    as viable: its execve succeeds, even if the program it launches
-    then fails on its own.
-    """
-    if not os.access(candidate_path, os.X_OK):
-        return False
-    try:
-        with open(candidate_path, "rb") as stream:
-            chunk = stream.read(8192)
-            if not chunk.startswith(b"#!"):
-                return _binary_candidate_is_viable(chunk, stream, cwd=cwd)
-            # The kernel parses the shebang from a fixed-size window
-            # (512 bytes on macOS, 256 elsewhere): a long optional
-            # argument is truncated, but an interpreter pathname that
-            # is not terminated within the window (by a blank, a
-            # newline, or a NUL) cannot be launched at all.
-            window = chunk[:_SHEBANG_WINDOW]
-            first_line = window.split(b"\n", 1)[0].split(b"\x00", 1)[0]
-            body = first_line[2:].lstrip(b" \t")
-            if (
-                len(window) == _SHEBANG_WINDOW
-                and b"\n" not in window
-                and b"\x00" not in window
-                and b" " not in body
-                and b"\t" not in body
-            ):
-                return False
-    except Exception:
-        return True
-    if _depth >= 5:
-        # The kernel gives up on nested shebangs past a fixed depth.
-        return False
-    # The kernel takes the interpreter pathname up to the first blank:
-    # a carriage return before that blank is part of the pathname (and
-    # makes it not exist), while one after it lands in the argument
-    # passed to an existing interpreter, whose execve still succeeds.
-    line = first_line[2:].rstrip(b"\n").lstrip(b" \t")
-    end = len(line)
-    for sep in (b" ", b"\t"):
-        i = line.find(sep)
-        if i != -1:
-            end = min(end, i)
-    if end == 0:
-        return False
-    program = os.fsdecode(line[:end])
-    if not os.path.isabs(program):
-        base = os.fsdecode(cwd) if cwd is not None else os.getcwd()
-        program = os.path.join(base, program)
-    if not os.path.isfile(program):
-        return False
-    return _execve_candidate_is_viable(program, cwd=cwd, _depth=_depth + 1)
-
-
 def _select_fork_exec_executable(executable_list, cwd=None):
     """
-    The entry of fork_exec's executable list that will actually run:
-    fork_exec tries each entry in order until an execve succeeds, so
-    this is the first viable entry (relative entries resolve against
-    the child's working directory). When no entry is viable, the first
-    existing entry is returned so the launch fails as it would have
-    without patching.
+    The entry of fork_exec's executable list to base patching on: the
+    first entry that exists (relative entries resolve against the
+    child's working directory). fork_exec tries each entry in order
+    until an execve succeeds, but which entry that turns out to be
+    cannot be predicted reliably from this process: the child's cwd,
+    credentials, permissions, mounts or binfmt handlers may differ,
+    or change before the exec (i.e.: through preexec_fn). So no later
+    entry is ever substituted for the first existing one based on
+    probing: if that entry is not a patchable python shebang script,
+    the launch is left unchanged.
     """
-    first_existing = None
     for candidate in executable_list:
         candidate_path = candidate
         if cwd is not None and not os.path.isabs(os.fsdecode(candidate)):
             candidate_path = os.path.join(os.fsdecode(cwd), os.fsdecode(candidate))
-        if not os.path.isfile(candidate_path):
-            continue
-        if first_existing is None:
-            first_existing = candidate
-        if _execve_candidate_is_viable(candidate_path, cwd=cwd):
+        if os.path.isfile(candidate_path):
             return candidate
-    return first_existing
+    return None
 
 
 def _patch_fork_exec_args(args, other_args):
     """
     Shared patching for the fork_exec hooks: select the executable
-    that will actually run from the executable list and patch the
-    launch based on it, replacing the list with the program to launch
-    through when the selection is a python shebang script.
+    from the executable list and patch the launch based on it,
+    replacing the list with the program to launch through when the
+    selection is a python shebang script.
     """
     env_list = other_args[4] if len(other_args) > 4 else None
     cwd = other_args[3] if len(other_args) > 3 else None
     actual_executable = None
+    existing = []
     if other_args:
         actual_executable = _select_fork_exec_executable(other_args[0], cwd=cwd)
+        for candidate in other_args[0]:
+            candidate_path = candidate
+            if cwd is not None and not os.path.isabs(os.fsdecode(candidate)):
+                candidate_path = os.path.join(os.fsdecode(cwd), os.fsdecode(candidate))
+            if os.path.isfile(candidate_path):
+                existing.append(candidate)
     # The selected entry is a literal path (the list is already the
     # result of the caller's PATH expansion): it must not be searched
     # through PATH again, which could select a different file.
-    args, executable = _patch_args_for_launch(
+    new_args, executable = _patch_args_for_launch(
         actual_executable, args, env=env_list, cwd=cwd, search_path=False
     )
+    if executable is not None and len(existing) > 1:
+        # Replacing the list with the single program to launch
+        # through would discard fork_exec's native fallback: with
+        # more than one existing entry, a later entry may be the one
+        # that runs when the first entry's exec fails in a way that
+        # cannot be predicted from here, so the launch is left
+        # unchanged instead. (A patch that keeps the list, i.e. one
+        # with no replacement executable, keeps the fallback and is
+        # applied as usual.)
+        return args, other_args
+    args = new_args
     if executable is not None and other_args:
         if other_args[0] and isinstance(other_args[0][0], bytes) != isinstance(executable, bytes):
             executable = _get_str_type_compatible(other_args[0][0], executable)
