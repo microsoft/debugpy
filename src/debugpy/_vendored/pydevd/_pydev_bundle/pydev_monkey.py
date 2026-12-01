@@ -413,13 +413,6 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool,
     if not first_line.startswith(b"#!"):
         return None
 
-    # Parse at the byte level, following the kernel: the shebang ends
-    # at the first newline or NUL, and blanks (space and tab) are the
-    # only separators. Any other byte stays part of the interpreter
-    # pathname or of the argument: a vertical tab or form feed is not
-    # a separator, and bytes that are not valid UTF-8 in the pathname
-    # make it a name that cannot be launched. Neither may be
-    # normalized into a valid python launch here.
     line = first_line[2:].split(b"\n", 1)[0].split(b"\x00", 1)[0].strip(b" \t")
     if not line:
         return None
@@ -446,10 +439,6 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool,
         # launch failure instead of rewriting it into a working one.
         return None
     if not _shebang_program_is_launchable(program_path):
-        # The program is not in an executable format at all (i.e.: a
-        # plain text file without a shebang of its own): its exec
-        # fails with ENOEXEC, so preserve the native launch instead
-        # of rewriting it into one that cannot run either.
         return None
 
     if os.path.basename(interpreter) == "env":
@@ -461,14 +450,6 @@ def _parse_shebang(path, cwd=None, env=None) -> tuple[str, list[str], str, bool,
         # handled.
         if '"' in rest or "'" in rest or "\\" in rest or "$" in rest:
             return None
-        # Without -S, env receives the rest as a single argument: it
-        # is split here on blanks (space and tab) only, like the
-        # kernel, and other whitespace stays part of a token (i.e.: a
-        # vertical tab used as a separator makes it one long name for
-        # env, not separate arguments, so such launches are left
-        # unchanged). env -S instead re-splits the argument it
-        # receives with its own rules, which treat all ASCII
-        # whitespace as a separator.
         split_args = rest.startswith("-S") and (len(rest) == 2 or rest[2] in " \t\x0b\x0c")
         if split_args:
             args = [token for token in re.split("[ \t\x0b\x0c]+", rest[2:]) if token]
@@ -1515,14 +1496,6 @@ def _patch_fork_exec_args(args, other_args):
         actual_executable, args, env=env_list, cwd=cwd, search_path=False
     )
     if executable is not None and len(existing) > 1:
-        # Replacing the list with the single program to launch
-        # through would discard fork_exec's native fallback: with
-        # more than one existing entry, a later entry may be the one
-        # that runs when the first entry's exec fails in a way that
-        # cannot be predicted from here, so the launch is left
-        # unchanged instead. (A patch that keeps the list, i.e. one
-        # with no replacement executable, keeps the fallback and is
-        # applied as usual.)
         return args, other_args
     args = new_args
     if executable is not None and other_args:

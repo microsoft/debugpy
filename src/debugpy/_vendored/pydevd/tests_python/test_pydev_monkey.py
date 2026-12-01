@@ -598,11 +598,6 @@ def test_monkey_patch_args_shebang_env_split_quoted_script(tmp_path) -> None:
     sys.platform == "win32", reason="Shebang execution is not supported on Windows."
 )
 def test_monkey_patch_args_shebang_text_interpreter_script(tmp_path, monkeypatch) -> None:
-    # The program named by the shebang must be in an executable
-    # format: a plain text file named like a python interpreter
-    # fails with ENOEXEC natively, so the launch is left unchanged
-    # instead of being rewritten to run through that file. (No
-    # binfmt_misc handler is registered that could run it either.)
     monkeypatch.setattr(pydev_monkey, "_binfmt_misc_has_handlers", lambda: False)
 
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
@@ -653,10 +648,6 @@ def test_monkey_patch_args_shebang_crlf_script(tmp_path) -> None:
     sys.platform == "win32", reason="Shebang execution is not supported on Windows."
 )
 def test_monkey_patch_args_shebang_non_utf8_interpreter_script(tmp_path) -> None:
-    # Bytes that are not valid UTF-8 in the interpreter pathname are
-    # part of the name the kernel tries to launch (and fails): they
-    # must not be dropped to normalize the shebang into a valid
-    # python launch.
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
     script = tmp_path / "child_script"
     script.write_bytes(b"#!/usr/bin/python3\xff\nprint('hello')\n")
@@ -671,11 +662,6 @@ def test_monkey_patch_args_shebang_non_utf8_interpreter_script(tmp_path) -> None
     sys.platform == "win32", reason="Shebang execution is not supported on Windows."
 )
 def test_monkey_patch_args_shebang_vertical_tab_separator_script(tmp_path) -> None:
-    # The kernel separates the interpreter pathname from its argument
-    # with blanks (space and tab) only: a vertical tab or a form feed
-    # is part of the pathname, so such shebangs fail to launch
-    # natively and must be left unchanged instead of being split
-    # into a valid python launch.
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
     script = tmp_path / "child_script"
     for sep in (b"\x0b", b"\x0c"):
@@ -686,12 +672,10 @@ def test_monkey_patch_args_shebang_vertical_tab_separator_script(tmp_path) -> No
         check: list[str] = [str(script), "bar"]
         assert pydev_monkey.patch_args(check[:]) == check
 
-    # A vertical tab right after #! is not a separator either.
     script.write_bytes(b"#!\x0b/usr/bin/python3\nprint('hello')\n")
     script.chmod(0o755)
     assert pydev_monkey._parse_shebang(str(script)) is None
 
-    # Space and tab stay valid separators.
     script.write_bytes(b"#!/usr/bin/python3\t-O\nprint('hello')\n")
     script.chmod(0o755)
     assert pydev_monkey._parse_shebang(str(script)) is not None
@@ -701,11 +685,6 @@ def test_monkey_patch_args_shebang_vertical_tab_separator_script(tmp_path) -> No
     sys.platform == "win32", reason="Shebang execution is not supported on Windows."
 )
 def test_monkey_patch_args_shebang_env_split_other_whitespace_script(tmp_path) -> None:
-    # env -S re-splits the argument it receives with its own rules,
-    # which treat all ASCII whitespace as a separator (verified
-    # against GNU env): a vertical tab or form feed between the
-    # interpreter and its flag is a valid env -S launch, unlike the
-    # direct and plain env forms above.
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
     script = tmp_path / "child_script"
     for sep in (b"\x0b", b"\x0c"):
@@ -1414,16 +1393,6 @@ def test_shebang_execve_executable_mismatch(tmp_path) -> None:
     sys.platform == "win32", reason="Shebang execution is not supported on Windows."
 )
 def test_fork_exec_first_existing_candidate_is_not_skipped(tmp_path) -> None:
-    # Conservative fallback, documented: fork_exec tries the
-    # executable list entries in order until one execve succeeds, but
-    # which entry that is cannot be predicted reliably from the
-    # parent (the child's cwd, credentials, permissions, mounts or
-    # binfmt handlers may differ, or change before the exec). So
-    # patching is based on the first existing entry only and never
-    # probes ahead to a later one: here the first existing entry is a
-    # script whose shebang interpreter does not exist, and even
-    # though the later entry is a patchable python script, the launch
-    # is left unchanged, exactly as it would run without patching.
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
     bad_dir = tmp_path / "bad"
     bad_dir.mkdir()
@@ -1440,7 +1409,6 @@ def test_fork_exec_first_existing_candidate_is_not_skipped(tmp_path) -> None:
     assert pydev_monkey._select_fork_exec_executable(
         [str(bad_script), str(good_script)]
     ) == str(bad_script)
-    # Only entries that do not exist at all are passed over.
     assert pydev_monkey._select_fork_exec_executable(
         [str(tmp_path / "missing"), str(good_script)]
     ) == str(good_script)
@@ -1458,13 +1426,6 @@ def test_fork_exec_first_existing_candidate_is_not_skipped(tmp_path) -> None:
     sys.platform == "win32", reason="Shebang execution is not supported on Windows."
 )
 def test_fork_exec_replacement_kept_only_without_fallback(tmp_path) -> None:
-    # Replacing the executable list with the program to launch
-    # through is only done when there is no native fallback to lose:
-    # with a second existing entry, fork_exec might run that entry
-    # when the first one's exec fails in a way that cannot be
-    # predicted from the parent, so a patch that would replace the
-    # list is dropped and the launch is left unchanged. With the
-    # script as the only existing entry, the same patch is applied.
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
     script = tmp_path / "child_script"
     script.write_text("#!/usr/bin/env python3\nprint('hello')\n")
@@ -1495,9 +1456,6 @@ def test_fork_exec_conservative_fallback_through_subprocess(tmp_path) -> None:
     # End to end through subprocess: the executable list CPython builds
     # from PATH starts with a script whose shebang interpreter is
     # missing, and the working script behind it is the one that runs
-    # natively. Patching does not probe ahead to it (see
-    # test_fork_exec_first_existing_candidate_is_not_skipped), so it
-    # runs unattached, exactly as the native launch would.
     import subprocess
 
     bad_dir = tmp_path / "bad"
@@ -1536,8 +1494,6 @@ def test_fork_exec_conservative_fallback_through_subprocess(tmp_path) -> None:
     )
     assert "CHILD RAN" in out.stdout
     assert "BAD RAN" not in out.stdout
-    # The child ran through the plain interpreter, not pydevd: no
-    # pydevd bootstrap arguments appear in what it printed.
     assert "--file" not in out.stdout
 
 
@@ -1589,8 +1545,6 @@ def test_shebang_launch_executable_mismatch_non_utf8_bytes(tmp_path) -> None:
 )
 def test_fork_exec_candidate_non_utf8_shebang_program(tmp_path) -> None:
     # A shebang program whose path is not valid UTF-8 is still the
-    # program the kernel would run: the entry is the first existing
-    # one and stays the selection.
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
     program = os.fsencode(tmp_path) + b"/env_\xff"
     with open(program, "wb") as stream:
@@ -1662,7 +1616,6 @@ def test_monkey_patch_args_shebang_python_named_script(tmp_path) -> None:
 )
 def test_monkey_patch_args_shebang_line_too_long(tmp_path) -> None:
     # A shebang line beyond the kernel's 256-byte buffer cannot be
-    # launched as a script at all: the args are left unchanged.
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
     script = tmp_path / "child_script"
     script.write_text(
@@ -1679,10 +1632,6 @@ def test_monkey_patch_args_shebang_line_too_long(tmp_path) -> None:
 )
 def test_fork_exec_candidate_shebang_long_argument(tmp_path) -> None:
     # A shebang whose optional argument runs past the kernel's
-    # buffer is truncated by the kernel, not rejected: the entry
-    # stays the selection (unlike a pathname that is itself
-    # unterminated there, covered by
-    # test_monkey_patch_args_shebang_line_too_long).
     SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
     script = tmp_path / "long_arg_script"
     script.write_text("#!/bin/true " + "x" * 300 + "\n")
