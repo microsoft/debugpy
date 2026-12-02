@@ -228,7 +228,7 @@ cdef FuncCodeInfo get_func_code_info(ThreadInfo thread_info, PyFrameObject * fra
     cdef object main_debugger = GlobalDebuggerHolder.global_dbg
     thread_info.force_stay_in_untraced_mode = False  # This is an output value of the function.
 
-    cdef PyObject * extra
+    cdef void * extra
     _PyCode_GetExtra(<PyObject *> code_obj, _code_extra_index, & extra)
     if extra is not NULL:
         extra_obj = <PyObject *> extra
@@ -475,9 +475,9 @@ cdef bint IS_PY_39_OWNARDS = sys.version_info[:2] >= (3, 9)
 def frame_eval_func():
     cdef PyThreadState *state = PyThreadState_Get()
     if IS_PY_39_OWNARDS:
-        state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_39
+        state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_39
     else:
-        state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_38
+        state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_38
     dummy_tracing_holder.set_trace_func(dummy_trace_dispatch)
 
 

@@ -67,9 +67,9 @@ cdef extern from "Python.h":
     object PyObject_GetAttrString(object o, char *attr_name)
 
 cdef extern from "pystate.h":
-    # ctypedef PyObject* _PyFrameEvalFunction(PyThreadState* tstate, PyFrameObject *frame, int exc)
-    # ctypedef PyObject* _PyFrameEvalFunction(PyFrameObject *frame, int exc)
-    ctypedef PyObject* _PyFrameEvalFunction(...)
+    # ctypedef PyObject* (*_PyFrameEvalFunction)(PyThreadState* tstate, PyFrameObject *frame, int exc)
+    # ctypedef PyObject* (*_PyFrameEvalFunction)(PyFrameObject *frame, int exc)
+    ctypedef PyObject* (*_PyFrameEvalFunction)(...)
 
     ctypedef struct PyInterpreterState:
         PyInterpreterState *next

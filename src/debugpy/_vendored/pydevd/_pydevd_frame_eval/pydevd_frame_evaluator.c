@@ -7656,7 +7656,7 @@ static struct __pyx_obj_18_pydevd_frame_eval_22pydevd_frame_evaluator_FuncCodeIn
 
 static struct __pyx_obj_18_pydevd_frame_eval_22pydevd_frame_evaluator_FuncCodeInfo *__pyx_f_18_pydevd_frame_eval_22pydevd_frame_evaluator_get_func_code_info(struct __pyx_obj_18_pydevd_frame_eval_22pydevd_frame_evaluator_ThreadInfo *__pyx_v_thread_info, PyFrameObject *__pyx_v_frame_obj, PyCodeObject *__pyx_v_code_obj) {
   PyObject *__pyx_v_main_debugger = 0;
-  PyObject *__pyx_v_extra;
+  void *__pyx_v_extra;
   PyObject *__pyx_v_extra_obj;
   struct __pyx_obj_18_pydevd_frame_eval_22pydevd_frame_evaluator_FuncCodeInfo *__pyx_v_func_code_info_obj = NULL;
   PyObject *__pyx_v_co_filename = 0;
@@ -7711,13 +7711,13 @@ static struct __pyx_obj_18_pydevd_frame_eval_22pydevd_frame_evaluator_FuncCodeIn
  *     cdef object main_debugger = GlobalDebuggerHolder.global_dbg
  *     thread_info.force_stay_in_untraced_mode = False  # This is an output value of the function.             # <<<<<<<<<<<<<<
  * 
- *     cdef PyObject * extra
+ *     cdef void * extra
 */
   __pyx_v_thread_info->force_stay_in_untraced_mode = 0;
 
   /* "_pydevd_frame_eval/pydevd_frame_evaluator.pyx":232
  * 
- *     cdef PyObject * extra
+ *     cdef void * extra
  *     _PyCode_GetExtra(<PyObject *> code_obj, _code_extra_index, & extra)             # <<<<<<<<<<<<<<
  *     if extra is not NULL:
  *         extra_obj = <PyObject *> extra
@@ -7725,7 +7725,7 @@ static struct __pyx_obj_18_pydevd_frame_eval_22pydevd_frame_evaluator_FuncCodeIn
   (void)(_PyCode_GetExtra(((PyObject *)__pyx_v_code_obj), __pyx_v_18_pydevd_frame_eval_22pydevd_frame_evaluator__code_extra_index, (&__pyx_v_extra)));
 
   /* "_pydevd_frame_eval/pydevd_frame_evaluator.pyx":233
- *     cdef PyObject * extra
+ *     cdef void * extra
  *     _PyCode_GetExtra(<PyObject *> code_obj, _code_extra_index, & extra)
  *     if extra is not NULL:             # <<<<<<<<<<<<<<
  *         extra_obj = <PyObject *> extra
@@ -7814,7 +7814,7 @@ static struct __pyx_obj_18_pydevd_frame_eval_22pydevd_frame_evaluator_FuncCodeIn
     }
 
     /* "_pydevd_frame_eval/pydevd_frame_evaluator.pyx":233
- *     cdef PyObject * extra
+ *     cdef void * extra
  *     _PyCode_GetExtra(<PyObject *> code_obj, _code_extra_index, & extra)
  *     if extra is not NULL:             # <<<<<<<<<<<<<<
  *         extra_obj = <PyObject *> extra
@@ -12249,7 +12249,7 @@ static PyObject *__pyx_pf_18_pydevd_frame_eval_22pydevd_frame_evaluator_16frame_
  * def frame_eval_func():
  *     cdef PyThreadState *state = PyThreadState_Get()             # <<<<<<<<<<<<<<
  *     if IS_PY_39_OWNARDS:
- *         state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_39
+ *         state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_39
 */
   __pyx_v_state = PyThreadState_Get();
 
@@ -12257,7 +12257,7 @@ static PyObject *__pyx_pf_18_pydevd_frame_eval_22pydevd_frame_evaluator_16frame_
  * def frame_eval_func():
  *     cdef PyThreadState *state = PyThreadState_Get()
  *     if IS_PY_39_OWNARDS:             # <<<<<<<<<<<<<<
- *         state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_39
+ *         state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_39
  *     else:
 */
   if (__pyx_v_18_pydevd_frame_eval_22pydevd_frame_evaluator_IS_PY_39_OWNARDS) {
@@ -12265,37 +12265,37 @@ static PyObject *__pyx_pf_18_pydevd_frame_eval_22pydevd_frame_evaluator_16frame_
     /* "_pydevd_frame_eval/pydevd_frame_evaluator.pyx":478
  *     cdef PyThreadState *state = PyThreadState_Get()
  *     if IS_PY_39_OWNARDS:
- *         state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_39             # <<<<<<<<<<<<<<
+ *         state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_39             # <<<<<<<<<<<<<<
  *     else:
- *         state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_38
+ *         state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_38
 */
-    __pyx_v_state->interp->eval_frame = ((_PyFrameEvalFunction *)__pyx_f_18_pydevd_frame_eval_22pydevd_frame_evaluator_get_bytecode_while_frame_eval_39);
+    __pyx_v_state->interp->eval_frame = ((_PyFrameEvalFunction)__pyx_f_18_pydevd_frame_eval_22pydevd_frame_evaluator_get_bytecode_while_frame_eval_39);
 
     /* "_pydevd_frame_eval/pydevd_frame_evaluator.pyx":477
  * def frame_eval_func():
  *     cdef PyThreadState *state = PyThreadState_Get()
  *     if IS_PY_39_OWNARDS:             # <<<<<<<<<<<<<<
- *         state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_39
+ *         state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_39
  *     else:
 */
     goto __pyx_L3;
   }
 
   /* "_pydevd_frame_eval/pydevd_frame_evaluator.pyx":480
- *         state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_39
+ *         state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_39
  *     else:
- *         state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_38             # <<<<<<<<<<<<<<
+ *         state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_38             # <<<<<<<<<<<<<<
  *     dummy_tracing_holder.set_trace_func(dummy_trace_dispatch)
  * 
 */
   /*else*/ {
-    __pyx_v_state->interp->eval_frame = ((_PyFrameEvalFunction *)__pyx_f_18_pydevd_frame_eval_22pydevd_frame_evaluator_get_bytecode_while_frame_eval_38);
+    __pyx_v_state->interp->eval_frame = ((_PyFrameEvalFunction)__pyx_f_18_pydevd_frame_eval_22pydevd_frame_evaluator_get_bytecode_while_frame_eval_38);
   }
   __pyx_L3:;
 
   /* "_pydevd_frame_eval/pydevd_frame_evaluator.pyx":481
  *     else:
- *         state.interp.eval_frame = <_PyFrameEvalFunction *> get_bytecode_while_frame_eval_38
+ *         state.interp.eval_frame = <_PyFrameEvalFunction> get_bytecode_while_frame_eval_38
  *     dummy_tracing_holder.set_trace_func(dummy_trace_dispatch)             # <<<<<<<<<<<<<<
  * 
  * 
