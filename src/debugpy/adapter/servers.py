@@ -168,6 +168,9 @@ class Connection(object):
         # to be unblocked.
         if is_first_server:
             return
+        with _lock:
+            if self.server is not None:
+                return
         log.info("No clients to wait for - unblocking {0}.", self)
         try:
             self.channel.request("initialize", {"adapterID": "debugpy"})
@@ -230,6 +233,16 @@ class Connection(object):
                 raise ValueError
             log.info("Attaching {0} to {1}", self, session)
             self.server = Server(session, self)
+            replaced_sessions = [
+                conn.server.session
+                for conn in _connections
+                if conn.pid == self.pid
+                and conn.process_replaced
+                and conn.server is not None
+            ]
+
+        for replaced_session in replaced_sessions:
+            replaced_session.notify_changed()
 
 
 class Server(components.Component):
@@ -365,8 +378,8 @@ class Server(components.Component):
         if event("pydevdReason", str, optional=True) == "processReplaced":
             # The parent process used some API like exec() that replaced it with another
             # process in situ. The connection will shut down immediately afterwards, but
-            # we need to keep the corresponding session alive long enough to report the
-            # subprocess to it.
+            # we need to keep the corresponding session alive until the subprocess has
+            # attached to the session that the client starts for it.
             self.connection.process_replaced = True
         else:
             # If there is a launcher, it's handling the exit code.
@@ -387,8 +400,8 @@ class Server(components.Component):
 
     def disconnect(self):
         if self.connection.process_replaced:
-            # Wait for the replacement server to connect to the adapter, and to report
-            # itself to the client for this session if there is one.
+            # Wait for the replacement server to connect to the adapter, and to attach
+            # to the session that the client for this session starts for it, if any.
             log.info("{0} is waiting for replacement subprocess.", self)
             session = self.session
             if not session.client or not session.client.is_connected:
@@ -401,7 +414,7 @@ class Server(components.Component):
                         not session.client
                         or not session.client.is_connected
                         or any(
-                            conn.pid == self.pid
+                            conn.pid == self.pid and conn.server is not None
                             for conn in session.client.known_subprocesses
                         )
                     ),

@@ -6,10 +6,12 @@ import os
 import psutil
 import pytest
 import sys
+import time
 
 import debugpy
 import tests
-from tests import debug, log, timeline
+from debugpy.common import messaging
+from tests import debug, log, timeline, watchdog
 from tests.debug import runners
 from tests.patterns import some
 
@@ -618,6 +620,76 @@ def test_subprocess_replace(pyfile, target, run):
             child_pid = backchannel.receive()
             assert child_pid == child_config["subProcessId"]
             assert str(child_pid) in child_config["name"]
+
+
+@pytest.mark.parametrize("run", runners.all_attach_connect)
+@pytest.mark.skipif(sys.platform == "win32", reason="os.exec() is specific to POSIX")
+def test_subprocess_replace_slow_client(pyfile, target, run):
+    @pyfile
+    def child():
+        import os
+        import sys
+
+        assert "debugpy" in sys.modules
+
+        from debuggee import backchannel
+
+        backchannel.send(os.getpid())  # @bp
+
+    @pyfile
+    def parent():
+        import debuggee
+        import os
+        import sys
+
+        debuggee.setup()
+        os.execl(sys.executable, sys.executable, sys.argv[1])
+
+    with debug.Session() as parent_session:
+        parent_session.capabilities["supportsStartDebuggingRequest"] = True
+        process_request = parent_session._process_request
+
+        def leave_start_debugging_unanswered(request):
+            if request.command != "startDebugging":
+                return process_request(request)
+            parent_session.timeline.record_request(request, block=False)
+            pid = request("configuration", dict)("subProcessId", int)
+            watchdog.register_spawn(
+                pid, f"{parent_session.debuggee_id}-subprocess-{pid}"
+            )
+            return messaging.NO_RESPONSE
+
+        parent_session._process_request = leave_start_debugging_unanswered
+        backchannel = parent_session.open_backchannel()
+        with run(parent_session, target(parent, args=[child])):
+            pass
+
+        subprocess_request = parent_session.timeline.wait_for_next(
+            timeline.Request("startDebugging")
+        )
+        child_config = dict(subprocess_request.arguments("configuration", dict))
+        child_config["request"] = "attach"
+
+        time.sleep(2)
+        with parent_session.timeline.unfrozen():
+            parent_session.timeline.mark("child session starting")
+        parent_session.timeline.expect_not_realized(timeline.Event("terminated"))
+        parent_session.proceed()
+
+        with debug.Session(child_config) as child_session:
+            with child_session.start():
+                parent_session.wait_for_terminated()
+                parent_session.disconnect(force=True)
+                child_session.set_breakpoints(child, all)
+
+            child_session.wait_for_stop(
+                "breakpoint",
+                expected_frames=[some.dap.frame(child, line="bp")],
+            )
+            child_session.request_continue()
+
+            child_pid = backchannel.receive()
+            assert child_pid == child_config["subProcessId"]
 
 
 @pytest.mark.parametrize("run", runners.all_launch)
