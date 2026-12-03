@@ -272,6 +272,10 @@ def listen(address, settrace_kwargs, in_process_debug_adapter=False):
     if "error" in endpoints:
         raise RuntimeError(str(endpoints["error"]))
 
+    # The adapter has no stdio left to report this on, so it is reported here.
+    if "warning" in endpoints:
+        log.warning("{0}", endpoints["warning"])
+
     try:
         server_host = str(endpoints["server"]["host"])
         server_port = int(endpoints["server"]["port"])
