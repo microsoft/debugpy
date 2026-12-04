@@ -1470,6 +1470,31 @@ def _select_fork_exec_executable(executable_list, cwd=None):
     return None
 
 
+def _fork_exec_child_setup_may_change_viability(other_args):
+    """
+    Whether fork_exec's child setup can change whether the selected
+    executable can be executed after this process checks it: a
+    preexec_fn (the only callable among fork_exec's arguments after
+    the environment) can change anything in the child before exec,
+    and the gid, extra groups and uid applied in the child decide
+    which permission bits apply to it. Those three always sit just
+    before the child umask and the preexec_fn, which is the last
+    argument except in CPython versions that append a boolean
+    allow_vfork flag after it, so they are located from the
+    preexec_fn rather than by absolute position.
+    """
+    for arg in other_args[5:]:
+        if callable(arg):
+            return True
+    if len(other_args) < 20:
+        return False
+    preexec_index = -2 if isinstance(other_args[-1], bool) else -1
+    gid = other_args[preexec_index - 4]
+    extra_groups = other_args[preexec_index - 3]
+    uid = other_args[preexec_index - 2]
+    return gid is not None or extra_groups is not None or uid is not None
+
+
 def _patch_fork_exec_args(args, other_args):
     """
     Shared patching for the fork_exec hooks: select the executable
@@ -1495,7 +1520,7 @@ def _patch_fork_exec_args(args, other_args):
     new_args, executable = _patch_args_for_launch(
         actual_executable, args, env=env_list, cwd=cwd, search_path=False
     )
-    if executable is not None and len(existing) > 1:
+    if executable is not None and (len(existing) > 1 or _fork_exec_child_setup_may_change_viability(other_args)):
         return args, other_args
     args = new_args
     if executable is not None and other_args:

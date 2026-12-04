@@ -1363,30 +1363,75 @@ def test_shebang_launch_executable_mismatch_args(tmp_path) -> None:
 def test_shebang_execve_executable_mismatch(tmp_path) -> None:
     # End to end through os.execve, where the executable and argv[0]
     # legitimately differ: the script named by the executable is the
-    # one that must be attached.
+    # one that must be attached. The child must actually connect to a
+    # debugger and hit a breakpoint in the shebang script: merely
+    # seeing pydevd output would also pass when the bootstrap fails
+    # to connect and the script never runs.
+    import re
     import subprocess
+    import time
+    from urllib.parse import unquote_plus
+
+    from tests_python.debugger_unittest import AbstractWriterThread
 
     script = tmp_path / "child_script"
-    script.write_text("#!/usr/bin/env python3\nprint('CHILD RAN')\n")
+    script.write_text("#!/usr/bin/env python3\nx = 1\nprint('CHILD RAN', x)\n")
     script.chmod(0o755)
 
-    pydevd_dir = os.path.dirname(os.path.dirname(pydev_monkey.__file__))
-    harness = tmp_path / "harness.py"
-    harness.write_text(
-        "import os, sys\n"
-        "sys.path.insert(0, %r)\n"
-        "from _pydev_bundle import pydev_monkey\n"
-        "from pydevd import SetupHolder\n"
-        "SetupHolder.setup = {'client': '127.0.0.1', 'port': '0', 'multiprocess': True}\n"
-        "pydev_monkey.patch_new_process_functions()\n"
-        "os.execve(%r, ['custom_name', 'hello'], os.environ)\n" % (pydevd_dir, str(script))
-    )
-    out = subprocess.run(
-        [sys.executable, str(harness)], capture_output=True, text=True, timeout=60
-    )
-    assert "CHILD RAN" not in out.stdout
-    assert "CHILD RAN" not in out.stderr
-    assert "pydevd" in out.stdout + out.stderr
+    writer = AbstractWriterThread()
+    writer.start()
+    try:
+        deadline = time.time() + 30
+        while not hasattr(writer, "port"):
+            assert time.time() < deadline, "Debugger socket was not created."
+            time.sleep(0.05)
+
+        pydevd_dir = os.path.dirname(os.path.dirname(pydev_monkey.__file__))
+        harness = tmp_path / "harness.py"
+        harness.write_text(
+            "import os, sys\n"
+            "sys.path.insert(0, %r)\n"
+            "from _pydev_bundle import pydev_monkey\n"
+            "from pydevd import SetupHolder\n"
+            "SetupHolder.setup = {'client': '127.0.0.1', 'port': %r, 'multiprocess': True}\n"
+            "pydev_monkey.patch_new_process_functions()\n"
+            "os.execve(%r, ['custom_name', 'hello'], os.environ)\n"
+            % (pydevd_dir, str(writer.port), str(script))
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(harness)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        try:
+            deadline = time.time() + 30
+            while not writer.finished_initialization:
+                assert time.time() < deadline, "The shebang child did not connect to the debugger."
+                time.sleep(0.05)
+
+            writer.write_add_breakpoint(3, filename=str(script))
+            writer.write_make_initial_run()
+
+            hit_thread_id = None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                msg = unquote_plus(unquote_plus(writer.get_next_message("wait_for_breakpoint_hit", timeout=30)))
+                if not msg.startswith("105\t"):
+                    continue
+                thread_match = re.search(r'<thread id="([^"]+)" stop_reason="111"', msg)
+                frame_match = re.search(r'<frame id="[^"]+" name="[^"]+" file="([^"]+)" line="3"', msg)
+                if thread_match and frame_match and frame_match.group(1) == str(script):
+                    hit_thread_id = thread_match.group(1)
+                    break
+            assert hit_thread_id is not None, "No breakpoint hit in the shebang script."
+
+            writer.write_run_thread(hit_thread_id)
+            out, _err = proc.communicate(timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        assert proc.returncode == 0
+        assert "CHILD RAN" in out
+    finally:
+        writer.do_kill()
 
 
 @pytest.mark.skipif(
@@ -1447,6 +1492,104 @@ def test_fork_exec_replacement_kept_only_without_fallback(tmp_path) -> None:
     )
     assert new_other_args[0] == ("/usr/bin/env",)
     assert new_args[new_args.index("--file") + 1] == str(script)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Shebang execution is not supported on Windows."
+)
+def test_fork_exec_replacement_dropped_when_child_setup_changes_viability(tmp_path) -> None:
+    SetupHolder.setup = {"client": "127.0.0.1", "port": "0", "multiprocess": True}
+    script = tmp_path / "child_script"
+    script.write_text("#!/usr/bin/env python3\nprint('hello')\n")
+    script.chmod(0o755)
+
+    def make_other_args(tail=None):
+        other_args = [
+            (str(script),),
+            True,
+            (),
+            None,
+            None,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            True,
+            False,
+            None,
+            None,
+            None,
+            None,
+            -1,
+            None,
+            False,
+        ]
+        for index, value in (tail or {}).items():
+            other_args[index] = value
+        return tuple(other_args)
+
+    new_args, new_other_args = pydev_monkey._patch_fork_exec_args(["child_script", "hello"], make_other_args())
+    assert new_other_args[0] == ("/usr/bin/env",)
+    assert new_args[new_args.index("--file") + 1] == str(script)
+
+    for tail in ({20: lambda: None}, {16: 1000}, {17: [1000]}, {17: []}, {18: 1000}):
+        other_args = make_other_args(tail)
+        new_args, new_other_args = pydev_monkey._patch_fork_exec_args(["child_script", "hello"], other_args)
+        assert new_args == ["child_script", "hello"]
+        assert new_other_args == other_args
+
+    no_vfork_args = make_other_args({15: -1})[:-1]
+    new_args, new_other_args = pydev_monkey._patch_fork_exec_args(["child_script", "hello"], no_vfork_args)
+    assert new_other_args[0] == ("/usr/bin/env",)
+    assert new_args[new_args.index("--file") + 1] == str(script)
+
+    no_vfork_args = make_other_args({15: -1, 18: 1000})[:-1]
+    new_args, new_other_args = pydev_monkey._patch_fork_exec_args(["child_script", "hello"], no_vfork_args)
+    assert new_args == ["child_script", "hello"]
+    assert new_other_args == no_vfork_args
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Shebang execution is not supported on Windows."
+)
+def test_fork_exec_single_candidate_preexec_fn_through_subprocess(tmp_path) -> None:
+    import subprocess
+
+    script = tmp_path / "child_script"
+    script.write_text("#!/usr/bin/env python3\nprint('CHILD RAN')\n")
+    script.chmod(0o755)
+
+    pydevd_dir = os.path.dirname(os.path.dirname(pydev_monkey.__file__))
+    harness = tmp_path / "harness.py"
+    harness.write_text(
+        "import os, subprocess, sys\n"
+        "sys.path.insert(0, %r)\n"
+        "from _pydev_bundle import pydev_monkey\n"
+        "from pydevd import SetupHolder\n"
+        "SetupHolder.setup = {'client': '127.0.0.1', 'port': '0', 'multiprocess': True}\n"
+        "pydev_monkey.patch_new_process_functions()\n"
+        "script = %r\n"
+        "def make_nonexec():\n"
+        "    os.chmod(script, 0o600)\n"
+        "    if os.geteuid() == 0:\n"
+        "        os.setgroups([])\n"
+        "        os.setgid(65534)\n"
+        "        os.setuid(65534)\n"
+        "try:\n"
+        "    out = subprocess.run([script, 'hello'], preexec_fn=make_nonexec, capture_output=True, text=True, timeout=60)\n"
+        "    print('NO ERROR, rc:', out.returncode)\n"
+        "except PermissionError:\n"
+        "    print('PermissionError')\n" % (pydevd_dir, str(script))
+    )
+    out = subprocess.run(
+        [sys.executable, str(harness)], capture_output=True, text=True, timeout=60
+    )
+    assert "PermissionError" in out.stdout
+    assert "CHILD RAN" not in out.stdout
 
 
 @pytest.mark.skipif(
