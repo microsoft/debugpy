@@ -61,7 +61,7 @@ def override_build(cmds):
     try:
         build = cmds["build"]
     except KeyError:
-        from distutils.command.build import build
+        from setuptools.command.build import build
     original = build.finalize_options
     build.finalize_options = finalize_options
 

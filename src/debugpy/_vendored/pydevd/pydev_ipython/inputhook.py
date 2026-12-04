@@ -147,11 +147,9 @@ class InputHookManager(object):
             app = wx.App(redirect=False, clearSigInt=False)
         """
         import wx
-        from distutils.version import LooseVersion as V
+        from pydev_ipython.version import check_version
 
-        wx_version = V(wx.__version__).version  # @UndefinedVariable
-
-        if wx_version < [2, 8]:
+        if not check_version(wx.__version__, "2.8"):  # @UndefinedVariable
             raise ValueError("requires wxPython >= 2.8, but you have %s" % wx.__version__)  # @UndefinedVariable
 
         from pydev_ipython.inputhookwx import inputhook_wx
