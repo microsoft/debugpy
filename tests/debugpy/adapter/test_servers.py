@@ -3,6 +3,7 @@
 # for license information.
 
 import threading
+import types
 
 from debugpy import adapter
 from debugpy.adapter import servers, sessions
@@ -101,3 +102,65 @@ def test_connection_waits_for_actual_session_attachment(monkeypatch):
     assert len(connections) == 1
     assert connections[0].server is session.server
     assert not channel.closed
+
+
+class OrphanChannel(FakeChannel):
+    def __init__(self, stream, pid):
+        super().__init__(stream, pid)
+        self.unblocking = threading.Event()
+        self.attached = threading.Event()
+        self.requests = []
+
+    def request(self, command, arguments=None):
+        if command == "pydevdSystemInfo":
+            return super().request(command, arguments)
+        self.requests.append((command, self.attached.is_set()))
+        if command == "initialize":
+            self.unblocking.set()
+            self.attached.wait(1)
+        return {}
+
+
+def test_connection_is_not_attached_while_unblocked_as_orphan(monkeypatch):
+    pid = 1234
+    stream = FakeStream()
+    channel = OrphanChannel(stream, pid)
+    first_server = types.SimpleNamespace(pid=1)
+    session = sessions.Session()
+    errors = []
+
+    def attach_like_a_client():
+        try:
+            assert channel.unblocking.wait(5)
+            conn = servers.wait_for_connection(
+                session, lambda conn: conn.pid == pid, timeout=None
+            )
+            conn.attach_to_session(session)
+            channel.attached.set()
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(adapter, "access_token", None)
+    monkeypatch.setattr(servers, "access_token", None)
+    monkeypatch.setattr(servers, "_connections", [first_server])
+    monkeypatch.setattr(servers, "_connections_changed", threading.Event())
+    monkeypatch.setattr(
+        servers.messaging.JsonIOStream, "from_socket", lambda *_: stream
+    )
+    monkeypatch.setattr(servers.messaging, "JsonMessageChannel", lambda *_: channel)
+    monkeypatch.setattr(sessions, "get", lambda _pid: None)
+
+    attach_thread = threading.Thread(target=attach_like_a_client, daemon=True)
+    attach_thread.start()
+    connection = servers.Connection(object())
+    attach_thread.join(5)
+
+    assert not attach_thread.is_alive()
+    assert not errors
+    assert connection.server is session.server
+    assert channel.requests == [
+        ("initialize", False),
+        ("attach", False),
+        ("configurationDone", False),
+        ("disconnect", False),
+    ]
