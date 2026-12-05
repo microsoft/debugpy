@@ -3,6 +3,7 @@
 # for license information.
 
 import threading
+import types
 
 from debugpy import adapter
 from debugpy.adapter import servers, sessions
@@ -100,4 +101,83 @@ def test_connection_waits_for_actual_session_attachment(monkeypatch):
     assert not errors
     assert len(connections) == 1
     assert connections[0].server is session.server
+    assert not channel.closed
+
+
+class UnblockedChannel(FakeChannel):
+    def __init__(self, stream, pid):
+        super().__init__(stream, pid)
+        self.initialize_sent = threading.Event()
+        self.initialize_answered = threading.Event()
+        self.sent = []
+
+    def send_request(self, command, arguments=None):
+        self.sent.append(command)
+        if command == "initialize":
+            self.initialize_sent.set()
+        return UnblockRequest(self, command)
+
+    def request(self, command, arguments=None):
+        if command == "pydevdSystemInfo":
+            return super().request(command, arguments)
+        return self.send_request(command, arguments).wait_for_response()
+
+
+class UnblockRequest:
+    def __init__(self, channel, command):
+        self.channel = channel
+        self.command = command
+
+    def wait_for_response(self):
+        if self.command == "initialize":
+            self.channel.initialize_answered.wait()
+            raise RuntimeError("initialize failed")
+        return {}
+
+
+def test_client_attaches_while_unblocked_server_is_unresponsive(monkeypatch):
+    pid = 1234
+    stream = FakeStream()
+    channel = UnblockedChannel(stream, pid)
+    first_server = types.SimpleNamespace(pid=1, replacement=None)
+    session = sessions.Session()
+
+    monkeypatch.setattr(adapter, "access_token", None)
+    monkeypatch.setattr(servers, "access_token", None)
+    monkeypatch.setattr(servers, "_connections", [first_server])
+    monkeypatch.setattr(servers, "_connections_changed", threading.Event())
+    monkeypatch.setattr(
+        servers.messaging.JsonIOStream, "from_socket", lambda *_: stream
+    )
+    monkeypatch.setattr(servers.messaging, "JsonMessageChannel", lambda *_: channel)
+    monkeypatch.setattr(sessions, "get", lambda _pid: None)
+
+    unblock_thread = threading.Thread(
+        target=servers.Connection, args=(object(),), daemon=True
+    )
+    unblock_thread.start()
+    assert channel.initialize_sent.wait(5)
+    connection = servers.wait_for_connection(
+        session, lambda conn: conn.pid == pid, timeout=0
+    )
+    attach_thread = threading.Thread(
+        target=connection.attach_to_session, args=(session,), daemon=True
+    )
+    attach_thread.start()
+    attach_thread.join(5)
+    attached_while_unanswered = not attach_thread.is_alive()
+    sent_before_attach = list(channel.sent)
+    channel.initialize_answered.set()
+    attach_thread.join(5)
+    unblock_thread.join(5)
+
+    assert attached_while_unanswered
+    assert sent_before_attach == [
+        "initialize",
+        "attach",
+        "configurationDone",
+        "disconnect",
+    ]
+    assert not unblock_thread.is_alive()
+    assert connection.server is session.server
     assert not channel.closed
