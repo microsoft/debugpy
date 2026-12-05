@@ -52,6 +52,10 @@ class Connection(object):
     by another process, e.g. via exec().
     """
 
+    replacement: Connection | None
+
+    settled: bool
+
     server: Server | None
     """The Server component, if this debug server belongs to Session.
     """
@@ -68,6 +72,10 @@ class Connection(object):
         self.disconnected = False
 
         self.process_replaced = False
+
+        self.replacement = None
+
+        self.settled = False
 
         self.server = None
 
@@ -109,6 +117,15 @@ class Connection(object):
                     for conn in _connections
                 ):
                     raise KeyError(f"{self} is already connected to this adapter")
+
+                for conn in _connections:
+                    if (
+                        conn.pid == self.pid
+                        and conn.process_replaced
+                        and conn.replacement is None
+                    ):
+                        conn.replacement = self
+                        break
 
                 is_first_server = len(_connections) == 0
                 _connections.append(self)
@@ -170,18 +187,25 @@ class Connection(object):
         # to be unblocked.
         if is_first_server:
             return
-        with self.attach_lock:
-            if self.server is not None:
-                return
-            log.info("No clients to wait for - unblocking {0}.", self)
-            try:
-                self.channel.request("initialize", {"adapterID": "debugpy"})
-                self.channel.request("attach", {"subProcessId": self.pid})
-                self.channel.request("configurationDone")
-                self.channel.request("disconnect")
-            except Exception:
-                log.swallow_exception("Failed to unblock orphaned subprocess:")
-                self.channel.close()
+        try:
+            with self.attach_lock:
+                if self.server is not None:
+                    return
+                log.info("No clients to wait for - unblocking {0}.", self)
+                requests = [
+                    self.channel.send_request("initialize", {"adapterID": "debugpy"}),
+                    self.channel.send_request("attach", {"subProcessId": self.pid}),
+                    self.channel.send_request("configurationDone"),
+                    self.channel.send_request("disconnect"),
+                ]
+            self._settle()
+            for request in requests:
+                request.wait_for_response()
+        except Exception:
+            log.swallow_exception("Failed to unblock orphaned subprocess:")
+            with self.attach_lock:
+                if self.server is None:
+                    self.channel.close()
 
     def __str__(self):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
@@ -223,6 +247,7 @@ class Connection(object):
             elif self in _connections:
                 _connections.remove(self)
                 _connections_changed.set()
+        self._settle()
 
     def attach_to_session(self, session):
         """Attaches this server to the specified Session as a Server component.
@@ -235,16 +260,18 @@ class Connection(object):
                 raise ValueError
             log.info("Attaching {0} to {1}", self, session)
             self.server = Server(session, self)
+        self._settle()
+
+    def _settle(self):
+        self.settled = True
+        with _lock:
             replaced_sessions = [
                 conn.server.session
                 for conn in _connections
-                if conn.pid == self.pid
-                and conn.process_replaced
-                and conn.server is not None
+                if conn.replacement is self and conn.server is not None
             ]
-
-        for replaced_session in replaced_sessions:
-            replaced_session.notify_changed()
+        for session in replaced_sessions:
+            session.notify_changed()
 
 
 class Server(components.Component):
@@ -380,8 +407,8 @@ class Server(components.Component):
         if event("pydevdReason", str, optional=True) == "processReplaced":
             # The parent process used some API like exec() that replaced it with another
             # process in situ. The connection will shut down immediately afterwards, but
-            # we need to keep the corresponding session alive until the subprocess has
-            # attached to the session that the client starts for it.
+            # we need to keep the corresponding session alive until a client has attached
+            # the subprocess, or none is going to.
             self.connection.process_replaced = True
         else:
             # If there is a launcher, it's handling the exit code.
@@ -402,8 +429,8 @@ class Server(components.Component):
 
     def disconnect(self):
         if self.connection.process_replaced:
-            # Wait for the replacement server to connect to the adapter, and to attach
-            # to the session that the client for this session starts for it, if any.
+            # Wait for the replacement server to connect to the adapter, and for a client
+            # to attach it, unless none is going to.
             log.info("{0} is waiting for replacement subprocess.", self)
             session = self.session
             if not session.client or not session.client.is_connected:
@@ -415,9 +442,9 @@ class Server(components.Component):
                     lambda: (
                         not session.client
                         or not session.client.is_connected
-                        or any(
-                            conn.pid == self.pid and conn.server is not None
-                            for conn in session.client.known_subprocesses
+                        or (
+                            self.connection.replacement is not None
+                            and self.connection.replacement.settled
                         )
                     ),
                     timeout=60,

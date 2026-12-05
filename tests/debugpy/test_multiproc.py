@@ -41,6 +41,12 @@ def expected_subprocess_config(parent_session):
     return config
 
 
+def wait_for_terminated_before_replacement_timeout(session):
+    started = time.monotonic()
+    session.wait_for_terminated()
+    assert time.monotonic() - started < 30
+
+
 @pytest.mark.parametrize(
     "start_method",
     ["spawn"] if sys.platform == "win32" else ["spawn", "fork"],
@@ -690,6 +696,107 @@ def test_subprocess_replace_slow_client(pyfile, target, run):
 
             child_pid = backchannel.receive()
             assert child_pid == child_config["subProcessId"]
+
+
+@pytest.mark.parametrize("run", runners.all_attach_connect)
+@pytest.mark.parametrize("fate", ["start_fails", "killed"])
+@pytest.mark.skipif(sys.platform == "win32", reason="os.exec() is specific to POSIX")
+def test_subprocess_replace_never_attached(pyfile, target, run, fate):
+    @pyfile
+    def child():
+        import os
+
+        from debuggee import backchannel
+
+        backchannel.send(os.getpid())
+        assert backchannel.receive() == "proceed"
+
+    @pyfile
+    def parent():
+        import debuggee
+        import os
+        import sys
+
+        debuggee.setup()
+        os.execl(sys.executable, sys.executable, sys.argv[1])
+
+    with debug.Session() as parent_session:
+        parent_session.capabilities["supportsStartDebuggingRequest"] = True
+        process_request = parent_session._process_request
+
+        def fail_or_ignore_start_debugging(request):
+            if request.command != "startDebugging":
+                return process_request(request)
+            parent_session.timeline.record_request(request, block=False)
+            if fate == "start_fails":
+                raise request.cant_handle("Failed to start debugging")
+            return messaging.NO_RESPONSE
+
+        parent_session._process_request = fail_or_ignore_start_debugging
+        backchannel = parent_session.open_backchannel()
+        with run(parent_session, target(parent, args=[child])):
+            pass
+
+        start_request = parent_session.timeline.wait_for_next(
+            timeline.Request("startDebugging")
+        )
+        pid = start_request.arguments("configuration", dict)("subProcessId", int)
+        if fate == "killed":
+            psutil.Process(pid).kill()
+
+        wait_for_terminated_before_replacement_timeout(parent_session)
+
+        if fate == "start_fails":
+            assert backchannel.receive() == pid
+            backchannel.send("proceed")
+
+
+@pytest.mark.parametrize("run", runners.all_attach_connect)
+@pytest.mark.skipif(sys.platform == "win32", reason="os.exec() is specific to POSIX")
+def test_subprocess_replace_in_subprocess(pyfile, target, run):
+    @pyfile
+    def replacement():
+        import os
+
+        from debuggee import backchannel
+
+        backchannel.send(os.getpid())
+
+    @pyfile
+    def child():
+        import os
+        import sys
+
+        os.execl(sys.executable, sys.executable, sys.argv[1])
+
+    @pyfile
+    def parent():
+        import debuggee
+        import subprocess
+        import sys
+
+        debuggee.setup()
+        subprocess.check_call([sys.executable, sys.argv[1], sys.argv[2]])
+
+    with debug.Session() as parent_session:
+        parent_session.capabilities["supportsStartDebuggingRequest"] = True
+        backchannel = parent_session.open_backchannel()
+        with run(parent_session, target(parent, args=[child, replacement])):
+            pass
+
+        with parent_session.wait_for_next_subprocess() as child_session:
+            parent_session.proceed()
+            with child_session.start():
+                pass
+
+            with parent_session.wait_for_next_subprocess() as replacement_session:
+                with replacement_session.start():
+                    pass
+
+                wait_for_terminated_before_replacement_timeout(child_session)
+
+                pid = backchannel.receive()
+                assert pid == replacement_session.config["subProcessId"]
 
 
 @pytest.mark.parametrize("run", runners.all_launch)

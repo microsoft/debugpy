@@ -966,7 +966,7 @@ class Session(object):
             config = message.body
             assert "request" in config
         elif isinstance(message, timeline.RequestOccurrence):
-            config = dict(message.body("configuration", dict))
+            config = dict(message.arguments("configuration", dict))
             assert "request" not in config
             config["request"] = "attach"
         return Session(config)
