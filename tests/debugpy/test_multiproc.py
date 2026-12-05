@@ -449,6 +449,41 @@ def test_echo_and_shell(pyfile, target, run):
             pass
 
 
+@pytest.mark.parametrize("module", ["no_such_mod_xyz", "no_main_pkg"])
+def test_subprocess_missing_module(pyfile, target, run, module):
+    """
+    Checks https://github.com/microsoft/vscode-python-debugger/issues/737
+    """
+
+    @pyfile
+    def parent():
+        import debuggee
+        import os
+        import subprocess
+        import sys
+        from debuggee import backchannel
+
+        debuggee.setup()
+        # A namespace package without __main__ cannot be run with -m either.
+        cwd = os.path.dirname(os.path.abspath(__file__))
+        os.mkdir(os.path.join(cwd, "no_main_pkg"))
+        process = subprocess.run(
+            [sys.executable, "-m", sys.argv[1]], cwd=cwd, stderr=subprocess.PIPE
+        )
+        backchannel.send(process.returncode)
+        backchannel.send(process.stderr.decode("utf-8"))
+
+    with debug.Session() as parent_session:
+        backchannel = parent_session.open_backchannel()
+
+        with run(parent_session, target(parent, args=[module])):
+            pass
+
+        # Same as running it without the debugger.
+        assert backchannel.receive() == 1
+        assert f"No module named {module}" in backchannel.receive()
+
+
 @pytest.mark.parametrize("run", runners.all_attach_connect)
 @pytest.mark.parametrize("wait", ["wait", ""])
 def test_subprocess_unobserved(pyfile, run, target, wait):
