@@ -5,6 +5,8 @@
 """Unit tests for debugpy.adapter.clients message handlers."""
 
 import pytest
+import socket
+import time
 
 from debugpy.common import json, messaging
 from debugpy.adapter import clients
@@ -25,6 +27,13 @@ class _MemoryStream(object):
     def write_json(self, value, encoder=None):
         encoder = encoder if encoder is not None else self.json_encoder_factory()
         self.output.append(json.loads(encoder.encode(value)))
+
+
+class _DisconnectedStream(_MemoryStream):
+    """A stream whose peer has already gone away."""
+
+    def write_json(self, value, encoder=None):
+        raise messaging.NoMoreMessages(stream=self)
 
 
 class _FakeSession(object):
@@ -180,3 +189,32 @@ def test_evaluate_request_that_cannot_be_propagated_is_rejected():
         "command": "evaluate",
         "message": '"evaluate" could not be propagated to the debug server',
     }
+
+
+def test_client_peer_disconnecting_before_initial_events():
+    # A client that closes the connection right after connecting, as "nc -z" does,
+    # makes the initial events fail to send. That must not raise out of Client(),
+    # because Client() runs on the thread that accepts all client connections.
+    # https://github.com/microsoft/debugpy/issues/1308
+    sock, peer = socket.socketpair()
+    peer.close()
+
+    client = clients.Client(sock)
+
+    # The channel's reader thread sees the disconnect and ends the session.
+    deadline = time.monotonic() + 10
+    while not client.session.is_finalizing:
+        assert time.monotonic() < deadline, "session was never finalized"
+        time.sleep(0.01)
+
+
+def test_report_sockets_to_disconnected_client(monkeypatch):
+    # report_sockets() is also called while handling other requests, which must not
+    # fail because this client has already disconnected.
+    monkeypatch.setattr(clients, "listener", None, raising=False)
+    client = clients.Client.__new__(clients.Client)
+    client.session = _FakeSession()
+    client.session.id = 1
+    client.channel = messaging.JsonMessageChannel(_DisconnectedStream(), None)
+
+    client.report_sockets()

@@ -3,7 +3,9 @@
 # for license information.
 
 import pytest
+import socket
 import sys
+import threading
 
 from debugpy.common import sockets
 
@@ -43,3 +45,28 @@ class TestSocketServerReuse(object):
                 sockets.close_socket(sock1)
             if sock2 is not None:
                 sockets.close_socket(sock2)
+
+
+def test_serve_survives_failing_handler():
+    # A handler that raises (e.g. because the peer closed the connection before the
+    # handler could write to it) must not stop the server from accepting further
+    # connections. https://github.com/microsoft/debugpy/issues/1308
+    handled = []
+    second = threading.Event()
+
+    def handler(sock):
+        handled.append(sock)
+        if len(handled) == 1:
+            raise ConnectionResetError("peer went away")
+        sockets.close_socket(sock)
+        second.set()
+
+    listener = sockets.serve("Test", handler, "127.0.0.1")
+    try:
+        _, port = sockets.get_address(listener)
+        for _ in range(2):
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        assert second.wait(timeout=10), "second connection was never accepted"
+        assert len(handled) == 2
+    finally:
+        sockets.close_socket(listener)
