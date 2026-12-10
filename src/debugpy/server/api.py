@@ -364,6 +364,12 @@ def debug_this_thread():
     ensure_logging()
     log.debug("debug_this_thread()")
 
+    if get_global_debugger() is None:
+        # Without listen() or connect(), pydevd.settrace() would try to connect to
+        # a client on its default port instead.
+        log.info("debug_this_thread() ignored - listen() or connect() was not called")
+        return
+
     _settrace(suspend=False)
 
 
@@ -372,6 +378,9 @@ def trace_this_thread(should_trace):
     log.debug("trace_this_thread({0!r})", should_trace)
 
     pydb: Any = get_global_debugger()
+    if pydb is None:
+        log.info("trace_this_thread() ignored - listen() or connect() was not called")
+        return
     if should_trace:
         pydb.enable_tracing()
     else:
