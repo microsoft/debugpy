@@ -4,6 +4,7 @@ import linecache
 import os
 import platform
 import sys
+import tokenize
 from functools import partial
 
 import pydevd_file_utils
@@ -1246,7 +1247,7 @@ class PyDevJsonCommandProcessor(object):
             if server_filename:
                 # Try direct file access first - it's much faster when available.
                 try:
-                    with open(server_filename, "r") as stream:
+                    with tokenize.open(server_filename) as stream:
                         content = stream.read()
                 except:
                     pass
