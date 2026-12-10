@@ -193,6 +193,9 @@ def debug_this_thread() -> None:
     Must be called on any background thread that is started by means
     other than the usual Python APIs (i.e. the "threading" module),
     in order for breakpoints to work on that thread.
+
+    Does nothing if listen() or connect() has not been called, so it is
+    safe to call when the process is not being debugged.
     """
 
 
@@ -209,6 +212,8 @@ def trace_this_thread(__should_trace: bool):
 
     Tracing is automatically disabled for all threads when there is no
     client connected to the debug adapter.
+
+    Does nothing if listen() or connect() has not been called.
     """
 
 
