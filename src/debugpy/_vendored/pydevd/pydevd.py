@@ -2741,12 +2741,12 @@ class PyDB(object):
                 mod_dir = get_package_dir(module_name)
                 if mod_dir is None:
                     sys.stderr.write("No module named %s\n" % file)
-                    return
+                    sys.exit(1)  # Same exit code as `python -m`.
                 else:
                     filename = get_fullname("%s.__main__" % module_name)
                     if filename is None:
                         sys.stderr.write("No module named %s\n" % file)
-                        return
+                        sys.exit(1)
                     else:
                         file = filename
             else:
