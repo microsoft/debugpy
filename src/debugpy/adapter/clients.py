@@ -92,24 +92,32 @@ class Client(components.Component):
             session.client = self
             session.register()
 
-        # For the transition period, send the telemetry events with both old and new
-        # name. The old one should be removed once the new one lights up.
-        self.channel.send_event(
-            "output",
-            {
-                "category": "telemetry",
-                "output": "ptvsd",
-                "data": {"packageVersion": debugpy.__version__},
-            },
-        )
-        self.channel.send_event(
-            "output",
-            {
-                "category": "telemetry",
-                "output": "debugpy",
-                "data": {"packageVersion": debugpy.__version__},
-            },
-        )
+        try:
+            # For the transition period, send the telemetry events with both old and
+            # new name. The old one should be removed once the new one lights up.
+            self.channel.send_event(
+                "output",
+                {
+                    "category": "telemetry",
+                    "output": "ptvsd",
+                    "data": {"packageVersion": debugpy.__version__},
+                },
+            )
+            self.channel.send_event(
+                "output",
+                {
+                    "category": "telemetry",
+                    "output": "debugpy",
+                    "data": {"packageVersion": debugpy.__version__},
+                },
+            )
+        except messaging.JsonIOError:
+            # Client closed connection before we could send these events - this can
+            # happen when something only checks whether the port is open, e.g.
+            # "nc -z". It's not an error, and the reader thread of the channel will
+            # handle the disconnect and end the session, so just bail out.
+            log.info("{0} disconnected before the initial events were sent.", self)
+            return
         sessions.report_sockets()
 
     def propagate_after_start(self, event):
@@ -740,12 +748,15 @@ class Client(components.Component):
             if listener is not None
             for (host, port) in [sockets.get_address(listener)]
         ]
-        self.channel.send_event(
-            "debugpySockets",
-            {
-                "sockets": socks
-            },
-        )
+        try:
+            self.channel.send_event(
+                "debugpySockets",
+                {"sockets": socks},
+            )
+        except messaging.JsonIOError:
+            # The caller can be handling a request from another client, which
+            # shouldn't fail just because this one has disconnected.
+            log.info("Not reporting sockets to {0}, because it has disconnected.", self)
 
     def notify_of_subprocess(self, conn):
         log.info("{1} is a subprocess of {0}.", self, conn)
