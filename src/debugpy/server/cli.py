@@ -266,6 +266,17 @@ def parse_args_from_environment(seenFromCommandLine: set):
     parse_args_helper(argsList, seenFromCommandLine, seenFromEnvironment, True)
 
 
+def _option_of(switch: str) -> str:
+    # --listen and --connect both set the address, and all target switches set the target,
+    # so a switch on the command line also overrides the other switches for the same option
+    # in the environment.
+    if switch in ("--listen", "--connect"):
+        return "<address>"
+    if switch in ("", "-m", "-c", "--pid"):
+        return "<target>"
+    return switch
+
+
 def parse_args_helper(
     args: list,
     seenFromCommandLine: set,
@@ -295,8 +306,8 @@ def parse_args_helper(
         # if we're parsing from the environment, and we've already seen the switch in the environment, this is an error
         elif isFromEnvironment and switch in seenFromEnvironment:
             raise ValueError("duplicate switch from environment: " + switch)
-        # if we're parsing from the environment, and we've already seen the switch on the command line, skip it, since command line takes precedence
-        elif isFromEnvironment and switch in seenFromCommandLine:
+        # if we're parsing from the environment, and the command line already set the same option, skip it, since command line takes precedence
+        elif isFromEnvironment and _option_of(switch) in {_option_of(s) for s in seenFromCommandLine}:
             # also skip the switch's value, if any, so it isn't parsed as a switch or target
             if switch and placeholder is not None:
                 next(iterator, None)
