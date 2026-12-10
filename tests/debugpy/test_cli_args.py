@@ -128,3 +128,37 @@ def test_safe_sys_path_modes(pyfile, tmpdir, target_kind, python_flag):
         f"Expected sys.path[0] != {not_expected!r}, got {sys_path_0!r}.\n"
         f"stderr:\n{stderr_text}"
     )
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_file_target_sys_path_matches_python(tmpdir, via_symlink):
+    # For a file target, Python prepends the script's directory to sys.path as an
+    # absolute path, with symlinks resolved on POSIX, and debugpy should too.
+    import debugpy
+
+    real_dir = tmpdir.mkdir("real")
+    script = real_dir.join("script.py")
+    script.write("import sys; print(repr(sys.path[0]))")
+    target = os.path.join("real", "script.py")
+    if via_symlink:
+        if sys.platform == "win32":
+            pytest.skip("symlinks need extra privileges on Windows")
+        tmpdir.mkdir("bin").join("script.py").mksymlinkto(script)
+        target = os.path.join("bin", "script.py")
+
+    debugpy_root = os.path.dirname(os.path.dirname(os.path.abspath(debugpy.__file__)))
+    env = dict(os.environ, PYTHONPATH=debugpy_root)
+
+    def sys_path_0(*args):
+        completed = subprocess.run(
+            [sys.executable, *args, target],
+            cwd=tmpdir.strpath,
+            env=env,
+            capture_output=True,
+            timeout=30,
+        )
+        assert completed.returncode == 0, completed.stderr
+        return completed.stdout.decode("utf-8").strip().splitlines()[-1]
+
+    expected = sys_path_0()
+    assert sys_path_0("-m", "debugpy", "--listen", "127.0.0.1:0") == expected
