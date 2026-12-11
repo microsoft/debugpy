@@ -337,7 +337,9 @@ class SafeRepr(object):
                     # Map bytes to Unicode codepoints with same values.
                     yield mv.tobytes().decode("latin-1")
                     return
-            elif self.convert_to_hex and isinstance(obj, self.int_types):
+            elif self.convert_to_hex and isinstance(obj, self.int_types) and type(obj).__repr__ is int.__repr__:
+                # Only values shown with int's own repr become hex, so that bool, IntEnum
+                # and other int subclasses with their own repr still show True, Color.RED etc.
                 obj_repr = hex(obj)
             else:
                 obj_repr = repr(obj)

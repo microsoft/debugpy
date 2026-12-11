@@ -674,3 +674,29 @@ def test_no_repr():
     my_bytes = MyBytes(obj)
     raw_value_repr = safe_repr(my_bytes)
     assert not my_bytes.errored
+
+
+def test_convert_to_hex_keeps_bool_and_enum_reprs():
+    import enum
+
+    class Color(enum.IntEnum):
+        RED = 1
+
+    class PlainInt(int):
+        pass
+
+    class CustomRepr(int):
+        def __repr__(self):
+            return "CustomRepr()"
+
+    safe_repr = SafeRepr()
+    safe_repr.convert_to_hex = True
+
+    assert safe_repr(255) == "0xff"
+    assert safe_repr(-255) == "-0xff"
+    assert safe_repr(PlainInt(255)) == "0xff"
+    assert safe_repr(True) == "True"
+    assert safe_repr(False) == "False"
+    assert safe_repr(Color.RED) == repr(Color.RED)
+    assert safe_repr(CustomRepr(5)) == "CustomRepr()"
+    assert safe_repr([True, 2, {False: 255}]) == "[True, 0x2, {False: 0xff}]"
