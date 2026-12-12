@@ -440,13 +440,20 @@ def connections():
         return list(_connections)
 
 
-def wait_for_connection(session, predicate, timeout: Union[float, None]=None):
+def wait_for_connection(
+    session,
+    predicate,
+    timeout: Union[float, None] = None,
+    *,
+    client_channel: Union[messaging.JsonMessageChannel, None] = None,
+):
     """Waits until there is a server matching the specified predicate connected to
     this adapter, and returns the corresponding Connection.
 
     If there is more than one server connection already available, returns the oldest
-    one.
+    one. Returns None if the timeout expires or the supplied client channel closes.
     """
+
     def wait_for_timeout():
         if timeout is not None:
             time.sleep(timeout)
@@ -465,13 +472,19 @@ def wait_for_connection(session, predicate, timeout: Union[float, None]=None):
     if timeout != 0:
         log.info("{0} waiting for connection from debug server...", session)
     while True:
+        if client_channel is not None and client_channel.is_closed:
+            return None
         with _lock:
             _connections_changed.clear()
             conns = (conn for conn in _connections if predicate(conn))
             conn = next(conns, None)
-            if conn is not None or wait_for_timeout.timed_out: # pyright: ignore[reportFunctionMemberAccess]
+            if (
+                conn is not None or wait_for_timeout.timed_out
+            ):  # pyright: ignore[reportFunctionMemberAccess]
                 return conn
-        _connections_changed.wait()
+        # The client disconnect handler cannot run while attach is waiting, so
+        # periodically check whether the channel's reader has closed it.
+        _connections_changed.wait(0.25 if client_channel is not None else None)
 
 
 def wait_until_disconnected():
