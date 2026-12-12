@@ -57,25 +57,45 @@ def attach(setup) -> None:
         try:
             import debugpy
             import debugpy.server
+            from debugpy.server import api
             from debugpy.common import json, log
             import pydevd
         finally:
             assert sys.path[0] == _debugpy_dir
             del sys.path[0]
 
+        # listen() cannot succeed twice, so fail before changing anything: the code
+        # below would tear down the threads of the debug session that already exists.
+        if setup["mode"] == "listen" and api.listen.called:  # pyright: ignore[reportFunctionMemberAccess]
+            raise RuntimeError(
+                "debugpy.listen() has already been called on this process"
+            )
+
         py_db = pydevd.get_global_debugger()
         if py_db is not None:
             py_db.dispose_and_kill_all_pydevd_threads(wait=False)
 
         if setup["log_to"] is not None:
-            debugpy.log_to(setup["log_to"])
+            try:
+                debugpy.log_to(setup["log_to"])
+            except RuntimeError:
+                # Raised when re-attaching: logs keep going where they already do.
+                log.warning("Ignoring --log-to: logging has already begun.")
+        if setup["log_to_stderr"]:
+            # Not debugpy.log_to(), which raises when re-attaching.
+            log.stderr.levels |= set(log.LEVELS)
         log.info("Configuring injected debugpy: {0}", json.repr(setup))
+
+        if setup["config"]:
+            debugpy.configure(setup["config"])
 
         if setup["mode"] == "listen":
             debugpy.listen(setup["address"])
         elif setup["mode"] == "connect":
             debugpy.connect(
-                setup["address"], access_token=setup["adapter_access_token"]
+                setup["address"],
+                access_token=setup["adapter_access_token"],
+                parent_session_pid=setup["parent_session_pid"],
             )
         else:
             raise AssertionError(repr(setup))

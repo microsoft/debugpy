@@ -57,6 +57,7 @@ class Options(object):
     wait_for_client = False
     adapter_access_token = None
     config: Dict[str, Any] = {}
+    explicit_config: Dict[str, Any] = {}
     parent_session_pid: Union[int, None] = None
     disable_sys_remote_exec = False
     # When attaching by PID on Linux, prefer lldb to inject into the target process,
@@ -66,6 +67,8 @@ class Options(object):
 
 options = Options()
 options.config = {"qt": "none", "subProcess": True}
+# Only the --configure-* properties that were actually passed on the command line.
+options.explicit_config = {}
 
 
 def in_range(parser, start, stop):
@@ -152,6 +155,7 @@ def set_config(arg, it):
         raise ValueError("{0!r} must be a {1}".format(name, expected_type.__name__))
 
     options.config[name] = value
+    options.explicit_config[name] = value
 
 
 def set_target(kind: TargetKind, parser=(lambda x: x), positional=False):
@@ -440,6 +444,10 @@ def attach_to_pid():
     pid = options.target
     log.info("Attaching to process with PID={0}", pid)
 
+    # Reject bad --configure-* values here: in the target they would only fail
+    # after this command had already reported success.
+    debugpy.configure(options.explicit_config)
+
     encode = lambda s: list(bytearray(s.encode("utf-8"))) if s is not None else None
 
     script_dir = os.path.dirname(debugpy.server.__file__)
@@ -451,7 +459,12 @@ def attach_to_pid():
         "address": options.address,
         "wait_for_client": options.wait_for_client,
         "log_to": options.log_to,
+        "log_to_stderr": options.log_to_stderr,
         "adapter_access_token": options.adapter_access_token,
+        "parent_session_pid": options.parent_session_pid,
+        # Not options.config: its defaults would overwrite whatever the target
+        # configured earlier if it is being re-attached.
+        "config": options.explicit_config,
     }
     setup = encode(json.dumps(setup))
 
