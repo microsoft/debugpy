@@ -82,3 +82,17 @@ def test_listen_empty_adapter_read_raises(monkeypatch):
         str(exc_info.value)
         == "error retrieving adapter endpoints: EOF while reading adapter endpoints"
     )
+
+
+def test_log_to_after_configure(monkeypatch, tmp_path):
+    # configure() is called before listen() or connect(), so it must not start
+    # logging: log_to() would then fail with "logging has already begun".
+    monkeypatch.setattr(api.ensure_logging, "ensured", False)
+    monkeypatch.setattr(api, "_config", dict(api._config))
+    monkeypatch.setattr(api.log, "log_dir", None)
+
+    api.configure(subProcess=False)
+    api.log_to(str(tmp_path))
+
+    assert api._config["subProcess"] is False
+    assert api.log.log_dir == str(tmp_path)

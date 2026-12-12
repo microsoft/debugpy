@@ -72,7 +72,9 @@ def log_to(path):
 
 
 def configure(properties=None, **kwargs):
-    ensure_logging()
+    # Don't start logging here: configure() is meant to be called before listen() or
+    # connect(), and log_to() must still work after it. listen() and connect() log
+    # the resulting configuration once logging starts.
     log.debug("configure{0!r}", (properties, kwargs))
 
     if properties is None:
