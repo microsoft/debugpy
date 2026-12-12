@@ -22,6 +22,11 @@ def test_adapter_exits_on_eof_while_waiting_for_listen_attach():
     ) as adapter:
         stream = messaging.JsonIOStream.from_process(adapter)
         try:
+            # As in Session._start_channel(), wait for the initial socket report so
+            # closing stdin cannot race the adapter's startup events.
+            while stream.read_json().get("event") != "debugpySockets":
+                pass
+
             stream.write_json(
                 {
                     "seq": 1,
