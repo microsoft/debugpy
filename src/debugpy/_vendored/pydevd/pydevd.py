@@ -1740,7 +1740,13 @@ class PyDB(object):
                     if module in sys.modules:
                         activate_function = self.mpl_modules_for_patching.pop(module, None)
                         if activate_function is not None:
-                            activate_function()
+                            try:
+                                activate_function()
+                            except Exception:
+                                # What is in sys.modules may not be a usable matplotlib (some
+                                # libraries put a stand-in there when it isn't installed).
+                                # Log it instead of raising into the code being debugged.
+                                pydev_log.info("Error activating matplotlib integration for %s:\n%s", module, traceback.format_exc())
                         self.gui_in_use = True
 
         if self.activate_gui_function:
