@@ -4,10 +4,16 @@
 
 import codecs
 import os
+import sys
 import threading
 
 from debugpy import launcher
 from debugpy.common import log
+
+if sys.platform == "win32":
+    import msvcrt
+
+    from debugpy.launcher import winapi
 
 
 class CaptureOutput(object):
@@ -18,7 +24,7 @@ class CaptureOutput(object):
     instances = {}
     """Keys are output categories, values are CaptureOutput instances."""
 
-    def __init__(self, whose, category, fd: int, stream):
+    def __init__(self, whose, category, fd, stream, *, clear_on_form_feed=False):
         assert category not in self.instances
         self.instances[category] = self
         log.info("Capturing {0} of {1}.", category, whose)
@@ -27,6 +33,7 @@ class CaptureOutput(object):
         self._whose = whose
         self._fd = fd
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+        self._clear_on_form_feed = clear_on_form_feed
 
         if stream is None:
             # Can happen if running under pythonw.exe.
@@ -58,6 +65,8 @@ class CaptureOutput(object):
             try:
                 os.close(fd)
             except Exception:
+                # Best-effort cleanup during finalization; the fd may already be
+                # closed, and there is nothing useful to do on failure.
                 pass
 
     def _worker(self):
@@ -65,6 +74,7 @@ class CaptureOutput(object):
             try:
                 s = os.read(self._fd, 0x1000)
             except Exception:
+                # Pipe was closed or the read failed; stop draining output.
                 break
             if not len(s):
                 break
@@ -89,22 +99,39 @@ class CaptureOutput(object):
             return
 
         try:
-            s, _ = self._encode(s, "surrogateescape")
-            size = len(s)
-            i = 0
-            while i < size:
-                written = self._stream.write(s[i:])
-                self._stream.flush()
-                if written == 0:
-                    # This means that the output stream was closed from the other end.
-                    # Do the same to the debuggee, so that it knows as well.
-                    if self._fd is not None:
-                        os.close(self._fd)
-                        self._fd = None
-                    break
-                i += written
+            if sys.platform == "win32" and self._clear_on_form_feed and "\f" in s:
+                handle = msvcrt.get_osfhandle(self._stream.fileno())
+                if winapi.is_console(handle):
+                    # Redirected cmd.exe emits form feed for cls. Interpret it only
+                    # in the console display, after sending the original DAP output.
+                    parts = s.split("\f")
+                    for part in parts[:-1]:
+                        if not self._write(part):
+                            return
+                        try:
+                            winapi.clear_console(handle)
+                        except OSError:
+                            log.swallow_exception("Error clearing external console")
+                            if not self._write("\f"):
+                                return
+                    s = parts[-1]
+            self._write(s)
         except Exception:
             log.swallow_exception("Error printing {0!r} to {1}", s, self.category)
+
+    def _write(self, text):
+        data, _ = self._encode(text, "surrogateescape")
+        offset = 0
+        while offset < len(data):
+            written = self._stream.write(data[offset:])
+            self._stream.flush()
+            if written == 0:
+                # Close the read side to notify the debuggee that its sink is gone.
+                os.close(self._fd)
+                self._fd = None
+                return False
+            offset += written
+        return True
 
 
 def wait_for_remaining_output():

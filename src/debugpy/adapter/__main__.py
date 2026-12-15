@@ -7,15 +7,16 @@ import atexit
 import codecs
 import locale
 import os
+import socket
 import sys
-from typing import Any
 
 # WARNING: debugpy and submodules must not be imported on top level in this module,
 # and should be imported locally inside main() instead.
 
 
-def main():
-    args = _parse_argv(sys.argv)
+def main(args=None):
+    if args is None:
+        args = _parse_argv(sys.argv)
 
     # If we're talking DAP over stdio, stderr is not guaranteed to be read from,
     # so disable it to avoid the pipe filling and locking up. This must be done
@@ -24,12 +25,24 @@ def main():
         sys.stderr = stderr = open(os.devnull, "w")
         atexit.register(stderr.close)
 
-    from debugpy import adapter
-    from debugpy.common import json, log, sockets
+    from debugpy.common import log
+
+    if args.port is None:
+        log.redirect_stderr(sys.stderr)
+
+    from debugpy import adapter, common
+    from debugpy.common import json, sockets
     from debugpy.adapter import clients, servers, sessions
 
     if args.for_server is not None:
         if os.name == "posix":
+            for stdio in (sys.stdout, sys.stderr):
+                if stdio is not None:
+                    try:
+                        stdio.flush()
+                    except (OSError, ValueError):
+                        pass
+
             # On POSIX, we need to leave the process group and its session, and then
             # daemonize properly by double-forking (first fork already happened when
             # this process was spawned).
@@ -40,25 +53,31 @@ def main():
             if os.fork() != 0:
                 sys.exit(0)
 
-        for stdio in sys.stdin, sys.stdout, sys.stderr:
-            if stdio is not None:
-                stdio.close()
+        _detach_stdio(keep_stderr=args.log_stderr)
+
+        # Report the final, daemonized PID before opening any listener sockets.
+        _report_test_adapter()
 
     if args.log_stderr:
-        log.stderr.levels |= set(log.LEVELS)
+        log.stderr.levels |= {"info", "warning", "error"}
     if args.log_dir is not None:
         log.log_dir = args.log_dir
 
     log.to_file(prefix="debugpy.adapter")
-    log.describe_environment("debugpy.adapter startup environment:")
+    log.describe_environment(
+        "debugpy.adapter startup environment:",
+        package_description="" if args.for_server is not None else None,
+    )
 
     servers.access_token = args.server_access_token
+    servers.spawned_by_server = args.for_server is not None
     if args.for_server is None:
         adapter.access_token = codecs.encode(os.urandom(32), "hex").decode("ascii")
 
-    endpoints: dict[str, Any] = {}
+    host = args.host if args.host is not None else sockets.get_default_localhost()
+    endpoints = {}
     try:
-        client_host, client_port = clients.serve(args.host, args.port)
+        client_host, client_port = clients.serve(host, args.port)
     except Exception as exc:
         if args.for_server is None:
             raise
@@ -66,9 +85,9 @@ def main():
     else:
         endpoints["client"] = {"host": client_host, "port": client_port}
 
-    localhost = sockets.get_default_localhost()
     if args.for_server is not None:
         try:
+            localhost = sockets.get_default_localhost()
             server_host, server_port = servers.serve(localhost)
         except Exception as exc:
             endpoints = {"error": "Can't listen for server connections: " + str(exc)}
@@ -82,16 +101,18 @@ def main():
         )
 
         try:
-            ipv6 = localhost.count(":") > 1
-            sock = sockets.create_client(ipv6)
+            localhost = sockets.get_default_localhost()
+            sock = sockets.create_client_for_host(localhost)
             try:
-                sock.settimeout(None)
+                sock.settimeout(common.PROCESS_SPAWN_TIMEOUT)
                 sock.connect((localhost, args.for_server))
-                sock_io = sock.makefile("wb", 0)
-                try:
-                    sock_io.write(json.dumps(endpoints).encode("utf-8"))
-                finally:
-                    sock_io.close()
+                sock.sendall(json.dumps(endpoints).encode("utf-8"))
+                # Delimit the JSON with EOF, but keep reading for the receipt.
+                sock.shutdown(socket.SHUT_WR)
+                if sock.recv(1) != b"\x06":
+                    raise RuntimeError(
+                        "Debug server did not acknowledge adapter endpoints"
+                    )
             finally:
                 sockets.close_socket(sock)
         except Exception:
@@ -115,6 +136,8 @@ def main():
                 log.swallow_exception(
                     "Failed to delete {0!r}", listener_file, level="warning"
                 )
+            else:
+                log.info("Deleted endpoints info file {0!r}", listener_file)
 
         try:
             with open(listener_file, "w") as f:
@@ -139,11 +162,59 @@ def main():
     log.info("All debug sessions have ended; exiting.")
 
 
+def _detach_stdio(*, keep_stderr=False):
+    streams = (
+        (sys.stdin, sys.stdout) if keep_stderr else (sys.stdin, sys.stdout, sys.stderr)
+    )
+    for stdio in streams:
+        if stdio is not None:
+            try:
+                stdio.close()
+            except (OSError, ValueError):
+                pass
+
+    if os.name != "posix":
+        return
+
+    # Closing sys.std* only closes Python's wrapper (closefd=False), leaving
+    # OS FDs 0/1/2 attached to inherited pipes. Redirect them to /dev/null so
+    # callers see EOF and FDs 0/1/2 are not reclaimed by sockets or files.
+    target_fds = (0, 1) if keep_stderr else (0, 1, 2)
+    devnull_fd = os.open(os.devnull, os.O_RDWR)
+    try:
+        for fd in target_fds:
+            if devnull_fd == fd:
+                os.set_inheritable(fd, True)
+            else:
+                os.dup2(devnull_fd, fd)
+    finally:
+        if devnull_fd not in target_fds:
+            os.close(devnull_fd)
+
+
+def _report_test_adapter():
+    owner = os.getenv("DEBUGPY_TEST_ADAPTER_OWNER")
+    if owner is None:
+        return
+
+    from debugpy.common import json, messaging, sockets
+
+    owner = json.loads(owner)
+    pid = os.getpid()
+    with sockets.create_client() as sock:
+        sock.settimeout(5)
+        sock.connect(("127.0.0.1", owner["port"]))
+        stream = messaging.JsonIOStream.from_socket(sock, "test adapter owner")
+        sock.settimeout(5)
+        try:
+            stream.write_json({"pid": pid, "token": owner["token"]})
+            if stream.read_json() != {"pid": pid}:
+                raise RuntimeError("Test adapter ownership was not acknowledged")
+        finally:
+            stream.close()
+
+
 def _parse_argv(argv):
-    from debugpy.common import sockets
-
-    host = sockets.get_default_localhost()
-
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
@@ -161,7 +232,6 @@ def _parse_argv(argv):
     parser.add_argument(
         "--host",
         type=str,
-        default=host,
         metavar="HOST",
         help="start the adapter in debugServer mode on the specified host",
     )
@@ -197,38 +267,33 @@ def _parse_argv(argv):
 
 
 if __name__ == "__main__":
-    # debugpy can also be invoked directly rather than via -m. In this case, the first
-    # entry on sys.path is the one added automatically by Python for the directory
-    # containing this file. This means that import debugpy will not work, since we need
-    # the parent directory of debugpy/ to be in sys.path, rather than debugpy/adapter/.
-    #
-    # The other issue is that many other absolute imports will break, because they
-    # will be resolved relative to debugpy/adapter/ - e.g. `import state` will then try
-    # to import debugpy/adapter/state.py.
-    #
-    # To fix both, we need to replace the automatically added entry such that it points
-    # at parent directory of debugpy/ instead of debugpy/adapter, import debugpy with that
-    # in sys.path, and then remove the first entry entry altogether, so that it doesn't
-    # affect any further imports we might do. For example, suppose the user did:
-    #
-    #   python /foo/bar/debugpy/adapter ...
-    #
-    # At the beginning of this script, sys.path will contain "/foo/bar/debugpy/adapter"
-    # as the first entry. What we want is to replace it with "/foo/bar', then import
-    # debugpy with that in effect, and then remove the replaced entry before any more
-    # code runs. The imported debugpy module will remain in sys.modules, and thus all
-    # future imports of it or its submodules will resolve accordingly.
     if "debugpy" not in sys.modules:
-        # Do not use dirname() to walk up - this can be a relative path, e.g. ".".
-        if os.name == "nt":
-            import pathlib
+        # Load the copy selected by the adapter path without promoting its
+        # parent (possibly site-packages) ahead of the standard library.
+        adapter_dir = os.path.dirname(os.path.abspath(__file__))
+        # Directory execution adds its path even in safe-path mode. Filename
+        # execution may resolve symlinks before adding the script's directory.
+        path_prepended = __spec__ is not None or not (
+            sys.flags.isolated or getattr(sys.flags, "safe_path", False)
+        )
+        if path_prepended and sys.path:
+            path0 = os.path.abspath(sys.path[0])
+            if os.path.normcase(path0) in (
+                os.path.normcase(adapter_dir),
+                os.path.normcase(os.path.dirname(os.path.realpath(__file__))),
+            ):
+                adapter_dir = path0
+                del sys.path[0]
 
-            windows_path = pathlib.Path(sys.path[0])
-            sys.path[0] = str(windows_path.parent.parent)
-        else:
-            sys.path[0] = sys.path[0] + "/../../"
-        __import__("debugpy")
-        del sys.path[0]
+        import importlib.util
+
+        init_path = os.path.join(os.path.dirname(adapter_dir), "__init__.py")
+        spec = importlib.util.spec_from_file_location("debugpy", init_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load debugpy from {init_path}")
+        package = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = package
+        spec.loader.exec_module(package)
 
     # Apply OS-global and user-specific locale settings.
     try:

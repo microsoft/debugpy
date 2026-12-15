@@ -8,12 +8,13 @@
 
 import collections
 import itertools
+import pathlib
 import py.path
 import re
 import sys
 
 from debugpy.common import util
-import pydevd_file_utils
+from debugpy.common.typing import override
 
 
 class Some(object):
@@ -85,6 +86,7 @@ class Not(Some):
     def __repr__(self):
         return f"~{self.pattern!r}"
 
+    @override
     def matches(self, value):
         return value != self.pattern
 
@@ -102,6 +104,7 @@ class Either(Some):
         except AttributeError:
             return "({0})".format(" | ".join(repr(pat) for pat in self.patterns))
 
+    @override
     def matches(self, value):
         return any(pattern == value for pattern in self.patterns)
 
@@ -114,6 +117,7 @@ class Object(Some):
 
     name = "<?>"
 
+    @override
     def matches(self, value):
         return True
 
@@ -123,6 +127,7 @@ class Thing(Some):
 
     name = "<>"
 
+    @override
     def matches(self, value):
         return value is not None
 
@@ -147,6 +152,7 @@ class InstanceOf(Some):
             name = " | ".join(cls.__name__ for cls in self.classinfo)
         return f"<{name}>"
 
+    @override
     def matches(self, value):
         return isinstance(value, self.classinfo)
 
@@ -172,19 +178,20 @@ class Path(Some):
     def __getstate__(self):
         return self.path
 
-    def matches(self, other):
-        if isinstance(other, py.path.local):
-            other = other.strpath
+    @override
+    def matches(self, value):
+        if isinstance(value, py.path.local):
+            value = value.strpath
 
-        if isinstance(other, str):
+        if isinstance(value, str):
             pass
-        elif isinstance(other, bytes):
-            other = other.encode(sys.getfilesystemencoding())
+        elif isinstance(value, bytes):
+            value = value.encode(sys.getfilesystemencoding())
         else:
             return NotImplemented
 
-        left = pydevd_file_utils.get_path_with_real_case(self.path)
-        right = pydevd_file_utils.get_path_with_real_case(other)
+        left = pathlib.Path(self.path).resolve()
+        right = pathlib.Path(value).resolve()
         return left == right
 
 
@@ -208,21 +215,22 @@ class ListContaining(Some):
         items[1:1] = self.items
         return items
 
-    def matches(self, other):
-        if not isinstance(other, list):
+    @override
+    def matches(self, value):
+        if not isinstance(value, list):
             return NotImplemented
 
         items = self.items
         if not items:
             return True  # every list contains an empty sequence
         if len(items) == 1:
-            return self.items[0] in other
+            return self.items[0] in value
 
-        # Zip the other list with itself, shifting by one every time, to produce
+        # Zip the value list with itself, shifting by one every time, to produce
         # tuples of equal length with items - i.e. all potential subsequences. So,
-        # given other=[1, 2, 3, 4, 5] and items=(2, 3, 4), we want to get a list
+        # given value=[1, 2, 3, 4, 5] and items=(2, 3, 4), we want to get a list
         # like [(1, 2, 3), (2, 3, 4), (3, 4, 5)] - and then search for items in it.
-        iters = [itertools.islice(other, i, None) for i in range(0, len(items))]
+        iters = [itertools.islice(value, i, None) for i in range(0, len(items))]
         subseqs = zip(*iters)
         return any(subseq == items for subseq in subseqs)
 
@@ -247,13 +255,14 @@ class DictContaining(Some):
         items["\002..."] = "...\003"
         return items
 
-    def matches(self, other):
-        if not isinstance(other, dict):
+    @override
+    def matches(self, value):
+        if not isinstance(value, dict):
             return NotImplemented
         any = Object()
-        d = {key: any for key in other}
+        d = {key: any for key in value}
         d.update(self.items)
-        return d == other
+        return d == value
 
 
 class Also(Some):
@@ -262,6 +271,7 @@ class Also(Some):
     def __init__(self, pattern):
         self.pattern = pattern
 
+    @override
     def matches(self, value):
         return self.pattern == value and self._also(value)
 
@@ -282,6 +292,7 @@ class SuchThat(Also):
         except AttributeError:
             return f"({self.pattern!r} if {util.nameof(self.condition)})"
 
+    @override
     def _also(self, value):
         return self.condition(value)
 
@@ -300,6 +311,7 @@ class InRange(Also):
         except AttributeError:
             return f"({self.start!r} <= {self.pattern!r} < {self.stop!r})"
 
+    @override
     def _also(self, value):
         return self.start <= value < self.stop
 
@@ -320,6 +332,7 @@ class EqualTo(Also):
     def __getstate__(self):
         return self.obj
 
+    @override
     def _also(self, value):
         return self.obj == value
 
@@ -334,6 +347,7 @@ class NotEqualTo(Also):
     def __repr__(self):
         return f"<!={self.obj!r}>"
 
+    @override
     def _also(self, value):
         return self.obj != value
 
@@ -348,6 +362,7 @@ class SameAs(Also):
     def __repr__(self):
         return f"<is {self.obj!r}>"
 
+    @override
     def _also(self, value):
         return self.obj is value
 
@@ -368,6 +383,7 @@ class Matching(Also):
         else:
             return "/" + s[1:-1] + "/"
 
+    @override
     def _also(self, value):
         regex = self.regex
 

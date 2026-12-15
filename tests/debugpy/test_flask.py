@@ -2,16 +2,57 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import os
 import pytest
 import sys
 
 from tests import code, debug, log, net, test_data
-from tests.debug import targets
+from tests import timeline
+from tests.debug import runners, targets
 from tests.patterns import some
 
-pytestmark = pytest.mark.timeout(60)
+pytestmark = pytest.mark.timeout(120)
 
-flask_server = net.WebServer(net.get_test_server_port())
+DEFAULT_TRACING_BACKEND = "monitoring" if hasattr(sys, "monitoring") else "settrace"
+
+flask_server = net.WebServer(net.get_test_server_port(17000, 17100))
+
+
+def test_render_template_string_source(pyfile, tracing_backend):
+    content = "<p>\u00e9</p>\r\n\r\n{{ missing.value }}\r\n"
+
+    @pyfile
+    def driver():
+        import sys
+        from flask import Flask, render_template_string
+        from jinja2.exceptions import UndefinedError
+        import debuggee
+        import debugpy
+
+        debuggee.setup()
+        app = Flask(__name__)
+        with app.app_context():
+            try:
+                render_template_string(sys.argv[1])
+            except UndefinedError:
+                debugpy.trigger_exception_handler()
+            else:
+                raise AssertionError("Expected template rendering to fail")
+
+    with debug.Session() as session:
+        session.config["jinja"] = True
+        session.ignore_unobserved.append(timeline.Event("loadedSource"))
+        with runners.launch(session, targets.Program(driver, args=[content])):
+            session.request("setExceptionBreakpoints", {"filters": ["uncaught"]})
+        stop = session.wait_for_stop("exception")
+        frame = stop.frames[0]
+        source = frame["source"]
+        assert frame["line"] == 3
+        assert source["name"] == "<template>" and "path" not in source
+        assert session.request("source", {"sourceReference": source["sourceReference"]}) == {
+            "content": content, "mimeType": "text/plain"
+        }
+        session.request_continue()
 
 
 class paths:
@@ -26,15 +67,20 @@ class lines:
     app_py = code.get_marked_line_numbers(paths.app_py)
 
 
-@pytest.fixture
-def start_flask(run):
-    def start(session, multiprocess=False):
+@pytest.fixture(params=[runners.launch, runners.attach_connect["cli"]])
+def start_flask(request):
+    run = request.param
+    def start(session, multiprocess=False, app_path=paths.app_py):
         # No clean way to kill Flask server, expect non-zero exit code
         session.expected_exit_code = some.int
+        if run.request == "attach":
+            session.exit_code_unavailable = (
+                "The Flask test app shuts down with os._exit()."
+            )
 
         session.config.env.update(
             {
-                "FLASK_APP": paths.app_py,
+                "FLASK_APP": app_path,
                 "FLASK_ENV": "development",
                 "FLASK_DEBUG": "1" if multiprocess else "0",
             }
@@ -60,7 +106,7 @@ def start_flask(run):
         else:
             target = targets.Module(name="flask", args=args)
 
-        return run(session, target, cwd=paths.flask1)
+        return run(session, target, cwd=app_path.dirpath())
 
     return start
 
@@ -79,14 +125,27 @@ def test_flask_breakpoint_no_multiproc(start_flask, bp_target):
             for bp in breakpoints:
                 # They'll be verified later on for templates.
                 assert bp["verified"] == (bp_target == "code")
+                if bp_target == "template":
+                    assert bp["message"] == (
+                        "Waiting for template to be loaded to verify breakpoint."
+                    )
+                else:
+                    assert "message" not in bp
 
         with flask_server:
             home_request = flask_server.get("/")
 
             if bp_target == "template":
                 breakpoint_body = session.wait_for_next_event("breakpoint")
-                assert breakpoint_body["reason"] == "changed"
-                assert breakpoint_body["breakpoint"]["verified"]
+                assert breakpoint_body == {
+                    "reason": "changed",
+                    "breakpoint": {
+                        "id": breakpoints[0]["id"],
+                        "source": breakpoints[0]["source"],
+                        "line": bp_line,
+                        "verified": True,
+                    },
+                }
 
             session.wait_for_stop(
                 "breakpoint",
@@ -152,14 +211,21 @@ def test_flask_template_exception_no_multiproc(start_flask):
             # the template and app.py. The number of frames is a Flask implementation
             # detail, and varies between versions, so we keep iterating until we see
             # it reported in app.py.
-            while True:
-                log.info("Exception propagating to next frame...")
-                session.request_continue()
-                stop = session.wait_for_stop("exception")
-                if stop.frames[0] == some.dap.frame(paths.app_py, line=some.int):
-                    break
+            # On Python < 3.12 (settrace engine), site-packages frames are not traced
+            # when no breakpoints are set there, so the exception only appears in user
+            # code once (in bad_template above). Skip the multi-stop loop there.
+            if hasattr(sys, "monitoring"):
+                while True:
+                    log.info("Exception propagating to next frame...")
+                    session.request_continue()
+                    stop = session.wait_for_stop("exception")
+                    if stop.frames[0] == some.dap.frame(paths.app_py, line=some.int):
+                        break
 
             # Let the request finish processing and respond with HTTP 500.
+            # Exception may keep propagating through Flask internals, generating
+            # additional stops that we don't need to observe.
+            session.ignore_unobserved.append(timeline.Event("stopped"))
             session.request_continue()
 
 
@@ -210,7 +276,131 @@ def test_flask_exception_no_multiproc(start_flask, exc_type):
                 },
             }
 
+            # Exception may keep propagating through Flask internals, generating
+            # additional stops that we don't need to observe.
+            session.ignore_unobserved.append(timeline.Event("stopped"))
             session.request_continue()
+
+
+@pytest.mark.parametrize(
+    "run,tracing_backend",
+    runners.with_tracing_backends([runners.launch, runners.attach_connect["cli"]]),
+    indirect=["run", "tracing_backend"],
+)
+def test_flask_user_unhandled_ignores_handled_exceptions(
+    pyfile, tmpdir, run, tracing_backend
+):
+    (tmpdir / "normal.html").write("{{ missing }}{{ value }}")
+
+    @pyfile
+    def code_to_debug():
+        import sys
+        from flask import Flask, render_template
+        import debuggee
+
+        debuggee.setup()
+        app = Flask(__name__, template_folder=sys.argv[1])
+        app.config.update(TESTING=False, DEBUG=False, PROPAGATE_EXCEPTIONS=False)
+
+        @app.route("/handled")
+        def handled():
+            try:
+                raise ArithmeticError("caught in user code")
+            except ArithmeticError:
+                pass
+            return render_template("normal.html", value="ok")
+
+        client = app.test_client()
+        response = client.get("/handled")
+        assert response.status_code == 200 and response.data == b"ok"  # @handled
+
+    with debug.Session() as session:
+        session.config.update({"jinja": True, "justMyCode": True})
+        with run(session, targets.Program(code_to_debug, args=[str(tmpdir)])):
+            session.set_breakpoints(code_to_debug, ["handled"])
+            session.request("setExceptionBreakpoints", {"filters": ["userUnhandled"]})
+        session.wait_for_stop(
+            "breakpoint", expected_frames=[some.dap.frame(code_to_debug, line="handled")]
+        )
+        session.request_continue()
+
+
+@pytest.mark.parametrize(
+    "start_flask,tracing_backend",
+    [
+        (runners.launch, DEFAULT_TRACING_BACKEND),
+        (runners.attach_connect["cli"], DEFAULT_TRACING_BACKEND),
+    ]
+    + ([(runners.launch, "settrace")] if hasattr(sys, "monitoring") else []),
+    indirect=["start_flask", "tracing_backend"],
+)
+def test_flask_reloader_replaces_child(start_flask, tmpdir, tracing_backend):
+    app_dir = tmpdir / "app"
+    paths.flask1.copy(app_dir)
+    app_path = app_dir / "app.py"
+    template_path = app_dir / "templates" / "hello.html"
+    original = app_path.read()
+    app_path.write(original.replace("Flask-Jinja-Test", "Flask-Jinja-Test-0"))
+    pids = []
+
+    with debug.Session() as parent:
+        with start_flask(parent, multiprocess=True, app_path=app_path):
+            pass
+
+        for generation in range(2):
+            with parent.wait_for_next_subprocess() as child:
+                assert child.config["subProcessId"] not in pids
+                parent.proceed()
+                with child.start():
+                    code_bp = child.set_breakpoints(app_path, [lines.app_py["bphome"]])[0]
+                    template_bp = child.set_breakpoints(template_path, [8])[0]
+                    assert code_bp["verified"] and not template_bp["verified"]
+
+                net.wait_until_port_is_listening(
+                    flask_server.port, interval=0.1, max_attempts=100
+                )
+                request = flask_server.get("/")
+                stop = child.wait_for_stop(
+                    "breakpoint",
+                    expected_frames=[some.dap.frame(app_path, line=lines.app_py["bphome"])],
+                )
+                assert stop.body["hitBreakpointIds"] == [code_bp["id"]]
+                pid = int(child.request(
+                    "evaluate", {"frameId": stop.frame_id, "expression": "os.getpid()"}
+                )["result"])
+                assert pid == child.config["subProcessId"] and pid not in pids
+                pids.append(pid)
+                expected = f"Flask-Jinja-Test-{generation}"
+                assert child.get_variable("content")["value"] == repr(expected)
+                child.request_continue()
+
+                child.wait_for_next_event("breakpoint", {
+                    "reason": "changed",
+                    "breakpoint": {
+                        "id": template_bp["id"],
+                        "source": template_bp["source"],
+                        "line": 8,
+                        "verified": True,
+                    },
+                })
+                stop = child.wait_for_stop(
+                    "breakpoint",
+                    expected_frames=[some.dap.frame(template_path, line=8, name="template")],
+                )
+                assert stop.body["hitBreakpointIds"] == [template_bp["id"]]
+                assert child.get_variable("content")["value"] == repr(expected)
+                child.request_continue()
+                response = request.wait_for_response(timeout=30)
+                assert response.status_code == 200 and expected in response.text
+
+                if generation == 0:
+                    # A distinct timestamp also invalidates timestamp-based .pyc files.
+                    changed = app_path.mtime() + 2
+                    app_path.write(original.replace("Flask-Jinja-Test", "Flask-Jinja-Test-1"))
+                    os.utime(str(app_path), (changed, changed))
+                else:
+                    flask_server.get("/exit", log_errors=False)
+    assert len(set(pids)) == 2
 
 
 def test_flask_breakpoint_multiproc(start_flask):

@@ -2,10 +2,51 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import dis
+from functools import partial
+import hmac
 import inspect
+import itertools
 import os
 import sys
-from typing import Any, Callable, Sequence
+from types import CodeType
+
+from debugpy.common.typing import override
+
+
+def tokens_equal(expected, actual):
+    """Constant-time comparison of two access tokens.
+
+    Access tokens are bearer secrets, so they must be compared in constant time
+    to avoid leaking their contents through timing side channels.
+
+    Tolerates ``None`` on either side: returns ``True`` only if both are ``None``
+    or both are equal strings (compared in constant time via
+    :func:`hmac.compare_digest`). Any ``None``/non-``None`` mismatch, or a value
+    that isn't a ``str`` (e.g. a missing optional DAP property), returns
+    ``False``.
+    """
+    if expected is None or actual is None:
+        return expected is actual
+    if not isinstance(expected, str) or not isinstance(actual, str):
+        return False
+    return hmac.compare_digest(expected, actual)
+
+
+def redact_argv_tokens(argv):
+    """Return a copy of a command line with access-token values masked.
+
+    Any element that immediately follows an argument whose name contains
+    ``"token"`` (e.g. ``--server-access-token``) is replaced with
+    ``"<redacted>"``, so command lines can be safely written to logs without
+    leaking bearer secrets.
+    """
+    redacted = list(argv)
+    for i in range(len(redacted) - 1):
+        arg = redacted[i]
+        if isinstance(arg, str) and arg.startswith("-") and "token" in arg.lower():
+            redacted[i + 1] = "<redacted>"
+    return redacted
 
 
 def evaluate(code, path=__file__, mode="eval"):
@@ -20,10 +61,7 @@ def evaluate(code, path=__file__, mode="eval"):
 class Observable(object):
     """An object with change notifications."""
 
-    # Immutable default, used when attributes are set before __init__ is invoked.
-    # Kept as a tuple (rather than a list) so it can't be mutated and accidentally
-    # shared across instances.
-    observers: Sequence[Callable[..., Any]] = ()
+    observers = ()  # used when attributes are set before __init__ is invoked
 
     def __init__(self):
         self.observers = []
@@ -44,6 +82,7 @@ class Env(dict):
         """Returns a snapshot of the current environment."""
         return Env(os.environ)
 
+    @override
     def copy(self, updated_from=None):
         result = Env(self)
         if updated_from is not None:
@@ -155,15 +194,41 @@ def srcnameof(obj):
 
 
 def hide_debugpy_internals():
-    """Returns True if the caller should hide something from debugpy."""
+    """Returns whether debugger-owned threads should be hidden."""
     return "DEBUGPY_TRACE_DEBUGPY" not in os.environ
 
 
 def hide_thread_from_debugger(thread):
-    """Disables tracing for the given thread if DEBUGPY_TRACE_DEBUGPY is not set.
-    DEBUGPY_TRACE_DEBUGPY is used to debug debugpy with debugpy
+    """Marks the thread as debugger-internal unless DEBUGPY_TRACE_DEBUGPY is set.
+
+    This controls thread hiding, not the separate internal-frame classification.
     """
     if hide_debugpy_internals():
-        thread.pydev_do_not_trace = True
-        thread.is_pydev_daemon_thread = True
+        thread.is_debugpy_thread = True
 
+
+class IDMap(object):
+
+    def __init__(self, id_generator=partial(next, itertools.count(0))):
+        self._value_to_key = {}
+        self._key_to_value = {}
+        self._next_id = id_generator
+
+    def obtain_value(self, key):
+        return self._key_to_value[key]
+
+    def obtain_key(self, value):
+        try:
+            key = self._value_to_key[value]
+        except KeyError:
+            key = self._next_id()
+            self._key_to_value[key] = value
+            self._value_to_key[value] = key
+        return key
+
+
+def contains_line(code: CodeType, line: int) -> bool:
+    # Use the interpreter's executable-line table.
+    return any(
+        (lineno == line for _, lineno in dis.findlinestarts(code))
+    )

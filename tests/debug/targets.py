@@ -6,6 +6,7 @@ import py
 import os
 
 from debugpy.common import json
+from debugpy.common.typing import override
 from tests.patterns import some
 
 
@@ -118,6 +119,7 @@ class Program(Target):
         else:
             return f"program {json.repr(self.filename.strpath)}"
 
+    @override
     def configure(self, session):
         if self._cwd:
             session.config["cwd"] = self._cwd
@@ -127,6 +129,7 @@ class Program(Target):
 
         session.config["args"] = self.args
 
+    @override
     def cli(self, env):
         if self._cwd:
             cli = [self._get_relative_program()]
@@ -153,10 +156,12 @@ class Module(Target):
     def __repr__(self):
         return f"module {self.name}"
 
+    @override
     def configure(self, session):
         session.config["module"] = self.name
         session.config["args"] = self.args
 
+    @override
     def cli(self, env):
         if self.filename is not None:
             env.prepend_to("PYTHONPATH", self.filename.dirname)
@@ -181,21 +186,28 @@ class Code(Target):
         lines = self.code.split("\n")
         return f"code: {json.repr(lines)}"
 
+    @override
     def configure(self, session):
         session.config["code"] = self.code
         session.config["args"] = self.args
 
+    @override
     def cli(self, env):
         return ["-c", self.code] + self.argslist
 
     @property
+    @override
     def co_filename(self):
         return "<string>"
 
     @property
+    @override
     def source(self):
         """DAP "source" JSON for this Target."""
-        return some.dap.source("<string>")
+        return {
+            "name": "<string>",
+            "sourceReference": some.int.in_range(1, 2**31),
+        }
 
 
 all_named = [Program, Module]

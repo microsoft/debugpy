@@ -5,25 +5,25 @@
 from __future__ import annotations
 
 import os
-import socket
-import subprocess
 import sys
+import textwrap
 import threading
 import time
-from typing import Callable, Union, cast
 
-import debugpy
-from debugpy import adapter
-from debugpy.common import json, log, messaging, sockets
-from debugpy.adapter import components, sessions
-import traceback
-import io
+from debugpy import adapter, common
+from debugpy.common import capabilities, json, log, messaging, pid_attach, sockets
+from debugpy.common.typing import override
+from debugpy.common.util import tokens_equal
+from debugpy.adapter import _bootstrap, components, sessions
 
 access_token = None
 """Access token used to authenticate with the servers."""
 
-listener: Union[socket.socket, None] = None
+listener = None
 """Listener socket that accepts server connections."""
+
+spawned_by_server = False
+"""Whether this adapter was spawned by a debug server (debugpy.listen / --listen)."""
 
 _lock = threading.RLock()
 
@@ -32,6 +32,39 @@ _connections = []
 """
 
 _connections_changed = threading.Event()
+_pid_attach_requests = {}
+
+
+def _validate_pid_attach(candidate):
+    if not isinstance(candidate, dict) or (
+        candidate.get("version") != 1
+        or candidate.get("backend") not in ("remote_exec", "native")
+        or candidate.get("owner") not in ("cli", "adapter")
+        or type(candidate.get("pid")) is not int
+        or type(candidate.get("generation")) is not int
+        or candidate["generation"]
+        != (0 if candidate["backend"] == "remote_exec" else 1)
+        or not isinstance(candidate.get("attempt"), str)
+        or not isinstance(candidate.get("identity"), list)
+    ):
+        raise RuntimeError("Invalid private PID attach correlation")
+    if candidate["owner"] == "cli":
+        return
+    with _lock:
+        entry = _pid_attach_requests.get(candidate["attempt"])
+    if entry is None:
+        raise RuntimeError("Stale adapter PID attach attempt")
+    session, attachment, request = entry
+    if session is not None:
+        with session:
+            if (
+                session.is_finalizing
+                or session.pid_attach_attempt is not attachment
+                or session.pid_attach_request is not request
+            ):
+                raise RuntimeError("PID attach request no longer owns this Session")
+    if not attachment.attempt.matches(candidate):
+        raise RuntimeError("PID attach candidate was not admitted by its current owner")
 
 
 class Connection(object):
@@ -45,7 +78,8 @@ class Connection(object):
     once the session ends.
     """
 
-    disconnected: bool
+    disconnected = False
+    _subprocess_starting = False
 
     process_replaced: bool
     """Whether this is a connection to a process that is being replaced in situ
@@ -60,18 +94,26 @@ class Connection(object):
 
     ppid: int | None
 
+    process_name: str | None
+    """The multiprocessing process name reported by the server, if any
+    (e.g. "MainProcess", "Process-1", or a user-assigned name).
+    """
+
     channel: messaging.JsonMessageChannel
 
-    def __init__(self, sock: socket.socket):
-        from debugpy.adapter import sessions
-
+    def __init__(self, sock):
         self.disconnected = False
 
         self.process_replaced = False
 
         self.server = None
+        self._was_attached = False
 
         self.pid = None
+
+        self.process_name = None
+        self.pid_attach = None
+        self.receipt_complete = False
 
         stream = messaging.JsonIOStream.from_socket(sock, str(self))
         self.channel = messaging.JsonMessageChannel(stream, self)
@@ -79,24 +121,34 @@ class Connection(object):
 
         try:
             self.authenticate()
-            info = self.channel.request("pydevdSystemInfo")
-            # channel.request() either returns a non-exception result or raises, so
-            # assert (rather than silently skipping) to fail fast and to narrow the
-            # type, keeping pid/ppid unconditionally assigned before they're read.
-            assert not isinstance(info, Exception)
-            process_info: Callable[..., int] = cast(Callable[..., int], info("process", json.object()))
+            info = self.channel.request("debugpyServerInfo", {"pidAttachVersion": 1})
+            process_info = info("process", json.object())
             self.pid = process_info("pid", int)
             self.ppid = process_info("ppid", int, optional=True)
             if self.ppid == ():
                 self.ppid = None
+            self.process_name = process_info("processName", str, optional=True)
+            if self.process_name == ():
+                self.process_name = None
+            self._subprocess_bootstrap = (
+                info("subprocessBootstrap", bool, optional=True) is True
+            )
+            self.pid_attach = info.get("pidAttach")
+            if self.pid_attach is not None:
+                _validate_pid_attach(self.pid_attach)
+                if self.pid_attach["pid"] != self.pid:
+                    raise RuntimeError("PID attach connection has a different target")
             self.channel.name = stream.name = str(self)
 
             with _lock:
                 # The server can disconnect concurrently before we get here, e.g. if
-                # it was force-killed. If the disconnect() handler has already run,
-                # don't register this server or report it, since there's nothing to
-                # deregister it.
+                # it was force-killed or exited immediately after sending its info.
+                # If the disconnect() handler has already run, don't register this
+                # server or report it, since there's nothing to deregister it, but
+                # still signal _connections_changed so wait_until_disconnected() is
+                # not left waiting on a first connection that already disconnected.
                 if self.disconnected:
+                    _connections_changed.set()
                     return
 
                 # An existing connection with the same PID and process_replaced == True
@@ -108,11 +160,35 @@ class Connection(object):
                 ):
                     raise KeyError(f"{self} is already connected to this adapter")
 
-                is_first_server = len(_connections) == 0
+                is_first_server = not _connections and not self._subprocess_bootstrap
+                self._subprocess_starting = self._subprocess_bootstrap
                 _connections.append(self)
-                _connections_changed.set()
+                if self.pid_attach is None:
+                    self.receipt_complete = True
+                    _connections_changed.set()
+
+            if self.pid_attach is not None:
+                receipt = self.channel.request(
+                    "debugpyAttachAccepted", {"pidAttach": self.pid_attach}
+                )
+                if receipt.get("pidAttach") != self.pid_attach:
+                    raise RuntimeError(
+                        "Incompatible private PID attach acceptance receipt"
+                    )
+                _validate_pid_attach(self.pid_attach)
+                with _lock:
+                    if self.disconnected:
+                        raise RuntimeError(
+                            "PID attach connection disconnected during acceptance"
+                        )
+                    self.receipt_complete = True
+                    _connections_changed.set()
 
         except Exception:
+            with _lock:
+                if self in _connections:
+                    _connections.remove(self)
+                _connections_changed.set()
             log.swallow_exception("Failed to accept incoming server connection:")
             self.channel.close()
 
@@ -125,58 +201,75 @@ class Connection(object):
             # but we want to continue accepting connections.
             return
 
-        parent_session = sessions.get(self.ppid)
+        if self._notify_parent(is_first_server, accepting=True) or is_first_server:
+            return
+        if self._unblock_orphaned_subprocess():
+            # A parent may have attached while the child was not yet available.
+            self._notify_parent(False)
+
+    @property
+    def can_attach(self):
+        return (
+            self.receipt_complete
+            and not self.disconnected
+            and not self._subprocess_starting
+        )
+
+    def allow_attach(self):
+        # Only the accept worker changes this flag. Publishing under the parent's
+        # session lock must not also acquire the server registry lock.
+        if self._subprocess_starting:
+            self._subprocess_starting = False
+            _connections_changed.set()
+
+    def _notify_parent(self, is_first_server, *, accepting=False):
+        parent_session = _find_parent_session(self.ppid, is_first_server)
         if parent_session is None:
             parent_session = sessions.get(self.pid)
         if parent_session is None:
-            log.info("No active debug session for parent process of {0}.", self)
-        else:
-            if self.pid == parent_session.pid:
-                with _lock:
-                    # The connection can be attached to a session as soon as it
-                    # is published above, before this constructor gets a chance to
-                    # classify it. If that already happened, the connection is
-                    # established and must not be treated as an unexpected
-                    # replacement.
-                    if self.server is not None:
-                        return
-                    parent_server = parent_session.server
-                    if not (
-                        parent_server and parent_server.connection.process_replaced
-                    ):
-                        log.error("{0} is not expecting replacement.", parent_session)
-                        self.channel.close()
-                        return
-            try:
-                parent_session.client.notify_of_subprocess(self)
-                return
-            except Exception:
-                # This might fail if the client concurrently disconnects from the parent
-                # session. We still want to keep the connection around, in case the
-                # client reconnects later. If the parent session was "launch", it'll take
-                # care of closing the remaining server connections.
-                log.swallow_exception(
-                    "Failed to notify parent session about {0}:", self
-                )
+            if accepting:
+                log.info("No active debug session for parent process of {0}.", self)
+            return False
 
-        # If we got to this point, the subprocess notification was either not sent,
-        # or not delivered successfully. For the first server, this is expected, since
-        # it corresponds to the root process, and there is no other debug session to
-        # notify. But subsequent server connections represent subprocesses, and those
-        # will not start running user code until the client tells them to. Since there
-        # isn't going to be a client without the notification, such subprocesses have
-        # to be unblocked.
-        if is_first_server:
-            return
+        if self.pid == parent_session.pid:
+            with _lock:
+                # A real attach can win as soon as the connection is published.
+                if self.server is not None:
+                    return True
+                parent_server = parent_session.server
+                if not (parent_server and parent_server.connection.process_replaced):
+                    log.error("{0} is not expecting replacement.", parent_session)
+                    self.channel.close()
+                    return True
+
+        try:
+            notified = parent_session.require_client().notify_of_subprocess(
+                self, accepting=accepting
+            )
+        except (messaging.JsonIOError, RuntimeError):
+            log.swallow_exception("Failed to notify parent session about {0}:", self)
+            return False
+        # Preserve the legacy routing decision for peers without bootstrap metadata.
+        return notified or not self._subprocess_bootstrap
+
+    def _unblock_orphaned_subprocess(self):
+        with _lock:
+            if self.server is not None or self.disconnected:
+                return False
+            self._subprocess_starting = True
+
         log.info("No clients to wait for - unblocking {0}.", self)
         try:
             self.channel.request("initialize", {"adapterID": "debugpy"})
             self.channel.request("attach", {"subProcessId": self.pid})
             self.channel.request("configurationDone")
             self.channel.request("disconnect")
-        except Exception:
+        except (messaging.JsonIOError, messaging.MessageHandlingError):
             log.swallow_exception("Failed to unblock orphaned subprocess:")
             self.channel.close()
+            return False
+        self.allow_attach()
+        return True
 
     def __str__(self):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
@@ -185,14 +278,9 @@ class Connection(object):
         if access_token is None and adapter.access_token is None:
             return
         auth = self.channel.request(
-            "pydevdAuthorize", {"debugServerAccessToken": access_token}
+            "debugpyAuthorize", {"debugServerAccessToken": access_token}
         )
-        # Fail closed: if the authorization request didn't yield a normal result,
-        # treat the server as unauthorized rather than skipping the token check.
-        if isinstance(auth, Exception):
-            self.channel.close()
-            raise RuntimeError("Failed to authorize with debug server.") from auth
-        if auth["clientAccessToken"] != adapter.access_token:
+        if not tokens_equal(adapter.access_token, auth["clientAccessToken"]):
             self.channel.close()
             raise RuntimeError('Mismatched "clientAccessToken"; server not authorized.')
 
@@ -219,17 +307,29 @@ class Connection(object):
                 _connections.remove(self)
                 _connections_changed.set()
 
-    def attach_to_session(self, session):
+    def attach_to_session(self, session, *, pid_attach=None, request=None):
         """Attaches this server to the specified Session as a Server component.
 
-        Raises ValueError if the server already belongs to some session.
+        Raises ValueError if the server is already attached or not available.
         """
 
-        with _lock:
-            if self.server is not None:
-                raise ValueError
-            log.info("Attaching {0} to {1}", self, session)
-            self.server = Server(session, self)
+        with session:
+            if session.is_finalizing:
+                raise ValueError("Session is finalizing")
+            if pid_attach is not None and (
+                session.pid_attach_attempt is not pid_attach
+                or session.pid_attach_request is not request
+                or not self.receipt_complete
+                or not pid_attach.attempt.matches(self.pid_attach)
+            ):
+                raise ValueError("Stale PID attach request")
+            session.check_component("server")
+            with _lock:
+                if self.server is not None or not self.can_attach:
+                    raise ValueError
+                log.info("Attaching {0} to {1}", self, session)
+                self.server = Server(session, self)
+                self._was_attached = True
 
 
 class Server(components.Component):
@@ -244,10 +344,11 @@ class Server(components.Component):
             "supportsCompletionsRequest": False,
             "supportsConditionalBreakpoints": False,
             "supportsConfigurationDoneRequest": False,
-            "supportsDataBreakpoints": False,
+            "supportsDataBreakpoints": capabilities.CAPABILITIES["supportsDataBreakpoints"],
             "supportsDelayedStackTraceLoading": False,
             "supportsDisassembleRequest": False,
             "supportsEvaluateForHovers": False,
+            "supportsExceptionFilterOptions": False,
             "supportsExceptionInfoRequest": False,
             "supportsExceptionOptions": False,
             "supportsFunctionBreakpoints": False,
@@ -271,10 +372,10 @@ class Server(components.Component):
             "supportedChecksumAlgorithms": [],
         }
 
-    def __init__(self, session: sessions.Session, connection):
+    def __init__(self, session, connection):
         assert connection.server is None
         with session:
-            assert not session.server
+            session.check_component("server")
             super().__init__(session, channel=connection.channel)
 
             self.connection = connection
@@ -288,7 +389,7 @@ class Server(components.Component):
                 )
             self.session.pid = self.pid
 
-            session.server = self
+            session.bind_server(self)
 
     @property
     def pid(self):
@@ -304,13 +405,12 @@ class Server(components.Component):
         assert request.is_request("initialize")
         self.connection.authenticate()
         request = self.channel.propagate(request)
-        if request is not None:
-            request.wait_for_response()
-            self.capabilities = self.Capabilities(self, request.response)
+        request.wait_for_response()
+        self.capabilities = self.Capabilities(self, request.response)
 
     # Generic request handler, used if there's no specific handler below.
     @message_handler
-    def request(self, request: messaging.Message):
+    def request(self, request):
         # Do not delegate requests from the server by default. There is a security
         # boundary between the server and the adapter, and we cannot trust arbitrary
         # requests sent over that boundary, since they may contain arbitrary code
@@ -327,50 +427,43 @@ class Server(components.Component):
 
     @message_handler
     def initialized_event(self, event):
-        # pydevd doesn't send it, but the adapter will send its own in any case.
+        # The adapter sends its own "initialized" event to the client.
         pass
 
     @message_handler
     def process_event(self, event):
-        # If there is a launcher, it's handling the process event.
-        if not self.launcher:
+        profile = self.session.profile
+        assert profile is not None
+        if not profile.requires_launcher:
             self.client.propagate_after_start(event)
 
     @message_handler
     def continued_event(self, event):
         # https://github.com/microsoft/ptvsd/issues/1530
         #
-        # DAP specification says that a step request implies that only the thread on
-        # which that step occurred is resumed for the duration of the step. However,
-        # for VS compatibility, pydevd can operate in a mode that resumes all threads
-        # instead. This is set according to the value of "steppingResumesAllThreads"
-        # in "launch" or "attach" request, which defaults to true. If explicitly set
-        # to false, pydevd will only resume the thread that was stepping.
+        # DAP spec says a step request implies only the stepped thread is resumed.
+        # However, "steppingResumesAllThreads" (defaults to true) can resume all
+        # threads during a step. The server sends "continued" with
+        # "allThreadsResumed": true to inform DAP-conformant clients.
         #
-        # To ensure that the client is aware that other threads are getting resumed in
-        # that mode, pydevd sends a "continued" event with "allThreadsResumed": true.
-        # when responding to a step request. This ensures correct behavior in VSCode
-        # and other DAP-conformant clients.
-        #
-        # On the other hand, VS does not follow the DAP specification in this regard.
-        # When it requests a step, it assumes that all threads will be resumed, and
-        # does not expect to see "continued" events explicitly reflecting that fact.
-        # If such events are sent regardless, VS behaves erratically. Thus, we have
-        # to suppress them specifically for VS.
+        # VS (not VS Code) does not follow the DAP spec here — it assumes all
+        # threads resume on step and does not expect explicit "continued" events.
+        # Sending them causes erratic behavior, so we suppress them for VS.
         if self.client.client_id not in ("visualstudio", "vsformac"):
             self.client.propagate_after_start(event)
 
     @message_handler
     def exited_event(self, event: messaging.Event):
-        if event("pydevdReason", str, optional=True) == "processReplaced":
+        if event("debugpyReason", str, optional=True) == "processReplaced":
             # The parent process used some API like exec() that replaced it with another
             # process in situ. The connection will shut down immediately afterwards, but
             # we need to keep the corresponding session alive long enough to report the
             # subprocess to it.
             self.connection.process_replaced = True
         else:
-            # If there is a launcher, it's handling the exit code.
-            if not self.launcher:
+            profile = self.session.profile
+            assert profile is not None
+            if not profile.requires_launcher:
                 self.client.propagate_after_start(event)
 
     @message_handler
@@ -378,13 +471,36 @@ class Server(components.Component):
         # Do not propagate this, since we'll report our own.
         self.channel.close()
 
+    def wait_for_pending_messages(self):
+        """Drains already-received messages with the session unlocked while waiting."""
+        # A handler cannot wait for its own channel. Server.disconnect() already
+        # runs after all incoming messages preceding EOF have been handled.
+        if threading.current_thread() is self.channel._handler_thread:
+            return
+
+        handled = False
+
+        def notify_handled():
+            nonlocal handled
+            with self.session:
+                handled = True
+                self.session.notify_changed()
+
+        self.channel.on_pending_messages_handled(notify_handled)
+        if not handled and not self.wait_for(
+            lambda: handled, timeout=common.PROCESS_EXIT_TIMEOUT or 5
+        ):
+            log.warning("{0} timed out draining pending messages.", self)
+
     def detach_from_session(self):
+        self.wait_for_pending_messages()
         with _lock:
             self.is_connected = False
             self.channel.handlers = self.connection
             self.channel.name = self.channel.stream.name = str(self.connection)
             self.connection.server = None
 
+    @override
     def disconnect(self):
         if self.connection.process_replaced:
             # Wait for the replacement server to connect to the adapter, and to report
@@ -393,7 +509,7 @@ class Server(components.Component):
             session = self.session
             if not session.client or not session.client.is_connected:
                 wait_for_connection(
-                    session, lambda conn: conn.pid == self.pid, timeout=60
+                    session, lambda conn: conn.pid == self.pid, timeout=30
                 )
             else:
                 self.wait_for(
@@ -405,7 +521,7 @@ class Server(components.Component):
                             for conn in session.client.known_subprocesses
                         )
                     ),
-                    timeout=60,
+                    timeout=30,
                 )
         with _lock:
             _connections.remove(self.connection)
@@ -413,8 +529,15 @@ class Server(components.Component):
         super().disconnect()
 
 
-def serve(host="127.0.0.1", port=0):
+def serve(host=None, port=0):
     global listener
+    if host is None:
+        host = sockets.get_default_localhost()
+    sockets.enforce_listen_policy(
+        "the debug adapter server listener",
+        host,
+        has_access_token=adapter.access_token is not None,
+    )
     listener = sockets.serve("Server", Connection, host, port)
     sessions.report_sockets()
     return sockets.get_address(listener)
@@ -440,38 +563,82 @@ def connections():
         return list(_connections)
 
 
-def wait_for_connection(session, predicate, timeout: Union[float, None]=None):
+def _find_parent_session(ppid, is_first_server):
+    """Return the Session whose debuggee is an ancestor of the process with ppid.
+
+    Checks the direct ppid first, then walks up to 3 levels of the process tree
+    to handle intermediate launcher stubs (e.g. Windows venv python.exe) and
+    multiprocessing 'spawn' intermediaries.  Only walks ancestors for non-first
+    servers to avoid false positive matches in single-process scenarios.
+    """
+    if ppid is None:
+        return None
+    session = sessions.get(ppid)
+    if session is not None:
+        return session
+    if is_first_server:
+        return None
+    try:
+        import psutil
+        pid = ppid
+        for _ in range(3):
+            try:
+                ancestor_pid = psutil.Process(pid).ppid()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                break
+            log.debug(
+                "_find_parent_session: ppid={0} -> ancestor={1}", ppid, ancestor_pid
+            )
+            session = sessions.get(ancestor_pid)
+            if session is not None:
+                log.info(
+                    "_find_parent_session: found {0} via ancestor pid={1}",
+                    session, ancestor_pid,
+                )
+                return session
+            pid = ancestor_pid
+    except ImportError:
+        pass
+    return None
+
+
+class InjectionStatus:
+    def __init__(self):
+        self.error = None
+
+    def fail(self, message):
+        with _lock:
+            self.error = message
+            _connections_changed.set()
+
+
+def wait_for_connection(session, predicate, timeout=None, injection_status=None):
     """Waits until there is a server matching the specified predicate connected to
     this adapter, and returns the corresponding Connection.
 
     If there is more than one server connection already available, returns the oldest
     one.
     """
-    def wait_for_timeout():
-        if timeout is not None:
-            time.sleep(timeout)
-        wait_for_timeout.timed_out = True # pyright: ignore[reportFunctionMemberAccess]
-        with _lock:
-            _connections_changed.set()
 
-    wait_for_timeout.timed_out = timeout == 0 # pyright: ignore[reportFunctionMemberAccess]
-    if timeout:
-        thread = threading.Thread(
-            target=wait_for_timeout, name="servers.wait_for_connection() timeout"
-        )
-        thread.daemon = True
-        thread.start()
+    deadline = None if timeout is None else time.monotonic() + timeout
 
     if timeout != 0:
         log.info("{0} waiting for connection from debug server...", session)
     while True:
         with _lock:
             _connections_changed.clear()
-            conns = (conn for conn in _connections if predicate(conn))
+            conns = (
+                conn for conn in _connections if conn.can_attach and predicate(conn)
+            )
             conn = next(conns, None)
-            if conn is not None or wait_for_timeout.timed_out: # pyright: ignore[reportFunctionMemberAccess]
+            if conn is not None:
                 return conn
-        _connections_changed.wait()
+            if injection_status is not None and injection_status.error is not None:
+                raise messaging.MessageHandlingError(injection_status.error)
+            left = None if deadline is None else max(0, deadline - time.monotonic())
+            if left == 0:
+                return None
+        _connections_changed.wait(left)
 
 
 def wait_until_disconnected():
@@ -496,151 +663,242 @@ def dont_wait_for_first_connection():
         _connections_changed.set()
 
 
-def inject(pid, debugpy_args, on_output):
-    # inject() is only reached for attach-by-PID, where the server listener must be
-    # serving so the injected debug server can connect back. Fail fast if it isn't,
-    # rather than spawning an injector that connects to ":0" and never attaches.
-    assert listener is not None
-    host, port = sockets.get_address(listener)
+class InjectionDiagnostics:
+    """Request-local failure history, also written by the injector output worker."""
 
-    cmdline = [
-        sys.executable,
-        os.path.dirname(debugpy.__file__),
-        "--connect",
-        host + ":" + str(port),
-    ]
-    if adapter.access_token is not None:
-        cmdline += ["--adapter-access-token", adapter.access_token]
-    cmdline += debugpy_args
-    cmdline += ["--pid", str(pid)]
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._output_complete = threading.Event()
+        self._failures = []
+        self._output = []
+        self._displayed = 0
+        self._returncode = None
+        self._bootstrap_receiver = None
+        self._bootstrap_feedback_closed = False
+        self._native_only = False
+        self.attachment = None
 
-    log.info("Spawning attach-to-PID debugger injector: {0!r}", cmdline)
-    try:
-        injector = subprocess.Popen(
-            cmdline,
-            bufsize=0,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-    except Exception as exc:
-        log.swallow_exception(
-            "Failed to inject debug server into process with PID={0}", pid
-        )
-        raise messaging.MessageHandlingError(
-            "Failed to inject debug server into process with PID={0}: {1}".format(
-                pid, exc
+    @property
+    def native_only(self):
+        with self._lock:
+            return self._native_only
+
+    def require_native(self):
+        with self._lock:
+            self._native_only = True
+
+    def start_bootstrap_feedback(self, pid, on_output):
+        def on_failure(summary, details):
+            message = "PID attach {}: debugger initialization failed:\n{}".format(
+                pid, summary
             )
-        )
+            with self._lock:
+                if self._bootstrap_feedback_closed:
+                    return
+                self._failures.append(message)
+            log.warning("{0}\n{1}", message, details)
+            try:
+                on_output("stderr", message + "\n")
+            except messaging.JsonIOError:
+                log.swallow_exception(
+                    "Client disconnected before bootstrap failure could be reported",
+                    level="warning",
+                )
 
-    # We need to capture the output of the injector - needed so that it doesn't 
-    # get blocked on a write() syscall (besides showing it to the user if it
-    # is taking longer than expected).
-
-    output_collected = []
-    output_collected.append("--- Starting attach to pid: {0} ---\n".format(pid))
-
-    def capture(stream):
-        nonlocal output_collected
+        receiver = None
         try:
-            while True:
-                line = stream.readline()
-                if not line:
-                    break
-                line = line.decode("utf-8", "replace")
-                output_collected.append(line)
-                log.info("Injector[PID={0}] output: {1}", pid, line.rstrip())
-            log.info("Injector[PID={0}] exited.", pid)
+            receiver = _bootstrap.FailureReceiver(pid, adapter.access_token, on_failure)
+            code = textwrap.indent(receiver.reporter_code(), "    ")
         except Exception:
-            s = io.StringIO()
-            traceback.print_exc(file=s)
-            on_output("stderr", s.getvalue())
-
-    threading.Thread(
-        target=capture,
-        name=f"Injector[PID={pid}] stdout",
-        args=(injector.stdout,),
-        daemon=True,
-    ).start()
-
-    def info_on_timeout():
-        nonlocal output_collected
-        taking_longer_than_expected = False
-        initial_time = time.time()
-        while True:
-            time.sleep(1)
-            returncode = injector.poll()
-            if returncode is not None:
-                if returncode != 0:
-                    # Something didn't work out. Let's print more info to the user.
-                    on_output(
-                        "stderr",
-                        "Attach to PID failed.\n\n",
-                    )
-                    
-                    old = output_collected
-                    output_collected = []
-                    contents = "".join(old)
-                    on_output("stderr", "".join(contents))
-                break
-
-            elapsed = time.time() - initial_time
-            on_output(
-                "stdout", "Attaching to PID: %s (elapsed: %.2fs).\n" % (pid, elapsed)
+            if receiver is not None:
+                receiver.close()
+            log.swallow_exception(
+                "Bootstrap failure feedback is unavailable; PID attach will continue",
+                level="warning",
             )
+            return ""
+        self._bootstrap_receiver = receiver
+        return code
 
-            if not taking_longer_than_expected:
-                if elapsed > 10:
-                    taking_longer_than_expected = True
-                    if sys.platform in ("linux", "linux2"):
-                        on_output(
-                            "stdout",
-                            "\nThe attach to PID is taking longer than expected.\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "On Linux it's possible to customize the value of\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "`PYDEVD_GDB_SCAN_SHARED_LIBRARIES` so that fewer libraries.\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "are scanned when searching for the needed symbols.\n\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "i.e.: set in your environment variables (and restart your editor/client\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "so that it picks up the updated environment variable value):\n\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "PYDEVD_GDB_SCAN_SHARED_LIBRARIES=libdl, libltdl, libc, libfreebl3\n\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "-- the actual library may be different (the gdb output typically\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "-- writes the libraries that will be used, so, it should be possible\n",
-                        )
-                        on_output(
-                            "stdout",
-                            "-- to test other libraries if the above doesn't work).\n\n",
-                        )
-            if taking_longer_than_expected:
-                # If taking longer than expected, start showing the actual output to the user.
-                old = output_collected
-                output_collected = []
-                contents = "".join(old)
-                if contents:
-                    on_output("stderr", contents)                
+    def close(self):
+        with self._lock:
+            self._bootstrap_feedback_closed = True
+        if self._bootstrap_receiver is not None:
+            self._bootstrap_receiver.close()
+        if self.attachment is not None:
+            attachment = self.attachment
+            attachment.cancel()
+            with _lock:
+                _pid_attach_requests.pop(attachment.attempt.id, None)
+                stale = [
+                    conn
+                    for conn in _connections
+                    if (
+                        conn.server is None
+                        and not getattr(conn, "_was_attached", False)
+                        and getattr(conn, "pid_attach", None) is not None
+                    )
+                    and conn.pid_attach.get("attempt") == attachment.attempt.id
+                ]
+            for conn in stale:
+                conn.channel.close()
+            attachment.close()
 
-    threading.Thread(
-        target=info_on_timeout, name=f"Injector[PID={pid}] info on timeout", daemon=True
-    ).start()
+    def record_failure(self, message):
+        with self._lock:
+            self._failures.append(message)
+
+    def record_output(self, text):
+        with self._lock:
+            self._output.append(text)
+
+    def take_output(self):
+        with self._lock:
+            text = "".join(self._output[self._displayed :])
+            self._displayed = len(self._output)
+            return text
+
+    def record_exit(self, returncode):
+        with self._lock:
+            self._returncode = returncode
+
+    def finish_output(self):
+        self._output_complete.set()
+
+    def format(self, wait_for_output=False):
+        incomplete = False
+        if wait_for_output:
+            with self._lock:
+                exited = self._returncode is not None
+            # An inherited pipe can stay open after the injector exits.
+            incomplete = exited and not self._output_complete.wait(timeout=1)
+        with self._lock:
+            lines = list(self._failures)
+            if self.attachment is not None:
+                lines.extend(self.attachment.attempt.history)
+                if self.attachment.error is not None:
+                    lines.append(str(self.attachment.error))
+                if self.attachment.worker is not None and self.attachment.worker.output:
+                    lines.append(self.attachment._redact(self.attachment.worker.output))
+            if self._returncode == 0:
+                lines.append(
+                    "The PID injector completed, but a debugger connection "
+                    "has not been established."
+                )
+            elif self._returncode is not None:
+                lines.append(
+                    "The PID injector exited with status {}.".format(self._returncode)
+                )
+            if self._output:
+                lines.append("PID injector output:\n" + "".join(self._output))
+            if incomplete:
+                lines.append(
+                    "PID injector output capture has not completed; "
+                    "additional output may appear in the logs."
+                )
+            return "\n".join(lines)
+
+
+def _launch_pid_worker_in_terminal(session, command, attempt, on_output):
+    if session is None:
+        raise RuntimeError("Elevated PID attach requires an owning client Session")
+    with session:
+        client = session.client
+        if (
+            session.is_finalizing
+            or not client
+            or not client.capabilities.get("supportsRunInTerminalRequest", False)
+        ):
+            raise RuntimeError(
+                "Cannot elevate PID attach: the current client must support runInTerminal"
+            )
+        channel = client.channel
+    on_output("console", "Requesting an elevated fixed-backend PID attach helper.\n")
+    response_ready = threading.Event()
+    request = channel.send_request(
+        "runInTerminal",
+        {
+            "kind": "integrated",
+            "title": "debugpy: sudo PID attach",
+            "args": ["sudo", "-E", *command],
+        },
+    )
+    request.on_response(lambda response: response_ready.set())
+    if not response_ready.wait(attempt.remaining()):
+        raise TimeoutError(
+            "runInTerminal did not respond within the original PID attach budget"
+        )
+    request.wait_for_response()
+    # Dispatch is not scheduling, helper completion, or debugger acceptance.
+
+
+def _should_use_remote_exec():
+    """Whether attach-to-PID should use sys.remote_exec instead of native injection.
+
+    sys.remote_exec (PEP 768, CPython 3.14+) is an architecture-independent attach
+    primitive provided by the interpreter itself, so it works on arm64 macOS (and
+    any other supported platform) without a per-architecture native helper binary.
+    We prefer it on every supported platform when available, unless the caller
+    forces native injection via DEBUGPY_USE_INJECTION=1.
+    """
+    return pid_attach.resolve_pid_attach_action(
+        os.environ.get("DEBUGPY_USE_INJECTION", ""), hasattr(sys, "remote_exec")
+    ).action == "remote_exec"
+
+
+def inject(
+    pid,
+    debugpy_args,
+    on_output,
+    session=None,
+    sudo=False,
+    diagnostics=None,
+    on_error=None,
+    request=None,
+):
+    from debugpy.server.attach_to_pid import (
+        Attachment,
+        ElevatedWorker,
+        parse_debugpy_args,
+    )
+
+    if diagnostics is None:
+        raise ValueError("PID attach requires request-owned diagnostics and cleanup")
+    host, port = sockets.get_address(listener)
+    config, log_to, linux_attach_prefer_lldb = parse_debugpy_args(debugpy_args)
+    if sudo and sys.platform.startswith("linux"):
+
+        def elevate(descriptor, attempt):
+            return ElevatedWorker(
+                descriptor,
+                attempt,
+                launch=lambda command: _launch_pid_worker_in_terminal(
+                    session, command, attempt, on_output
+                ),
+            )
+    else:
+        elevate = ElevatedWorker if sys.platform == "darwin" else None
+    attachment = Attachment(
+        pid,
+        "connect",
+        (host, port),
+        log_to=log_to,
+        adapter_access_token=adapter.access_token,
+        config=config,
+        linux_attach_prefer_lldb=linux_attach_prefer_lldb,
+        owner="adapter",
+        on_output=on_output,
+        elevate=elevate,
+        force_elevation=bool(sudo and sys.platform.startswith("linux")),
+    )
+    diagnostics.attachment = attachment
+    if session is not None:
+        with session:
+            if session.is_finalizing or session.pid_attach_request is not request:
+                attachment.cancel()
+                raise RuntimeError("PID attach request no longer owns this Session")
+            session.pid_attach_attempt = attachment
+    with _lock:
+        _pid_attach_requests[attachment.attempt.id] = (session, attachment, request)
+    attachment.start(on_error or diagnostics.record_failure)
+    return attachment.pid

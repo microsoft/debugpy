@@ -1,0 +1,18 @@
+name: Full Tests (PR)
+
+on:
+  pull_request:
+    branches: [main, release/*]
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-tests-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  full-tests:
+    name: Full Tests
+    uses: ./.github/workflows/full-tests.yml

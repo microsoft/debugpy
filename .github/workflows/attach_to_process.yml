@@ -1,0 +1,432 @@
+# Build native injection binaries for attach-to-PID and verify CI-only wheels.
+#
+# Windows: Compiles attach.c into DLLs (x64, x86, ARM64) using MSVC.
+# Linux:   Compiles attach.c into .so for x86_64, aarch64, ARM32, and x86.
+# macOS:   Compiles attach.c into .dylib for arm64 and x86_64.
+name: Build injection binaries
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/attach_to_process.yml
+      - src/debugpy/server/injection/**
+      - src/debugpy/server/tracing/_interrupt.c
+      - tests/debug/runners.py
+      - tests/debugpy/server/test_attach_to_pid.py
+      - tests/debugpy/test_remote_exec_attach.py
+      - tests/test_data/native_attach_smoke.py
+      - tests/tests/test_packaging.py
+      - tests/requirements*.txt
+      - setup.py
+      - setup.cfg
+      - pyproject.toml
+      - MANIFEST.in
+
+env:
+  # Apply the same deployment floor to the macOS helpers and wheels.
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  windows-binaries:
+    name: windows-binaries-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: windows-latest
+            msvc-arch: amd64
+            dll: attach_amd64.dll
+          - arch: x86
+            os: windows-latest
+            msvc-arch: amd64_x86
+            dll: attach_x86.dll
+          - arch: arm64
+            os: windows-11-arm
+            msvc-arch: arm64
+            dll: attach_arm64.dll
+
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Build ${{ matrix.arch }} DLL
+        shell: cmd # zizmor: ignore[misfeature]
+        working-directory: src/debugpy/server/injection/windows
+        run: |
+          REM Prefer VS 2026 while supporting runner images with VS 2022.
+          set "VCVARSALL=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+          if exist "%ProgramFiles%\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" set "VCVARSALL=%ProgramFiles%\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+          call "%VCVARSALL%" ${{ matrix.msvc-arch }} || exit /b 1
+          call build_dlls.bat ${{ matrix.arch }}
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: injection-dlls-windows-${{ matrix.arch }}
+          path: src/debugpy/server/injection/binaries/${{ matrix.dll }}
+          if-no-files-found: error
+
+  windows-artifact:
+    needs: windows-binaries
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Merge Windows DLLs
+        uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: injection-dlls-windows
+          pattern: injection-dlls-windows-*
+          delete-merged: true
+
+  linux-binaries:
+    name: linux-binaries-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+            platform: linux/amd64
+            image: quay.io/pypa/manylinux_2_28_x86_64:2026.09.14-1
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            platform: linux/arm64
+            image: quay.io/pypa/manylinux_2_28_aarch64:2026.09.14-1
+          - arch: arm
+            os: ubuntu-latest
+            platform: linux/arm/v7
+            image: quay.io/pypa/manylinux_2_31_armv7l:2026.09.14-1
+          - arch: x86
+            os: ubuntu-latest
+            platform: linux/386
+            image: quay.io/pypa/manylinux_2_28_i686:2026.09.14-1
+
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Enable ARM32 emulation
+        if: matrix.arch == 'arm'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm
+
+      - name: Build and exercise native library
+        env:
+          BUILD_ARCH: ${{ matrix.arch }}
+          MANYLINUX_IMAGE: ${{ matrix.image }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          personality=()
+          if [[ "$BUILD_ARCH" == x86 ]]; then
+            personality=(linux32)
+          fi
+          docker run --rm --platform "$TARGET_PLATFORM" \
+            --volume "$GITHUB_WORKSPACE:/work" --workdir /work \
+            --env BUILD_ARCH \
+            "$MANYLINUX_IMAGE" "${personality[@]}" bash -c '
+              set -e
+              library="src/debugpy/server/injection/binaries/attach_linux_${BUILD_ARCH}.so"
+              rm -f "$library"
+              bash src/debugpy/server/injection/posix/build_linux.sh
+              test -s "$library"
+              for version in 310 312 313; do
+                for mode in main worker; do
+                  "/opt/python/cp${version}-cp${version}/bin/python" \
+                    tests/test_data/native_attach_smoke.py "$PWD/$library" "$mode"
+                done
+              done
+            '
+
+      - name: Upload .so
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: injection-so-linux-${{ matrix.arch }}
+          path: src/debugpy/server/injection/binaries/attach_linux_${{ matrix.arch }}.so
+          if-no-files-found: error
+
+  linux-artifact:
+    needs: linux-binaries
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Merge Linux libraries
+        uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: injection-so-linux
+          pattern: injection-so-linux-*
+          delete-merged: true
+
+  mac-binaries:
+    runs-on: macos-15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Build dylibs (arm64 + x86_64)
+        run: bash src/debugpy/server/injection/posix/build_mac.sh
+
+      - name: Upload dylibs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: injection-dylib-macos
+          path: src/debugpy/server/injection/binaries/*.dylib
+          if-no-files-found: error
+
+  packages:
+    needs: [windows-artifact, linux-artifact, mac-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Assemble rebuilt native libraries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: injection-*
+          path: src/debugpy/server/injection/binaries
+          merge-multiple: true
+
+      - name: Install packaging and test dependencies
+        run: python -m pip install -e . -r tests/requirements.txt build
+
+      - name: Verify native libraries and distribution round trip
+        run: |
+          python -Xfrozen_modules=off -m pytest \
+            tests/tests/test_packaging.py \
+            tests/debugpy/server/test_attach_to_pid.py::test_native_library_preserves_architecture_selection \
+            tests/debugpy/server/test_attach_to_pid.py::test_posix_library_executes_payload
+
+      - name: Build source distribution
+        run: python -m build --sdist
+
+      - name: Upload source distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: injection-distributions
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  wheels:
+    name: wheel-${{ matrix.tag }}
+    needs: [windows-artifact, linux-artifact, mac-binaries]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            python: "3.13"
+            tag: cp313-cp313-win_amd64
+            artifact: injection-dlls-windows
+          - os: windows-latest
+            arch: x86
+            python: "3.13"
+            tag: cp313-cp313-win32
+            artifact: injection-dlls-windows
+          - os: windows-11-arm
+            arch: arm64
+            python: "3.13"
+            tag: cp313-cp313-win_arm64
+            artifact: injection-dlls-windows
+          - os: ubuntu-24.04
+            arch: x64
+            python: "3.13"
+            tag: cp313-cp313-linux_x86_64
+            artifact: injection-so-linux
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            python: "3.13"
+            tag: cp313-cp313-linux_aarch64
+            artifact: injection-so-linux
+          - os: macos-15
+            arch: arm64
+            python: "3.14"
+            tag: cp314-cp314-macosx_15_0_universal2
+            artifact: injection-dylib-macos
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          architecture: ${{ matrix.arch }}
+          python-version: ${{ matrix.python }}
+
+      - name: Remove checked-in helpers from the wheel build tree
+        shell: bash
+        run: rm -f -- src/debugpy/server/injection/binaries/attach_*.{so,dylib,dll}
+
+      - name: Use rebuilt native libraries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: src/debugpy/server/injection/binaries
+
+      - name: Build wheel
+        env:
+          ARCHFLAGS: ${{ runner.os == 'macOS' && '-arch arm64 -arch x86_64' || '' }}
+        run: |
+          python -m pip install build
+          python -m build --wheel
+
+      - name: Verify both macOS extension slices
+        if: runner.os == 'macOS'
+        run: |
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m zipfile -e "${wheels[0]}" "$RUNNER_TEMP/wheel-slices"
+          extensions=("$RUNNER_TEMP"/wheel-slices/debugpy/server/tracing/_interrupt*.so)
+          test "${#extensions[@]}" -eq 1
+          lipo -info "${extensions[0]}"
+          lipo "${extensions[0]}" -verify_arch arm64 x86_64
+
+      - name: Upload CI wheel for native validation
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.tag }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheel-install:
+    name: install-${{ matrix.tag }}-${{ matrix.arch }}
+    needs: wheels
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            python: "3.13"
+            tag: cp313-cp313-win_amd64
+            artifact: injection-dlls-windows
+          - os: windows-latest
+            arch: x86
+            python: "3.13"
+            tag: cp313-cp313-win32
+            artifact: injection-dlls-windows
+          - os: windows-11-arm
+            arch: arm64
+            python: "3.13"
+            tag: cp313-cp313-win_arm64
+            artifact: injection-dlls-windows
+          - os: ubuntu-24.04
+            arch: x64
+            python: "3.13"
+            tag: cp313-cp313-linux_x86_64
+            artifact: injection-so-linux
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            python: "3.13"
+            tag: cp313-cp313-linux_aarch64
+            artifact: injection-so-linux
+          - os: macos-15
+            arch: arm64
+            native-arch: arm64
+            python: "3.14"
+            tag: cp314-cp314-macosx_15_0_universal2
+            artifact: injection-dylib-macos
+          - os: macos-15-intel
+            arch: x64
+            native-arch: x86_64
+            python: "3.14"
+            tag: cp314-cp314-macosx_15_0_universal2
+            artifact: injection-dylib-macos
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          architecture: ${{ matrix.arch }}
+          python-version: ${{ matrix.python }}
+
+      - name: Download the exact wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-${{ matrix.tag }}
+          path: dist
+
+      - name: Use matching rebuilt native libraries for byte comparison
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: src/debugpy/server/injection/binaries
+
+      - name: Require native macOS execution
+        if: runner.os == 'macOS'
+        env:
+          NATIVE_ARCH: ${{ matrix.native-arch }}
+        run: |
+          test "$(uname -m)" = "$NATIVE_ARCH"
+          python -c 'import os, platform; assert platform.machine() == os.environ["NATIVE_ARCH"]'
+
+      - name: Set up gdb for Linux PID attach
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq gdb
+          sudo sysctl kernel.yama.ptrace_scope=0
+
+      - name: Validate the exact wheel in a clean environment
+        shell: bash
+        env:
+          DEBUGPY_CI_WHEEL_TAG: ${{ matrix.tag }}
+          NATIVE_ATTACH_TEST: ${{ runner.os == 'macOS' && 'test_attach_pid_macos_sudo_native_recovery and success' || 'test_attach_pid_legacy_fallback' }}
+        run: |
+          wheels=("$GITHUB_WORKSPACE"/dist/*.whl)
+          if [[ ${#wheels[@]} != 1 || ! -f "${wheels[0]}" ]]; then
+            echo "Expected exactly one wheel: ${wheels[*]}" >&2
+            exit 1
+          fi
+          export DEBUGPY_CI_WHEEL="${wheels[0]}"
+          cd "$RUNNER_TEMP"
+          python -m venv wheel-env
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            venv_python=./wheel-env/Scripts/python.exe
+          else
+            venv_python=./wheel-env/bin/python
+          fi
+          "$venv_python" -m pip install --no-deps "$DEBUGPY_CI_WHEEL"
+          "$venv_python" -m pip install packaging pytest pytest-timeout psutil
+          "$venv_python" -I -Xfrozen_modules=off -m pytest -v --junitxml=wheel-results.xml \
+            "$GITHUB_WORKSPACE/tests/tests/test_packaging.py::test_installed_ci_wheel" \
+            "$GITHUB_WORKSPACE/tests/debugpy/test_remote_exec_attach.py" \
+            -k "test_installed_ci_wheel or ($NATIVE_ATTACH_TEST)"
+          "$venv_python" -c 'from xml.etree import ElementTree as ET
+          cases = ET.parse("wheel-results.xml").findall(".//testcase")
+          if len(cases) != 2 or any(len(case) for case in cases):
+              raise SystemExit("Expected both installed-wheel tests to pass without skips")
+          '

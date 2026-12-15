@@ -8,7 +8,7 @@ from debugpy.common import json
 
 import tests
 from tests import code, debug, log, test_data
-from tests.debug import targets
+from tests.debug import runners, targets
 from tests.patterns import some
 
 
@@ -64,6 +64,34 @@ def test_exceptions_and_exclude_rules(pyfile, target, run, scenario, exc_type):
         # No exceptions should be seen.
         session.wait_for_next_event("terminated")
         session.proceed()
+
+
+@pytest.mark.parametrize(
+    "module", [["vendor"], {"name": "vendor"}], ids=["list", "dict"]
+)
+def test_invalid_module_rule_does_not_break_stack_trace(pyfile, module):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+        print("completed")  # @break_here
+
+    with debug.Session() as session:
+        session.config["rules"] = [{"module": module, "include": False}]
+        with runners.launch(session, targets.Program(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[
+                some.dap.frame(
+                    some.dap.source(code_to_debug),
+                    line=code_to_debug.lines["break_here"],
+                )
+            ],
+        )
+        session.request_continue()
 
 
 @pytest.mark.parametrize("scenario", ["exclude_code_to_debug", "exclude_callback_dir"])

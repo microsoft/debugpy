@@ -11,23 +11,31 @@ https://microsoft.github.io/debug-adapter-protocol/overview#base-protocol
 
 from __future__ import annotations
 
-import collections
 import contextlib
+import errno
 import functools
 import io
 import itertools
+import math
 import os
+import selectors
 import socket
+import stat
 import sys
 import threading
-from typing import TYPE_CHECKING, BinaryIO, Callable, ClassVar, Union, cast, Any
-if TYPE_CHECKING:
-    # Careful not force this import in production code, as it's not available in all
-    # code that we run.
-    from typing_extensions import TypeIs
+import time
+import weakref
+
+if os.name == "nt":
+    import _winapi
+    import msvcrt
 
 from debugpy.common import json, log, util
+from debugpy.common._real_threading import RealCondition, RealThread
+from debugpy.common.typing import override
 from debugpy.common.util import hide_thread_from_debugger
+
+_default_log_info = log.info
 
 
 class JsonIOError(IOError):
@@ -63,6 +71,389 @@ class NoMoreMessages(JsonIOError, EOFError):
         super().__init__(*args, **kwargs)
 
 
+class _SocketIO:
+    """Buffered reader and unbuffered writer over a blocking socket.
+
+    Using a single object for both ``reader`` and ``writer`` preserves
+    ``JsonIOStream._shared_reader_writer == True`` on socket streams while
+    avoiding ``io.BufferedReader(sock.makefile("rb", 0))``:
+    - On Windows, ``os.fstat(sock.fileno())`` raises ``WinError 6`` since Winsock
+      handles are not CRT file descriptors.
+    - ``io.BufferedReader`` holds an internal lock across blocking reads, which
+      would block ``JsonIOStream.close()`` before ``sock.shutdown()`` can wake a
+      blocked ``recv()``.
+    """
+
+    __slots__ = ("_sock", "_buffer_size", "_buf", "_pos", "_closed")
+
+    def __init__(self, sock, buffer_size=65536):
+        self._sock = sock
+        self._buffer_size = buffer_size
+        self._buf = bytearray()
+        self._pos = 0
+        self._closed = False
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return True
+
+    def _compact_if_needed(self):
+        pos = self._pos
+        if pos > 0:
+            if pos >= len(self._buf):
+                self._buf.clear()
+                self._pos = 0
+            elif pos >= (self._buffer_size >> 1):
+                del self._buf[:pos]
+                self._pos = 0
+
+    def _fill(self):
+        sock = self._sock
+        if self._closed or sock is None:
+            return False
+        self._compact_if_needed()
+        while True:
+            try:
+                chunk = sock.recv(self._buffer_size)
+                break
+            except InterruptedError:
+                if self._closed:
+                    return False
+                continue
+        if not chunk:
+            return False
+        self._buf.extend(chunk)
+        return True
+
+    def readline(self):
+        if self._closed:
+            return b""
+        buf = self._buf
+        search_pos = self._pos
+        while True:
+            nl = buf.find(b"\n", search_pos)
+            if nl != -1:
+                end = nl + 1
+                line = bytes(buf[self._pos : end])
+                if end >= len(buf):
+                    buf.clear()
+                    self._pos = 0
+                else:
+                    self._pos = end
+                return line
+            unsearched = len(buf) - self._pos
+            if not self._fill():
+                if self._pos < len(buf):
+                    line = bytes(buf[self._pos :])
+                    buf.clear()
+                    self._pos = 0
+                    return line
+                return b""
+            search_pos = self._pos + unsearched
+
+    def read(self, size=-1):
+        if self._closed or size == 0:
+            return b""
+        buf = self._buf
+        pos = self._pos
+        avail = len(buf) - pos
+        if size is not None and size > 0:
+            if avail >= size:
+                end = pos + size
+                data = bytes(buf[pos:end])
+                if end >= len(buf):
+                    buf.clear()
+                    self._pos = 0
+                else:
+                    self._pos = end
+                return data
+
+            if avail > 0:
+                chunks = [bytes(buf[pos:])]
+                buf.clear()
+                self._pos = 0
+                remaining = size - avail
+            else:
+                chunks = []
+                remaining = size
+
+            while remaining > 0 and not self._closed:
+                sock = self._sock
+                if sock is None:
+                    break
+                read_size = max(remaining, self._buffer_size)
+                try:
+                    chunk = sock.recv(read_size)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    break
+                if len(chunk) <= remaining:
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                else:
+                    chunks.append(chunk[:remaining])
+                    buf.extend(chunk[remaining:])
+                    self._pos = 0
+                    remaining = 0
+
+            if not chunks:
+                return b""
+            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+        chunks = [bytes(buf[pos:])] if avail > 0 else []
+        buf.clear()
+        self._pos = 0
+        while not self._closed:
+            sock = self._sock
+            if sock is None:
+                break
+            try:
+                chunk = sock.recv(self._buffer_size)
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def write(self, data):
+        sock = self._sock
+        if self._closed or sock is None:
+            raise ValueError("I/O operation on closed socket")
+        while True:
+            try:
+                return sock.send(data)
+            except InterruptedError:
+                if self._closed:
+                    raise ValueError("I/O operation on closed socket")
+                continue
+
+    def flush(self):
+        if self._closed:
+            raise ValueError("I/O operation on closed socket")
+
+    def close(self):
+        self._closed = True
+        self._sock = None
+
+
+class _CancellablePipeReader(io.RawIOBase):
+    """Keeps a pipe descriptor alive until reads finish, including EINTR retries."""
+
+    def __init__(self, reader):
+        self._reader = None
+        super().__init__()
+        self._io_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._cancelled = False
+        with contextlib.ExitStack() as resources:
+            wake_read, self._wake_write = os.pipe()
+            resources.callback(os.close, wake_read)
+            resources.callback(os.close, self._wake_write)
+            self._selector = resources.enter_context(selectors.DefaultSelector())
+            self._selector.register(reader, selectors.EVENT_READ)
+            self._selector.register(wake_read, selectors.EVENT_READ)
+            os.set_blocking(reader.fileno(), False)
+            self._resources = resources.pop_all()
+            self._reader = reader
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        with self._io_lock:
+            if self.closed:
+                raise ValueError("I/O operation on closed file")
+            if not len(buffer):
+                return 0
+            while True:
+                with self._state_lock:
+                    if self._cancelled:
+                        return 0
+                    chunk = self._reader.read(len(buffer))
+                if chunk is not None:
+                    buffer[: len(chunk)] = chunk
+                    return len(chunk)
+                self._selector.select()
+
+    def cancel(self):
+        with self._state_lock:
+            if not self._cancelled:
+                self._cancelled = True
+                os.write(self._wake_write, b"\0")
+
+    def close(self):
+        if self.closed:
+            return
+        if self._reader is None:
+            super().close()
+            return
+        self.cancel()
+        with self._io_lock:
+            if self.closed:
+                return
+            try:
+                self._reader.close()
+            finally:
+                try:
+                    self._resources.close()
+                finally:
+                    super().close()
+
+
+@functools.cache
+def _windows_pipe_canceller():
+    import ctypes
+    from ctypes import wintypes
+
+    cancel_io = ctypes.WinDLL("kernel32", use_last_error=True).CancelIoEx
+    cancel_io.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
+    cancel_io.restype = wintypes.BOOL
+
+    def cancel_pending(handle):
+        if cancel_io(handle, None):
+            return True
+        error = ctypes.get_last_error()
+        if error == 1168:  # ERROR_NOT_FOUND (no pending I/O on this handle).
+            return False
+        raise ctypes.WinError(error)
+
+    return cancel_pending
+
+
+class _WindowsPipeReader(io.RawIOBase):
+    """Issues blocking reads on an owned pipe handle until closed."""
+
+    _CANCEL_TIMEOUT = 5.0
+    _CANCEL_RETRY_INITIAL = 0.001
+    _CANCEL_RETRY_MAX = 0.05
+    _CANCEL_UNWIND_GRACE = 1.0
+
+    def __init__(self, reader):
+        self._state = RealCondition()
+        self._reader = None
+        super().__init__()
+        self._reading = False
+        self._closing = False
+        self._cancel_requested = False
+        self._close_on_read_exit = False
+        self._cancel_pending = _windows_pipe_canceller()
+        self._handle = msvcrt.get_osfhandle(reader.fileno())
+        # SetNamedPipeHandleState also works on Python 3.10/3.11.
+        _winapi.SetNamedPipeHandleState(self._handle, 0, None, None)  # PIPE_WAIT
+        # Preserve any buffered bytes without waiting to fill the requested size.
+        self._read_chunk = (
+            reader.read1 if isinstance(reader, io.BufferedReader) else reader.read
+        )
+        self._reader = reader
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        with self._state:
+            while self._reading and not self._closing:
+                self._state.wait()
+            if self.closed:
+                raise ValueError("I/O operation on closed file")
+            if self._closing or not len(buffer):
+                return 0
+            self._reading = True
+
+        try:
+            chunk = self._read_chunk(len(buffer))
+            if chunk is None:
+                raise BlockingIOError(errno.EWOULDBLOCK, "Expected a blocking pipe")
+            buffer[: len(chunk)] = chunk
+            return len(chunk)
+        except BrokenPipeError:
+            return 0
+        except OSError as exc:
+            with self._state:
+                winerror = getattr(exc, "winerror", None)
+                # FileIO can translate ERROR_OPERATION_ABORTED to CRT EINVAL.
+                if self._cancel_requested and (
+                    winerror == _winapi.ERROR_OPERATION_ABORTED
+                    or (winerror is None and exc.errno == errno.EINVAL)
+                ):
+                    return 0
+            raise
+        finally:
+            with self._state:
+                try:
+                    if self._close_on_read_exit:
+                        # The close caller must not release the descriptor while
+                        # ReadFile still owns it. The returning reader does so instead.
+                        try:
+                            self._close_reader()
+                        except OSError:
+                            log.swallow_exception(
+                                "Error closing Windows pipe after its read"
+                            )
+                finally:
+                    self._reading = False
+                    self._state.notify_all()
+
+    def cancel(self):
+        with self._state:
+            if not self._closing:
+                self._closing = True
+                self._state.notify_all()
+            deadline = time.monotonic() + self._CANCEL_TIMEOUT
+            retry_delay = self._CANCEL_RETRY_INITIAL
+            try:
+                while self._reading:
+                    remaining = deadline - time.monotonic()
+                    if not self._cancel_requested:
+                        self._cancel_requested = self._cancel_pending(self._handle)
+                        if self._cancel_requested:
+                            # Cancellation was just accepted; ensure a bounded
+                            # minimum window for the kernel read to unwind.
+                            unwind_floor = min(
+                                self._CANCEL_TIMEOUT, self._CANCEL_UNWIND_GRACE
+                            )
+                            if remaining < unwind_floor:
+                                deadline = time.monotonic() + unwind_floor
+                                remaining = unwind_floor
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out cancelling a Windows pipe read")
+                    # ERROR_NOT_FOUND can mean the read has not entered the kernel.
+                    # Retry with backoff only during close; success still requires
+                    # completion.
+                    if self._cancel_requested:
+                        self._state.wait(remaining)
+                    else:
+                        self._state.wait(min(remaining, retry_delay))
+                        retry_delay = min(retry_delay * 2, self._CANCEL_RETRY_MAX)
+            finally:
+                if self._reading:
+                    self._close_on_read_exit = True
+
+    def close(self):
+        with self._state:
+            if self.closed or self._close_on_read_exit:
+                return
+            if self._reader is not None:
+                self.cancel()
+            self._close_reader()
+
+    def _close_reader(self):
+        if self.closed:
+            return
+        try:
+            if self._reader is not None:
+                self._reader.close()
+        finally:
+            super().close()
+
+
 class JsonIOStream(object):
     """Implements a JSON value stream over two byte streams (input and output).
 
@@ -92,19 +483,25 @@ class JsonIOStream(object):
         return cls(process.stdout, process.stdin, name)
 
     @classmethod
-    def from_socket(cls: type[JsonIOStream], sock: socket.socket, name: Union[str, None]=None):
+    def from_socket(cls, sock, name=None):
         """Creates a new instance that sends and receives messages over a socket."""
         sock.settimeout(None)  # make socket blocking
+        if (
+            sock.family in (socket.AF_INET, socket.AF_INET6)
+            and sock.type == socket.SOCK_STREAM
+            and sock.proto in (0, socket.IPPROTO_TCP)
+        ):
+            # Avoid waiting for a delayed ACK between consecutive DAP messages.
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except (AttributeError, OSError) as exc:
+                log.debug("Could not enable TCP_NODELAY for {0}: {1}", sock, exc)
         if name is None:
             name = repr(sock)
 
-        # TODO: investigate switching to buffered sockets; readline() on unbuffered
-        # sockets is very slow! Although the implementation of readline() itself is
-        # native code, it calls read(1) in a loop - and that then ultimately calls
-        # SocketIO.readinto(), which is implemented in Python.
-        socket_io: socket.SocketIO = sock.makefile("rwb", 0)
+        socket_io = _SocketIO(sock)
 
-        # SocketIO.close() doesn't close the underlying socket.
+        # _SocketIO.close() doesn't close the underlying socket.
         def cleanup():
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -112,14 +509,13 @@ class JsonIOStream(object):
                 pass
             sock.close()
 
-        return cls(socket_io, socket_io, name, cleanup)
+        def shutdown_write():
+            sock.shutdown(socket.SHUT_WR)
+
+        return cls(socket_io, socket_io, name, cleanup, shutdown_write=shutdown_write)
 
     def __init__(
-        self,
-        reader: Union[io.RawIOBase, BinaryIO],
-        writer: Union[io.RawIOBase, BinaryIO],
-        name: Union[str, None] = None,
-        cleanup=lambda: None,
+        self, reader, writer, name=None, cleanup=lambda: None, *, shutdown_write=None
     ):
         """Creates a new JsonIOStream.
 
@@ -132,6 +528,9 @@ class JsonIOStream(object):
         cleanup must be a callable; it will be invoked without arguments when the
         stream is closed.
 
+        shutdown_write, if supplied, must finish the write side without closing
+        the reader. It is required when reader and writer are the same object.
+
         reader.readline() must treat "\n" as the line terminator, and must leave "\r"
         as is - it must not replace "\r\n" with "\n" automatically, as TextIO does.
         """
@@ -140,10 +539,52 @@ class JsonIOStream(object):
             name = f"reader={reader!r}, writer={writer!r}"
 
         self.name = name
+        self._shared_reader_writer = reader is writer
+        self._pipe_reader = None
+        if (
+            os.name in ("posix", "nt")
+            and isinstance(reader, (io.FileIO, io.BufferedReader))
+            and stat.S_ISFIFO(os.fstat(reader.fileno()).st_mode)
+        ):
+            with contextlib.ExitStack() as on_error:
+                reader_type = (
+                    _WindowsPipeReader if os.name == "nt" else _CancellablePipeReader
+                )
+                pipe_reader = reader_type(reader)
+                on_error.callback(pipe_reader.close)
+                reader = io.BufferedReader(pipe_reader)
+                on_error.pop_all()
+            self._pipe_reader = pipe_reader
         self._reader = reader
         self._writer = writer
         self._cleanup = cleanup
+        self._shutdown_write = shutdown_write
+        self._cached_decoder_factory = None
+        self._cached_decoder = None
+        self._cached_encoder_factory = None
+        self._cached_encoder = None
         self._closed = False
+        self._write_closed = False
+
+    def close_write(self):
+        """Finishes outgoing messages while leaving incoming messages readable."""
+
+        if self._closed or self._write_closed:
+            return
+        if self._shutdown_write is None and self._shared_reader_writer:
+            raise JsonIOError(
+                "Stream does not support write-side shutdown", stream=self
+            )
+
+        self._write_closed = True
+        log.info("Closing write side of {0} message stream", self.name)
+        try:
+            if self._shutdown_write is not None:
+                self._shutdown_write()
+            else:
+                self._writer.close()
+        except OSError as exc:
+            raise JsonIOError(stream=self, cause=exc) from exc
 
     def close(self):
         """Closes the stream, the reader, and the writer."""
@@ -152,46 +593,53 @@ class JsonIOStream(object):
             return
         self._closed = True
 
-        log.debug("Closing {0} message stream", self.name)
+        log.info("Closing {0} message stream", self.name)
         try:
-            try:
-                # Close the writer first, so that the other end of the connection has
-                # its message loop waiting on read() unblocked. If there is an exception
-                # while closing the writer, we still want to try to close the reader -
-                # only one exception can bubble up, so if both fail, it'll be the one
-                # from reader.
-                try:
-                    self._writer.close()
-                finally:
-                    if self._reader is not self._writer:
-                        self._reader.close()
-            finally:
-                self._cleanup()
+            with contextlib.ExitStack() as cleanup:
+                cleanup.callback(self._cleanup)
+                if isinstance(self._pipe_reader, _WindowsPipeReader):
+                    # If a read could not be cancelled, it closes the raw reader on
+                    # return. Do not wait on the outer BufferedReader's lock.
+                    cleanup.callback(self._pipe_reader.close)
+                else:
+                    cleanup.callback(self._reader.close)
+                if not self._shared_reader_writer:
+                    cleanup.callback(self._writer.close)
+                if self._pipe_reader is not None:
+                    self._pipe_reader.cancel()
         except Exception:  # pragma: no cover
             log.reraise_exception("Error while closing {0} message stream", self.name)
 
-    def _log_message(
-        self, dir, data, logger: Callable[..., Union[str, None]] = log.debug
-    ):
+    def _log_message(self, dir, data, logger=log.info):
         return logger("{0} {1} {2}", self.name, dir, data)
 
-    def _read_line(self, reader: Union[io.RawIOBase, BinaryIO]) -> bytes:
-        line: bytes = b""
+    def _read_line(self, reader):
+        if self._closed:
+            raise NoMoreMessages(stream=self)
+        try:
+            line = reader.readline()
+        except Exception as exc:
+            raise NoMoreMessages(str(exc), stream=self, cause=exc) from exc
+        if not line:
+            raise NoMoreMessages(stream=self)
+        if line.endswith(b"\r\n"):
+            return line[:-2]
+
+        chunks = [line]
         while True:
+            if self._closed:
+                raise NoMoreMessages(stream=self)
             try:
                 chunk = reader.readline()
             except Exception as exc:
-                raise NoMoreMessages(str(exc), stream=self)
+                raise NoMoreMessages(str(exc), stream=self, cause=exc) from exc
             if not chunk:
-                # EOF. The check has to be on the chunk that was just read, not on
-                # the accumulated line - once any bytes have arrived, the line is
-                # never empty again, and readline() on a stream that is already at
-                # EOF keeps returning b"" without blocking, so retrying spins.
                 raise NoMoreMessages(stream=self)
-            line += chunk
-            if line.endswith(b"\r\n"):
-                line = line[0:-2]
-                return line
+            chunks.append(chunk)
+            if chunk.endswith(b"\n"):
+                joined = b"".join(chunks)
+                if joined.endswith(b"\r\n"):
+                    return joined[:-2]
 
     def read_json(self, decoder=None):
         """Read a single JSON value from reader.
@@ -200,9 +648,15 @@ class JsonIOStream(object):
         if there are no more values to be read.
         """
 
-        decoder = decoder if decoder is not None else self.json_decoder_factory()
+        if self._closed:
+            raise NoMoreMessages(stream=self)
+        if decoder is None:
+            factory = self.json_decoder_factory
+            if self._cached_decoder_factory is not factory:
+                self._cached_decoder = factory()
+                self._cached_decoder_factory = factory
+            decoder = self._cached_decoder
         reader = self._reader
-        read_line = functools.partial(self._read_line, reader)
 
         # If any error occurs while reading and parsing the message, log the original
         # raw message data as is, so that it's possible to diagnose missing or invalid
@@ -212,6 +666,11 @@ class JsonIOStream(object):
                 format_string += "\n\n"
             format_string += "{name} -->\n{raw_lines}"
 
+            raw_chunks = []
+            for header_line in header_lines:
+                raw_chunks.append(header_line)
+                raw_chunks.append(b"\n")
+            raw_chunks.extend(body_chunks)
             raw_lines = b"".join(raw_chunks).split(b"\n")
             raw_lines = "\n".join(repr(line) for line in raw_lines)
 
@@ -219,13 +678,13 @@ class JsonIOStream(object):
                 format_string, *args, name=self.name, raw_lines=raw_lines, **kwargs
             )
 
-        raw_chunks = []
+        header_lines = []
+        body_chunks = []
         headers = {}
-        line: Union[bytes, None] = None
 
         while True:
             try:
-                line = read_line()
+                line = self._read_line(reader)
             except Exception:  # pragma: no cover
                 # Only log it if we have already read some headers, and are looking
                 # for a blank line terminating them. If this is the very first read,
@@ -238,16 +697,13 @@ class JsonIOStream(object):
                 else:
                     raise
 
-            raw_chunks += [line, b"\n"]
+            header_lines.append(line)
             if line == b"":
                 break
 
-            key, _, value = (
-                line.partition(b":") if line is not None else (b"", b"", b"")
-            )
+            key, _, value = line.partition(b":")
             headers[key] = value
 
-        length = 0
         try:
             length = int(headers[b"Content-Length"])
             if not (0 <= length <= self.MAX_BODY_SIZE):
@@ -258,7 +714,6 @@ class JsonIOStream(object):
             except Exception:
                 log_message_and_reraise_exception()
 
-        body_start = len(raw_chunks)
         body_remaining = length
         while body_remaining > 0:
             try:
@@ -267,23 +722,27 @@ class JsonIOStream(object):
                     raise EOFError
             except Exception as exc:
                 # Not logged due to https://github.com/microsoft/ptvsd/issues/1699
-                raise NoMoreMessages(str(exc), stream=self)
+                raise NoMoreMessages(str(exc), stream=self, cause=exc) from exc
 
-            raw_chunks.append(chunk)
+            body_chunks.append(chunk)
             body_remaining -= len(chunk)
         assert body_remaining == 0
 
-        body = b"".join(raw_chunks[body_start:])
+        if len(body_chunks) == 1:
+            body = body_chunks[0]
+        elif body_chunks:
+            body = b"".join(body_chunks)
+        else:
+            body = b""
         try:
             body = body.decode("utf-8")
         except Exception:  # pragma: no cover
             log_message_and_reraise_exception()
 
-        if isinstance(body, str):
-            try:
-                body = decoder.decode(body)
-            except Exception:  # pragma: no cover
-                log_message_and_reraise_exception()
+        try:
+            body = decoder.decode(body)
+        except Exception:  # pragma: no cover
+            log_message_and_reraise_exception()
 
         # If parsed successfully, log as JSON for readability.
         self._log_message("-->", body)
@@ -295,19 +754,23 @@ class JsonIOStream(object):
         Value is written as encoded by encoder.encode().
         """
 
-        if self._closed:
+        if self._closed or self._write_closed:
             # Don't log this - it's a common pattern to write to a stream while
             # anticipating EOFError from it in case it got closed concurrently.
             raise NoMoreMessages(stream=self)
 
-        encoder = encoder if encoder is not None else self.json_encoder_factory()
+        if encoder is None:
+            factory = self.json_encoder_factory
+            if self._cached_encoder_factory is not factory:
+                self._cached_encoder = factory()
+                self._cached_encoder_factory = factory
+            encoder = self._cached_encoder
         writer = self._writer
 
         # Format the value as a message, and try to log any failures using as much
         # information as we already have at the point of the failure. For example,
         # if it fails after it is serialized to JSON, log that JSON.
 
-        body: Union[str, bytes] = ""
         try:
             body = encoder.encode(value)
         except Exception:  # pragma: no cover
@@ -320,20 +783,79 @@ class JsonIOStream(object):
         try:
             while data_written < len(data):
                 written = writer.write(data[data_written:])
-                if written is not None:
-                    data_written += written
+                data_written += written
             writer.flush()
         except Exception as exc:  # pragma: no cover
-            self._log_message("<--", value, logger=log.swallow_exception)
+            try:
+                self._log_message("<--", value, logger=log.swallow_exception)
+            except Exception:
+                pass
             raise JsonIOError(stream=self, cause=exc)
 
-        self._log_message("<--", value)
+        try:
+            self._log_message("<--", value)
+        except Exception:
+            # The message is already flushed on the wire; never report a
+            # post-flush logging error (e.g., RecursionError) as a send failure.
+            pass
+
+    def write_json_batch(self, values, encoder=None):
+        """Write multiple JSON values into writer in a single coalesced write."""
+        if not values:
+            return
+        if self._closed or self._write_closed:
+            raise NoMoreMessages(stream=self)
+
+        if encoder is None:
+            factory = self.json_encoder_factory
+            if self._cached_encoder_factory is not factory:
+                self._cached_encoder = factory()
+                self._cached_encoder_factory = factory
+            encoder = self._cached_encoder
+        writer = self._writer
+
+        chunks = []
+        for value in values:
+            try:
+                body = encoder.encode(value)
+            except Exception:  # pragma: no cover
+                self._log_message("<--", repr(value), logger=log.reraise_exception)
+            raw = body.encode("utf-8")
+            chunks.append(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii"))
+            chunks.append(raw)
+
+        data = memoryview(b"".join(chunks))
+        data_written = 0
+        try:
+            while data_written < len(data):
+                written = writer.write(data[data_written:])
+                data_written += written
+            writer.flush()
+        except Exception as exc:  # pragma: no cover
+            for value in values:
+                try:
+                    self._log_message("<--", value, logger=log.swallow_exception)
+                except Exception:
+                    pass
+            raise JsonIOError(stream=self, cause=exc)
+
+        if (
+            "info" in log._levels
+            or log.info is not _default_log_info
+            or type(self)._log_message is not JsonIOStream._log_message
+            or "_log_message" in self.__dict__
+        ):
+            for value in values:
+                try:
+                    self._log_message("<--", value)
+                except Exception:
+                    pass
 
     def __repr__(self):
         return f"{type(self).__name__}({self.name!r})"
 
 
-class MessageDict(collections.OrderedDict):
+class MessageDict(dict):
     """A specialized dict that is used for JSON message payloads - Request.arguments,
     Response.body, and Event.body.
 
@@ -343,30 +865,67 @@ class MessageDict(collections.OrderedDict):
     that it is valid according to the protocol specification; if anything is missing,
     it will be reported automatically in the proper manner.
 
-    If the value for the requested key is itself a dict, it is returned as is, and not
-    automatically converted to MessageDict. Thus, to enable convenient chaining - e.g.
-    d["a"]["b"]["c"] - the dict must consistently use MessageDict instances rather than
-    vanilla dicts for all its values, recursively. This is guaranteed for the payload
-    of all freshly received messages (unless and until it is mutated), but there is no
-    such guarantee for outgoing messages.
+    Nested plain dicts and lists of dicts are lazily promoted to MessageDict instances
+    sharing the owning Message reference on lookup, enabling chained access such as
+    ``d["a"]["b"]["c"]`` without eagerly wrapping uninspected payloads during JSON
+    deserialization.
     """
 
-    def __init__(self, message: Union[Message, None], items: Union[dict, None]=None):
-        assert message is None or isinstance(message, Message)
+    __slots__ = ("_message_ref", "__weakref__")
 
+    def __init__(self, message, items=None):
         if items is None:
             super().__init__()
         else:
             super().__init__(items)
 
+        self._message_ref = None
         self.message = message
+
+    @classmethod
+    def _wrap(cls, items, message_ref):
+        d = cls.__new__(cls)
+        if items is None:
+            dict.__init__(d)
+        else:
+            dict.__init__(d, items)
+        d._message_ref = message_ref
+        return d
+
+    def _promote(self, value):
+        t = type(value)
+        if t is dict:
+            return MessageDict._wrap(value, self._message_ref)
+        if t is list:
+            self._promote_list(value)
+        return value
+
+    def _promote_list(self, items):
+        ref = self._message_ref
+        for i, item in enumerate(items):
+            t = type(item)
+            if t is dict:
+                items[i] = MessageDict._wrap(item, ref)
+            elif t is list:
+                self._promote_list(item)
+
+    @property
+    def message(self):
         """The Message object that owns this dict.
 
         For any instance exposed via a Message object corresponding to some incoming
         message, it is guaranteed to reference that Message object. There is no similar
         guarantee for outgoing messages.
         """
+        ref = self._message_ref
+        return None if ref is None else ref()
 
+    @message.setter
+    def message(self, value):
+        assert value is None or isinstance(value, Message)
+        self._message_ref = None if value is None else weakref.ref(value)
+
+    @override
     def __repr__(self):
         try:
             return format(json.repr(self))
@@ -398,7 +957,7 @@ class MessageDict(collections.OrderedDict):
         See debugpy.common.json for reusable validators.
         """
 
-        if not validate:
+        if validate is None:
             validate = lambda x: x
         elif isinstance(validate, type) or isinstance(validate, tuple):
             validate = json.of_type(validate, optional=optional)
@@ -409,47 +968,72 @@ class MessageDict(collections.OrderedDict):
         try:
             value = validate(value)
         except (TypeError, ValueError) as exc:
-            message = Message.empty() if self.message is None else self.message
+            message = Message if self.message is None else self.message
             err = str(exc)
             if not err.startswith("["):
                 err = " " + err
             raise message.isnt_valid("{0}{1}", json.repr(key), err)
+        return self._promote(value)
+
+    @override
+    def __getitem__(self, key):
+        try:
+            value = dict.__getitem__(self, key)
+        except KeyError:
+            message = Message if self.message is None else self.message
+            raise message.isnt_valid("missing property {0!r}", key)
+        t = type(value)
+        if t is dict:
+            value = MessageDict._wrap(value, self._message_ref)
+            dict.__setitem__(self, key, value)
+        elif t is list:
+            self._promote_list(value)
         return value
 
-    def _invalid_if_no_key(func: Callable[..., Any]): # pyright: ignore[reportSelfClsParameterName]
-        def wrap(self, key, *args, **kwargs):
-            try:
-                return func(self, key, *args, **kwargs)
-            except KeyError:
-                message = Message.empty() if self.message is None else self.message
-                raise message.isnt_valid("missing property {0!r}", key)
+    @override
+    def get(self, key, default=None):
+        if key not in self:
+            return default
+        return self[key]
 
-        return wrap
+    @override
+    def setdefault(self, key, default=None):
+        if key not in self:
+            dict.__setitem__(self, key, default)
+        return self[key]
 
-    __getitem__ = _invalid_if_no_key(collections.OrderedDict.__getitem__)
-    __delitem__ = _invalid_if_no_key(collections.OrderedDict.__delitem__)
-    pop = _invalid_if_no_key(collections.OrderedDict.pop)
+    @override
+    def __delitem__(self, key):
+        try:
+            dict.__delitem__(self, key)
+        except KeyError:
+            message = Message if self.message is None else self.message
+            raise message.isnt_valid("missing property {0!r}", key)
 
-    del _invalid_if_no_key
-
-
-class AssociableMessageDict(MessageDict):
-    # When this dict is parsed as part of an incoming message, all dicts that
-    # belong to that message share this list, so associating the top-level dict
-    # associates every nested dict with the same Message. It stays None for
-    # synthesized payloads, which are associated individually.
-    associated_dicts: "list[AssociableMessageDict] | None" = None
-
-    def associate_with(self, message: Message):
-        if self.associated_dicts is None:
-            self.message = message
-            return
-        for d in self.associated_dicts:
-            d.message = message
+    @override
+    def pop(self, key, *args):
+        try:
+            value = dict.pop(self, key, *args)
+        except KeyError:
+            message = Message if self.message is None else self.message
+            raise message.isnt_valid("missing property {0!r}", key)
+        return self._promote(value)
 
 
-def is_associable(obj) -> "TypeIs[AssociableMessageDict]":
-    return isinstance(obj, AssociableMessageDict)
+def _attach_message_ref(value, ref):
+    if isinstance(value, MessageDict):
+        if value._message_ref is None:
+            value._message_ref = ref
+        return value
+    t = type(value)
+    if t is dict:
+        return MessageDict._wrap(value, ref)
+    if t is list:
+        for i, item in enumerate(value):
+            if type(item) in (dict, list) or isinstance(item, MessageDict):
+                value[i] = _attach_message_ref(item, ref)
+    return value
+
 
 def _payload(value):
     """JSON validator for message payload.
@@ -458,15 +1042,9 @@ def _payload(value):
     """
 
     if value is not None and value != ():
-        if isinstance(value, dict):  # can be int, str, list...
-            assert isinstance(value, MessageDict)
         return value
 
-    # Missing payload. Construct a dummy MessageDict, and make it look like it was
-    # deserialized. See JsonMessageChannel._parse_incoming_message for why it needs
-    # to have associate_with().
-    value = AssociableMessageDict(None)
-    return value
+    return MessageDict._wrap(None, None)
 
 
 class Message(object):
@@ -488,9 +1066,15 @@ class Message(object):
         """For incoming messages, the MessageDict containing raw JSON from which
         this message was originally parsed.
         """
+        if isinstance(json, MessageDict) and json._message_ref is None:
+            json._message_ref = weakref.ref(self)
 
     def __str__(self):
-        return str(json.repr(self.json)) if self.json is not None else repr(self)
+        return json.repr(self.json) if self.json is not None else repr(self)
+
+    @property
+    def description(self):
+        return self.describe()
 
     def describe(self):
         """A brief description of the message that is enough to identify it.
@@ -502,22 +1086,15 @@ class Message(object):
         raise NotImplementedError
 
     @property
-    def payload(self) -> MessageDict | Exception:
+    def payload(self) -> MessageDict:
         """Payload of the message - self.body or self.arguments, depending on the
         message type.
         """
         raise NotImplementedError
 
-    def __call__(self, *args, **kwargs) -> MessageDict | Any | int | float:
+    def __call__(self, *args, **kwargs):
         """Same as self.payload(...)."""
-        payload = self.payload
-        # Handle exception payloads explicitly rather than via assert, so behavior is
-        # consistent regardless of whether assertions are stripped under `python -O`.
-        if isinstance(payload, Exception):
-            raise payload
-        if len(args) == 0 and not kwargs:
-            return payload
-        return payload(*args, **kwargs)
+        return self.payload(*args, **kwargs)
 
     def __contains__(self, key):
         """Same as (key in self.payload)."""
@@ -569,10 +1146,7 @@ class Message(object):
     def cant_handle(self, *args, **kwargs):
         """Same as self.error(MessageHandlingError, ...)."""
         return self.error(MessageHandlingError, *args, **kwargs)
-    
-    @classmethod
-    def empty(cls) -> Message:
-        return Message(None, None)
+
 
 class Event(Message):
     """Represents an incoming event.
@@ -599,19 +1173,26 @@ class Event(Message):
     the appropriate exception type that applies_to() the Event object.
     """
 
-    def __init__(self, channel, seq, event, body: MessageDict, json=None):
+    def __init__(self, channel, seq, event, body, json=None):
         super().__init__(channel, seq, json)
 
         self.event = event
 
-        if is_associable(body):
-            body.associate_with(self)
+        if json is not None:
+            ref = (
+                json._message_ref
+                if isinstance(json, MessageDict) and json._message_ref is not None
+                else weakref.ref(self)
+            )
+            body = _attach_message_ref(body, ref)
         self.body = body
 
+    @override
     def describe(self):
         return f"#{self.seq} event {json.repr(self.event)} from {self.channel}"
 
     @property
+    @override
     def payload(self):
         return self.body
 
@@ -622,6 +1203,7 @@ class Event(Message):
         body = message_dict("body", _payload)
         message = Event(channel, seq, event, body, json=message_dict)
         channel._enqueue_handlers(message, message._handle)
+        channel._notify_incoming(message)
 
     def _handle(self):
         channel = self.channel
@@ -629,9 +1211,9 @@ class Event(Message):
         try:
             try:
                 result = handler(self)
-                assert (
-                    result is None
-                ), f"Handler {util.srcnameof(handler)} tried to respond to {self.describe()}."
+                assert result is None, (
+                    f"Handler {util.srcnameof(handler)} tried to respond to {self.describe()}."
+                )
             except MessageHandlingError as exc:
                 if not exc.applies_to(self):
                     raise
@@ -641,7 +1223,9 @@ class Event(Message):
                     self.describe(),
                     str(exc),
                 )
-        except Exception:
+        except Exception as exc:
+            if channel._is_closing_error(exc):
+                raise
             log.reraise_exception(
                 "Handler {0}\ncouldn't handle {1}:",
                 util.srcnameof(handler),
@@ -651,9 +1235,10 @@ class Event(Message):
 
 NO_RESPONSE = object()
 """Can be returned from a request handler in lieu of the response body, to indicate
-that no response is to be sent.
+that no response is to be sent automatically.
 
-Request.respond() must be invoked explicitly at some later point to provide a response.
+Request.respond() must be invoked explicitly to provide a response, possibly from
+an asynchronous callback that completes before the handler returns.
 """
 
 
@@ -677,11 +1262,12 @@ class Request(Message):
 
     The handler is then invoked with the Request object as its sole argument.
 
-    If the handler itself invokes respond() on the Request at any point, then it must
-    not return any value.
+    If the handler returns NO_RESPONSE, no automatic response to the request is sent.
+    It must be sent manually via respond(), which may occur before or after the handler
+    returns.
 
-    Otherwise, if the handler returns NO_RESPONSE, no response to the request is sent.
-    It must be sent manually at some later point via respond().
+    Otherwise, if the handler itself invokes respond() on the Request, then it must
+    not return any value.
 
     Otherwise, a response to the request is sent with the returned value as the body.
 
@@ -693,51 +1279,92 @@ class Request(Message):
     the appropriate exception type that applies_to() the Request object.
     """
 
-    def __init__(self, channel, seq, command, arguments: MessageDict, json=None):
+    def __init__(self, channel, seq, command, arguments, json=None):
         super().__init__(channel, seq, json)
 
         self.command = command
 
-        if is_associable(arguments):
-            arguments.associate_with(self)
+        if json is not None:
+            ref = (
+                json._message_ref
+                if isinstance(json, MessageDict) and json._message_ref is not None
+                else weakref.ref(self)
+            )
+            arguments = _attach_message_ref(arguments, ref)
         self.arguments = arguments
 
-        self.response: Union[Response, None] = None
+        self.response = None
         """Response to this request.
 
-        For incoming requests, it is set as soon as the request handler returns.
+        For incoming requests, it is set when respond() sends the response, which may
+        occur before or after the request handler returns.
 
         For outgoing requests, it is set as soon as the response is received, and
         before self._handle_response is invoked.
         """
 
+        self._handling_started = None
+        self._handling_finished = False
+        self._response_sent_at = None
+
+    @override
     def describe(self):
         return f"#{self.seq} request {json.repr(self.command)} from {self.channel}"
 
     @property
+    @override
     def payload(self):
         return self.arguments
 
     def respond(self, body):
-        assert self.response is None
-        d = {"type": "response", "request_seq": self.seq, "command": self.command}
-
         if isinstance(body, Exception):
-            d["success"] = False
-            d["message"] = str(body)
+            d = {
+                "type": "response",
+                "request_seq": self.seq,
+                "success": False,
+                "command": self.command,
+                "message": str(body),
+            }
         else:
-            d["success"] = True
+            d = {
+                "type": "response",
+                "request_seq": self.seq,
+                "success": True,
+                "command": self.command,
+            }
             if body is not None and body != {}:
                 d["body"] = body
 
-        with self.channel._send_message(d) as seq:
-            pass
-        if body is None:
-            # A successful response with no body is modeled as an empty payload so
-            # that Response.body is always a MessageDict or an Exception, matching
-            # how incoming empty responses are parsed.
-            body = _payload(None)
-        self.response = Response(self.channel, seq, self, body)
+        with self.channel:
+            assert self.response is None
+            with self.channel._send_message(d, already_ordered=True) as seq:
+                pass
+            self.response = Response(self.channel, seq, self, body)
+            if self._handling_started is not None:
+                self._response_sent_at = time.perf_counter()
+            report_handled = self._handling_finished
+
+        if report_handled:
+            self._report_handled()
+
+    def _report_handled(self):
+        with self.channel:
+            start_time = self._handling_started
+            if start_time is None:
+                return
+            self._handling_started = None
+            end_time = self._response_sent_at
+            if end_time is None:
+                end_time = time.perf_counter()
+
+        cb = getattr(self.channel, "_on_request_handled", None)
+        if cb is not None:
+            try:
+                cb(self.command, (end_time - start_time) * 1000)
+            except Exception:
+                log.swallow_exception(
+                    "Request timing callback failed for {0}:", self.command
+                )
 
     @staticmethod
     def _parse(channel, message_dict):
@@ -746,10 +1373,13 @@ class Request(Message):
         arguments = message_dict("arguments", _payload)
         message = Request(channel, seq, command, arguments, json=message_dict)
         channel._enqueue_handlers(message, message._handle)
+        channel._notify_incoming(message)
 
     def _handle(self):
         channel = self.channel
         handler = channel._get_handler_for("request", self.command)
+        self._handling_started = time.perf_counter()
+        deferred = False
         try:
             try:
                 result = handler(self)
@@ -765,13 +1395,9 @@ class Request(Message):
                 )
 
             if result is NO_RESPONSE:
-                assert self.response is None, (
-                    "Handler {0} for {1} must not return NO_RESPONSE if it has already "
-                    "invoked request.respond().".format(
-                        util.srcnameof(handler), self.describe()
-                    )
-                )
-            elif self.response is not None:
+                deferred = True
+                return
+            if self.response is not None:
                 assert result is None or result is self.response.body, (
                     "Handler {0} for {1} must not return a response body if it has "
                     "already invoked request.respond().".format(
@@ -787,19 +1413,30 @@ class Request(Message):
                 )
                 try:
                     self.respond(result)
-                except NoMoreMessages:
+                except NoMoreMessages as exc:
+                    if channel._is_closing_error(exc):
+                        raise
                     log.warning(
                         "Channel was closed before the response from handler {0} to {1} could be sent",
                         util.srcnameof(handler),
                         self.describe(),
                     )
 
-        except Exception:
+        except Exception as exc:
+            if channel._is_closing_error(exc):
+                raise
             log.reraise_exception(
                 "Handler {0}\ncouldn't handle {1}:",
                 util.srcnameof(handler),
                 self.describe(),
             )
+        finally:
+            # A deferred response may be sent before or after the handler returns.
+            with channel:
+                self._handling_finished = True
+                report_handled = not deferred or self.response is not None
+            if report_handled:
+                self._report_handled()
 
 
 class OutgoingRequest(Request):
@@ -807,21 +1444,17 @@ class OutgoingRequest(Request):
     response to be received, and register a response handler.
     """
 
-    # Outgoing requests are never parsed or handled as incoming messages, so the
-    # inherited _parse/_handle are explicitly disabled. Declared as class-level
-    # optional attributes (rather than set via setattr) so the override stays
-    # statically visible to the type checker.
-    _parse: ClassVar[None] = None  # pyright: ignore[reportIncompatibleMethodOverride]
-    _handle: ClassVar[None] = None  # pyright: ignore[reportIncompatibleMethodOverride]
+    _parse = _handle = None
 
     def __init__(self, channel, seq, command, arguments):
         super().__init__(channel, seq, command, arguments)
         self._response_handlers = []
 
+    @override
     def describe(self):
         return f"{self.seq} request {json.repr(self.command)} to {self.channel}"
 
-    def wait_for_response(self, raise_if_failed=True) -> MessageDict | Exception:
+    def wait_for_response(self, raise_if_failed=True):
         """Waits until a response is received for this request, records the Response
         object for it in self.response, and returns response.body.
 
@@ -836,11 +1469,8 @@ class OutgoingRequest(Request):
             while self.response is None:
                 self.channel._handlers_enqueued.wait()
 
-        if raise_if_failed and not self.response.success and isinstance( self.response.body, BaseException):
+        if raise_if_failed and not self.response.success:
             raise self.response.body
-
-        # When raise_if_failed is False, a failed response intentionally returns its
-        # error body (an Exception such as NoMoreMessages), so this must not assert.
         return self.response.body
 
     def on_response(self, response_handler):
@@ -885,12 +1515,15 @@ class OutgoingRequest(Request):
                             response.describe(),
                             str(exc),
                         )
-                except Exception:
-                    log.reraise_exception(
-                        "Handler {0}\ncouldn't handle {1}:",
-                        util.srcnameof(handler),
-                        response.describe(),
-                    )
+                except Exception as exc:
+                    if self.channel._is_closing_error(exc):
+                        log.info("Channel closed before response callback could write.")
+                    else:
+                        log.reraise_exception(
+                            "Handler {0}\ncouldn't handle {1}:",
+                            util.srcnameof(handler),
+                            response.describe(),
+                        )
 
         handlers = self._response_handlers[:]
         self.channel._enqueue_handlers(response, run_handlers)
@@ -926,14 +1559,23 @@ class Response(Message):
     the appropriate exception type that applies_to() the Response object.
     """
 
-    def __init__(self, channel, seq, request, body: MessageDict | Exception, json=None):
+    def __init__(self, channel, seq, request, body, json=None):
         super().__init__(channel, seq, json)
 
-        self.request = request
-        """The request to which this is the response."""
+        if request is None or isinstance(request, OutgoingRequest):
+            self._request = request
+            self._request_ref = None
+        else:
+            self._request = None
+            self._request_ref = weakref.ref(request)
 
-        if is_associable(body):
-            body.associate_with(self)
+        if json is not None and not isinstance(body, Exception):
+            ref = (
+                json._message_ref
+                if isinstance(json, MessageDict) and json._message_ref is not None
+                else weakref.ref(self)
+            )
+            body = _attach_message_ref(body, ref)
         self.body = body
         """Body of the response if the request was successful, or an instance
         of some class derived from Exception it it was not.
@@ -947,10 +1589,20 @@ class Response(Message):
         it is an instance of NoMoreMessages.
         """
 
+    @property
+    def request(self):
+        """The request to which this is the response."""
+        if self._request is not None:
+            return self._request
+        ref = self._request_ref
+        return None if ref is None else ref()
+
+    @override
     def describe(self):
         return f"#{self.seq} response to {self.request.describe()}"
 
     @property
+    @override
     def payload(self):
         return self.body
 
@@ -966,18 +1618,17 @@ class Response(Message):
         """
         if self.success:
             return self.body
-        elif isinstance(self.body, Exception):
-            raise self.body
         else:
-            raise Exception(self.body)
+            raise self.body
 
     @staticmethod
     def _parse(channel, message_dict, body=None):
-        seq = message_dict("seq", int) if (body is None) else None
+        synthesized = body is not None
+        seq = message_dict("seq", int) if not synthesized else None
         request_seq = message_dict("request_seq", int)
         command = message_dict("command", str)
         success = message_dict("success", bool)
-        if body is None:
+        if not synthesized:
             if success:
                 body = message_dict("body", _payload)
             else:
@@ -1007,6 +1658,9 @@ class Response(Message):
             request.response = response
             request._enqueue_response_handlers()
 
+        if not synthesized and known_request:
+            channel._notify_incoming(response)
+
         if known_request:
             return response
         else:
@@ -1023,6 +1677,7 @@ class Disconnect(Message):
     def __init__(self, channel):
         super().__init__(channel, None)
 
+    @override
     def describe(self):
         return f"disconnect from {self.channel}"
 
@@ -1165,10 +1820,17 @@ class JsonMessageChannel(object):
         self.started = False
         self._lock = threading.RLock()
         self._closed = False
+        self._closing = False
+        self.disconnect_reason = None
         self._seq_iter = itertools.count(1)
         self._sent_requests = {}  # {seq: Request}
         self._handler_queue = []  # [(what, handler)]
-        self._handlers_enqueued = threading.Condition(self._lock)
+        self._message_handlers_enqueued = 0
+        self._message_handlers_completed = 0
+        self._pending_message_callbacks = []
+        self._incoming_observers = []
+
+        self._handlers_enqueued = RealCondition(self._lock)
         self._handler_thread = None
         self._parser_thread = None
 
@@ -1185,6 +1847,42 @@ class JsonMessageChannel(object):
     def __exit__(self, exc_type, exc_value, exc_tb):
         self._lock.release()
 
+    @property
+    def is_closed(self):
+        with self:
+            return self._closed
+
+    @contextlib.contextmanager
+    def watch_incoming(self, callback):
+        """Observes parsed incoming messages (and Disconnect on EOF) without
+        waiting for handler dispatch.
+
+        Yields a snapshot of any messages already queued for handler execution
+        when watching starts. Callbacks are invoked outside the channel lock.
+        """
+        with self:
+            self._incoming_observers.append(callback)
+            queued = [what for what, _ in self._handler_queue]
+        try:
+            yield queued
+        finally:
+            with self:
+                try:
+                    self._incoming_observers.remove(callback)
+                except ValueError:
+                    pass
+
+    def _notify_incoming(self, message):
+        with self:
+            observers = list(self._incoming_observers)
+        for observer in observers:
+            try:
+                observer(message)
+            except Exception:
+                log.swallow_exception(
+                    "Incoming message observer failed for {0}:", message.describe()
+                )
+
     def close(self):
         """Closes the underlying stream.
 
@@ -1195,9 +1893,31 @@ class JsonMessageChannel(object):
         that is still pending, as will any handlers registered via on_response().
         """
         with self:
-            if not self._closed:
-                self._closed = True
-                self.stream.close()
+            if self._closed:
+                return
+            self._closed = True
+        # Transport cleanup must not prevent other threads inspecting state or
+        # reaching their process cleanup while it waits on I/O.
+        self.stream.close()
+        self._notify_incoming(Disconnect(self))
+
+    def close_write(self):
+        """Stops outgoing messages and new request/event handlers, but keeps reading.
+
+        Hold the channel lock while sending the final message and calling this
+        method to prevent another sender from interleaving with write-side shutdown.
+        """
+        with self:
+            if self._closed or self._closing:
+                return
+            self._closing = True
+            self.stream.close_write()
+
+    def _is_closing_error(self, exc):
+        if not isinstance(exc, NoMoreMessages) or exc.stream is not self.stream:
+            return False
+        with self:
+            return self._closing
 
     def start(self):
         """Starts a message loop which parses incoming messages and invokes handlers
@@ -1210,7 +1930,7 @@ class JsonMessageChannel(object):
         assert not self.started
         self.started = True
 
-        self._parser_thread = threading.Thread(
+        self._parser_thread = RealThread(
             target=self._parse_incoming_messages, name=f"{self} message parser"
         )
 
@@ -1218,22 +1938,50 @@ class JsonMessageChannel(object):
         self._parser_thread.daemon = True
         self._parser_thread.start()
 
-    def wait(self):
-        """Waits for the message loop to terminate, and for all enqueued Response
-        message handlers to finish executing.
+    def wait(self, timeout=None, *, wait_for_handlers=True):
+        """Waits for the message loop to terminate, and optionally for all enqueued
+        Response and disconnect message handlers to finish executing.
+
+        A finite timeout bounds the entire wait, not each thread separately. Raises
+        TimeoutError if a waited thread is still alive at the deadline.
         """
-        parser_thread = self._parser_thread
-        try:
-            if parser_thread is not None:
-                parser_thread.join()
-        except AssertionError:
-            log.debug("Handled error joining parser thread.")
-        try:
-            handler_thread = self._handler_thread
-            if handler_thread is not None:
-                handler_thread.join()
-        except AssertionError:
-            log.debug("Handled error joining handler thread.")
+        if timeout is not None and (timeout < 0 or not math.isfinite(timeout)):
+            raise ValueError("timeout must be finite and nonnegative")
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def join(thread, kind):
+            if thread is None:
+                return
+            remaining = (
+                None if deadline is None else max(0, deadline - time.monotonic())
+            )
+            try:
+                thread.join(remaining)
+            except AssertionError:
+                log.info("Handled error joining {0} thread.", kind)
+            if deadline is not None and thread.is_alive():
+                raise TimeoutError(
+                    f"Timed out waiting for {kind} thread on channel {self.name!r}."
+                )
+
+        join(self._parser_thread, "parser")
+        if wait_for_handlers:
+            # The parser can start a handler while it is exiting.
+            join(self._handler_thread, "handler")
+
+    def on_pending_messages_handled(self, callback):
+        """Invokes callback after the message handlers already queued or running finish.
+
+        Does not wait for future messages or for the disconnect handler. If there
+        are no pending handlers, invokes callback immediately. Otherwise, invokes
+        it on the handler thread, without holding the channel lock.
+        """
+        with self:
+            target = self._message_handlers_enqueued
+            if self._message_handlers_completed < target:
+                self._pending_message_callbacks.append((target, callback))
+                return
+        callback()
 
     # Order of keys for _prettify() - follows the order of properties in
     # https://microsoft.github.io/debug-adapter-protocol/specification
@@ -1260,7 +2008,7 @@ class JsonMessageChannel(object):
             message_dict[key] = value
 
     @contextlib.contextmanager
-    def _send_message(self, message):
+    def _send_message(self, message, *, close_write=False, already_ordered=False):
         """Sends a new message to the other party.
 
         Generates a new sequence number for the message, and provides it to the
@@ -1276,15 +2024,24 @@ class JsonMessageChannel(object):
 
         assert "seq" not in message
         with self:
+            if self._closing:
+                raise NoMoreMessages(stream=self.stream)
             seq = next(self._seq_iter)
 
-        message = MessageDict(None, message)
-        message["seq"] = seq
-        self._prettify(message)
+        if already_ordered:
+            message = {"seq": seq, **message}
+        else:
+            message = MessageDict(None, message)
+            message["seq"] = seq
+            self._prettify(message)
 
         with self:
+            if self._closing:
+                raise NoMoreMessages(stream=self.stream)
             yield seq
             self.stream.write_json(message)
+            if close_write:
+                self.close_write()
 
     def send_request(self, command, arguments=None, on_before_send=None):
         """Sends a new request, and returns the OutgoingRequest object for it.
@@ -1304,16 +2061,23 @@ class JsonMessageChannel(object):
             d["arguments"] = arguments
 
         with self._send_message(d) as seq:
+            # Do not add a new outstanding request after EOF's final response
+            # snapshot. Existing request handlers must still be able to respond.
+            if self._closed:
+                raise NoMoreMessages(stream=self.stream)
             request = OutgoingRequest(self, seq, command, arguments)
             if on_before_send is not None:
                 on_before_send(request)
             self._sent_requests[seq] = request
         return request
 
-    def send_event(self, event, body=None):
+    def send_event(self, event, body=None, *, close_write=False):
         """Sends a new event.
 
         If body is None or {}, "body" will be omitted in JSON.
+
+        If close_write is True, finishes outgoing messages immediately after this
+        event, without allowing another sender to interleave.
 
         Safe to call concurrently for the same channel from different threads.
         """
@@ -1322,15 +2086,31 @@ class JsonMessageChannel(object):
         if body is not None and body != {}:
             d["body"] = body
 
-        with self._send_message(d):
+        with self._send_message(d, close_write=close_write, already_ordered=True):
             pass
+
+    def send_events(self, event, bodies):
+        """Sends multiple events of the same type in a single locked, coalesced write."""
+        if not bodies:
+            return
+        with self:
+            if self._closing:
+                raise NoMoreMessages(stream=self.stream)
+            messages = []
+            for body in bodies:
+                message = {
+                    "seq": next(self._seq_iter),
+                    "type": "event",
+                    "event": event,
+                }
+                if body is not None and body != {}:
+                    message["body"] = body
+                messages.append(message)
+            self.stream.write_json_batch(messages)
 
     def request(self, *args, **kwargs):
         """Same as send_request(...).wait_for_response()"""
-        # This should always raise an exception on failure
-        result = self.send_request(*args, **kwargs).wait_for_response()
-        assert not isinstance(result, BaseException)
-        return result
+        return self.send_request(*args, **kwargs).wait_for_response()
 
     def propagate(self, message):
         """Sends a new message with the same type and payload.
@@ -1349,21 +2129,26 @@ class JsonMessageChannel(object):
         """
         try:
             result = self.propagate(message)
-            if result is not None and result.is_request():
+            if result.is_request():
                 result = result.wait_for_response()
             return result
         except MessageHandlingError as exc:
             exc.propagate(message)
 
     def _parse_incoming_messages(self):
-        log.debug("Starting message loop for channel {0}", self)
+        log.info("Starting message loop for channel {0}", self)
         try:
             while True:
                 self._parse_incoming_message()
 
         except NoMoreMessages as exc:
-            log.debug("Exiting message loop for channel {0}: {1}", self, exc)
+            log.info("Exiting message loop for channel {0}: {1}", self, exc)
+            synthesized_responses = []
+            disconnect = Disconnect(self)
             with self:
+                self.disconnect_reason = (
+                    exc.__cause__ if exc.__cause__ is not None else exc
+                )
                 # Generate dummy responses for all outstanding requests.
                 err_message = str(exc)
 
@@ -1382,11 +2167,21 @@ class JsonMessageChannel(object):
                             "message": err_message,
                         },
                     )
-                    Response._parse(self, response_json, body=exc)
+                    synthesized_responses.append(
+                        Response._parse(self, response_json, body=exc)
+                    )
                 assert not len(self._sent_requests)
 
-                self._enqueue_handlers(Disconnect(self), self._handle_disconnect)
-                self.close()
+                self._enqueue_handlers(disconnect, self._handle_disconnect)
+                # Mark closure atomically with the final responses so that a new
+                # sender cannot add an outstanding request after this snapshot.
+                close_stream = not self._closed
+                self._closed = True
+            if close_stream:
+                self.stream.close()
+            for response in synthesized_responses:
+                self._notify_incoming(response)
+            self._notify_incoming(disconnect)
 
     _message_parsers = {
         "event": Event._parse,
@@ -1399,36 +2194,22 @@ class JsonMessageChannel(object):
         for _run_handlers() to invoke, until the channel is closed.
         """
 
-        # Set up a dedicated decoder for this message, to create MessageDict instances
-        # for all JSON objects, and track them so that they can be later wired up to
-        # the Message they belong to, once it is instantiated.
-        def object_hook(d):
-            d = AssociableMessageDict(None, d)
-            if "seq" in d:
-                self._prettify(d)
-            # Share the list of all dicts parsed for this message so that
-            # associate_with() on the top-level dict wires up every nested dict.
-            d.associated_dicts = message_dicts
-            message_dicts.append(d)
-            return d
+        try:
+            message_dict = self.stream.read_json()
+        except NoMoreMessages:
+            raise
+        except (OSError, ValueError) as exc:
+            log.swallow_exception("Unable to read message in channel {0}:", self)
+            raise NoMoreMessages(str(exc), stream=self.stream, cause=exc) from exc
 
-        # A hack to work around circular dependency between messages, and instances of
-        # MessageDict in their payload. We need to set message for all of them, but it
-        # cannot be done until the actual Message is created - which happens after the
-        # dicts are created during deserialization.
-        #
-        # So, upon deserialization, every dict in the message payload shares the
-        # message_dicts list below. AssociableMessageDict.associate_with() can then be
-        # invoked on the top-level dict by the parser, after it has parsed enough of the
-        # dict to create the appropriate instance of Event, Request, or Response for this
-        # message, and it will set MessageDict.message for *all* dicts belonging to that
-        # message.
-        message_dicts: "list[AssociableMessageDict]" = []
-        decoder = self.stream.json_decoder_factory(object_hook=object_hook)
-        message_dict = self.stream.read_json(decoder)
-        assert isinstance(message_dict, MessageDict)  # make sure stream used decoder
+        if type(message_dict) is dict:
+            if log.is_enabled("info"):
+                self._prettify(message_dict)
+            message_dict = MessageDict._wrap(message_dict, None)
+        else:
+            assert isinstance(message_dict, MessageDict)
 
-        msg_type: str = cast(str, message_dict("type", json.enum("event", "request", "response")))
+        msg_type = message_dict("type", json.enum("event", "request", "response"))
         parser = self._message_parsers[msg_type]
         try:
             parser(self, message_dict)
@@ -1456,27 +2237,33 @@ class JsonMessageChannel(object):
 
         If the background thread with _run_handlers() isn't running yet, starts it.
         """
+        start_thread = None
 
         with self:
             self._handler_queue.extend((what, handler) for handler in handlers)
+            if not isinstance(what, Disconnect):
+                self._message_handlers_enqueued += len(handlers)
             self._handlers_enqueued.notify_all()
 
-            # If there is anything to handle, but there's no handler thread yet,
-            # spin it up. This will normally happen only once, on the first call
-            # to _enqueue_handlers(), and that thread will run all the handlers
-            # for parsed messages. However, this can also happen is somebody calls
-            # Request.on_response() - possibly concurrently from multiple threads -
-            # after the channel has already been closed, and the initial handler
-            # thread has exited. In this case, we spin up a new thread just to run
-            # the enqueued response handlers, and it will exit as soon as it's out
-            # of handlers to run.
+            # After os.fork(), the handler thread reference may point to a dead
+            # thread from the parent process. Detect this and treat it as None.
+            ht = self._handler_thread
+            if ht is not None and not ht.is_alive():
+                self._handler_thread = None
+
             if len(self._handler_queue) and self._handler_thread is None:
-                self._handler_thread = threading.Thread(
+                self._handler_thread = RealThread(
                     target=self._run_handlers,
                     name=f"{self} message handler",
                 )
                 hide_thread_from_debugger(self._handler_thread)
-                self._handler_thread.start()
+                start_thread = self._handler_thread
+
+        # Start the thread outside the lock to avoid potential deadlocks
+        # after os.fork() where thread creation may interact with
+        # inherited lock state.
+        if start_thread is not None:
+            start_thread.start()
 
     def _run_handlers(self):
         """Runs enqueued handlers until the channel is closed, or until the handler
@@ -1486,7 +2273,7 @@ class JsonMessageChannel(object):
         while True:
             with self:
                 closed = self._closed
-            if closed and self._parser_thread is not None:
+            if closed:
                 # Wait for the parser thread to wrap up and enqueue any remaining
                 # handlers, if it is still running.
                 self._parser_thread.join()
@@ -1515,16 +2302,53 @@ class JsonMessageChannel(object):
                 # or requests - only responses and the final disconnect handler. This
                 # is to guarantee that if a handler calls close() on its own channel,
                 # the corresponding request or event is the last thing to be processed.
-                if closed and handler in (Event._handle, Request._handle):
-                    continue
-
-                with log.prefixed("/handling {0}/\n", what.describe()):
+                with log.prefixed("/handling {0.description}/\n", what):
                     try:
-                        handler()
+                        with self:
+                            skip = self._closing and getattr(
+                                handler, "__func__", None
+                            ) in (Event._handle, Request._handle)
+                        try:
+                            if not skip and not (
+                                closed and handler in (Event._handle, Request._handle)
+                            ):
+                                handler()
+                        except NoMoreMessages as exc:
+                            if not self._is_closing_error(exc):
+                                raise
+                            log.info("Channel closed before handler could write.")
+                        if not isinstance(what, Disconnect):
+                            self._message_handler_completed()
                     except Exception:
                         # It's already logged by the handler, so just fail fast.
                         self.close()
                         os._exit(1)
+
+    def _message_handler_completed(self):
+        with self:
+            self._message_handlers_completed += 1
+            callbacks = [
+                callback
+                for target, callback in self._pending_message_callbacks
+                if target <= self._message_handlers_completed
+            ]
+            self._pending_message_callbacks[:] = [
+                (target, callback)
+                for target, callback in self._pending_message_callbacks
+                if target > self._message_handlers_completed
+            ]
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception as exc:
+                if self._is_closing_error(exc):
+                    log.info(
+                        "Channel closed before pending-message callback could write."
+                    )
+                else:
+                    log.reraise_exception(
+                        "Pending-message callback failed for channel {0}:", self
+                    )
 
     def _get_handler_for(self, type, name):
         """Returns the handler for a message of a given type."""
@@ -1538,20 +2362,25 @@ class JsonMessageChannel(object):
             except AttributeError:
                 continue
 
-        raise AttributeError(
-            "handler object {0} for channel {1} has no handler for {2} {3!r}".format(
-                util.srcnameof(handlers),
-                self,
-                type,
-                name,
+        try:
+            raise AttributeError(
+                "handler object {0} for channel {1} has no handler for {2} {3!r}".format(
+                    util.srcnameof(handlers),
+                    self,
+                    type,
+                    name,
+                )
             )
-        )
+        except Exception:
+            log.reraise_exception()
 
     def _handle_disconnect(self):
         handler = getattr(self.handlers, "disconnect", lambda: None)
         try:
             handler()
-        except Exception:
+        except Exception as exc:
+            if self._is_closing_error(exc):
+                raise
             log.reraise_exception(
                 "Handler {0}\ncouldn't handle disconnect from {1}:",
                 util.srcnameof(handler),

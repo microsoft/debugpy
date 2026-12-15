@@ -6,24 +6,16 @@
 
 import os
 import os.path
+from pathlib import Path
 import setuptools
-import subprocess
 import sys
+import sysconfig
+
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import versioneer  # noqa
 
 del sys.path[0]
-
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-import debugpy
-import debugpy._vendored
-
-del sys.path[0]
-
-
-PYDEVD_ROOT = debugpy._vendored.project_root("pydevd")
-DEBUGBY_ROOT = os.path.dirname(os.path.abspath(debugpy.__file__))
 
 
 def get_buildplatform():
@@ -32,106 +24,56 @@ def get_buildplatform():
     return None
 
 
-# bdist_wheel determines whether the package is pure or not based on ext_modules.
-# However, all pydevd native modules are prebuilt and packaged as data, so they
-# should not be in the list.
-#
-# The proper way to handle this is by overriding has_ext_modules. However, due to
-# https://bugs.python.org/issue32957, in setuptools 57.0.0 and below, it is not
-# always called when it should be, with ext_modules tested directly instead.
-#
-# So, for non-pure builds, we provide a customized empty list for ext_modules that
-# tests as truthful - this causes the package to be treated as non-pure on all
-# relevant setuptools versions.
-class ExtModules(list):
-    def __bool__(self):
-        return True
-
-
-def override_build(cmds):
-    def finalize_options(self):
-        # Mark all packages as pure if requested to build a universal wheel.
-        # Otherwise, bdist_wheel will silently ignore the request.
-        bdist_wheel = self.distribution.get_command_obj("bdist_wheel", 0)
-        if bdist_wheel is not None and bdist_wheel.universal:
-            self.distribution.ext_modules = []
-            self.distribution.has_ext_modules = lambda: False
-        original(self)
-
-    try:
-        build = cmds["build"]
-    except KeyError:
-        from setuptools.command.build import build
-    original = build.finalize_options
-    build.finalize_options = finalize_options
-
-
-def override_build_py(cmds):
-    # Add vendored packages as data files for this package, and filter platform-specific binaries
-    # in data files for binary builds.
-    def finalize_options(self):
-        original(self)
-
-        # Ensure that pydevd extensions are present for inclusion into data_files.
-        self.announce(
-            "Compiling pydevd Cython extension modules (set SKIP_CYTHON_BUILD=1 to omit)."
+def tracing_extensions():
+    if sys.implementation.name != "cpython":
+        return []
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    names = ["_interrupt"]
+    if (
+        free_threaded
+        and sys.version_info[:2] in {(3, 14), (3, 15)}
+        and sys.platform in {"win32", "linux", "darwin"}
+    ):
+        names.append("_live_code")
+    windows = sys.platform == "win32"
+    return [
+        setuptools.Extension(
+            f"debugpy.server.tracing.{name}",
+            [f"src/debugpy/server/tracing/{name}.c"],
+            define_macros=[("Py_GIL_DISABLED", "1")]
+            if windows and free_threaded
+            else [],
+            extra_compile_args=(
+                ["/guard:cf"]
+                if windows
+                else ["-fstack-protector-strong", "-D_FORTIFY_SOURCE=2"]
+            ),
+            extra_link_args=["/guard:cf", "/DYNAMICBASE", "/NXCOMPAT"]
+            if windows
+            else [],
         )
-        try:
-            subprocess.check_call(
-                [
-                    sys.executable,
-                    os.path.join(PYDEVD_ROOT, "setup_pydevd_cython.py"),
-                    "build_ext",
-                    "--inplace",
-                ]
-            )
-        except subprocess.SubprocessError:
-            # pydevd Cython extensions are optional performance enhancements, and debugpy is
-            # usable without them. Thus, we want to ignore build errors here by default, so
-            # that a user can do `pip install debugpy` on a platform for which we don't supply
-            # prebuild wheels even if they don't have the C build tools installed. On the other
-            # hand, for our own official builds and for local development, we want to know if
-            # the extensions fail to build.
-            if int(os.getenv("REQUIRE_CYTHON_BUILD", "0")):
-                raise
-            self.warn(
-                "Failed to compile pydevd Cython extension modules (set SKIP_CYTHON_BUILD=1 to omit); proceeding without them."
-            )
+        for name in names
+    ]
 
-        # Register pydevd and other vendored packages as package data for debugpy.
-        vendored_files = self.package_data["debugpy._vendored"]
-        for project in debugpy._vendored.list_all():
-            for filename in debugpy._vendored.iter_packaging_files(project):
-                vendored_files.append(filename)
 
-        # Don't filter anything for universal wheels.
-        if not self.distribution.ext_modules:
-            return
-
-        plat = self.get_finalized_command("build").plat_name
-
-        def is_applicable(filename):
-            def tail_is(*suffixes):
-                return any((filename.endswith(ext) for ext in suffixes))
-
-            if tail_is(".dylib"):
-                return plat.startswith("macosx")
-            if tail_is(".exe", ".dll", ".pdb", ".pyd"):
-                return plat in ("win32", "win-amd64", "win-arm64")
-            if tail_is("-i386-linux-gnu.so", "_linux_x86.so"):
-                return plat == "linux-i686"
-            if tail_is("-x86_64-linux-gnu.so", "_linux_amd64.so"):
-                return plat == "linux-x86_64"
-            return True
-
-        vendored_files[:] = list(filter(is_applicable, vendored_files))
-
-    try:
-        build_py = cmds["build_py"]
-    except KeyError:
-        from setuptools.command.build_py import build_py
-    original = build_py.finalize_options
-    build_py.finalize_options = finalize_options
+def wheel_attach_binaries(plat_name):
+    if plat_name.startswith("macosx-"):
+        arch = plat_name.rsplit("-", 1)[-1]
+        return {
+            "arm64": ("attach_arm64.dylib",),
+            "x86_64": ("attach_x86_64.dylib",),
+            "universal2": ("attach_arm64.dylib", "attach_x86_64.dylib"),
+        }.get(arch, ())
+    return {
+        "linux-x86_64": ("attach_linux_amd64.so",),
+        "linux-aarch64": ("attach_linux_aarch64.so",),
+        "linux-armv7l": ("attach_linux_arm.so",),
+        "linux-i686": ("attach_linux_x86.so",),
+        "win32": ("attach_x86.dll",),
+        # A 64-bit Windows injector also selects the x86 DLL for 32-bit targets.
+        "win-amd64": ("attach_amd64.dll", "attach_x86.dll"),
+        "win-arm64": ("attach_arm64.dll", "attach_x86.dll"),
+    }.get(plat_name, ())
 
 
 with open("DESCRIPTION.md", "r") as fh:
@@ -139,14 +81,33 @@ with open("DESCRIPTION.md", "r") as fh:
 
 
 if __name__ == "__main__":
+    portable = os.environ.get("DEBUGPY_BUILD_PORTABLE") == "1"
     extras = {}
     platforms = get_buildplatform()
     if platforms is not None:
         extras["platforms"] = platforms
 
     cmds = versioneer.get_cmdclass()
-    override_build(cmds)
-    override_build_py(cmds)
+
+    class BuildPy(cmds["build_py"]):
+        def build_package_data(self):
+            super().build_package_data()
+            if self.dry_run or (not portable and not self.distribution.ext_modules):
+                return
+            # Filter only the staged build, not the complete sdist or source tree.
+            plat_name = self.get_finalized_command("build").plat_name
+            keep = () if portable else wheel_attach_binaries(plat_name)
+            directory = Path(
+                self.build_lib, "debugpy", "server", "injection", "binaries"
+            )
+            for binary in directory.glob("*"):
+                if (
+                    binary.suffix in {".dll", ".so", ".dylib"}
+                    and binary.name not in keep
+                ):
+                    binary.unlink()
+
+    cmds["build_py"] = BuildPy
 
     setuptools.setup(
         name="debugpy",
@@ -177,25 +138,26 @@ if __name__ == "__main__":
             "License :: OSI Approved :: MIT License",
         ],
         package_dir={"": "src"},
-        packages=[
-            "debugpy",
-            "debugpy.adapter",
-            "debugpy.common",
-            "debugpy.launcher",
-            "debugpy.server",
-            "debugpy._vendored",
-        ],
+        packages=setuptools.find_packages(where="src"),
+        ext_modules=[] if portable else tracing_extensions(),
         package_data={
             "debugpy": ["ThirdPartyNotices.txt", "py.typed"],
-            "debugpy._vendored": [
-                # pydevd extensions must be built before this list can be computed properly,
-                # so it is populated in the overridden build_py.finalize_options().
+            "debugpy.server": ["_subprocess_bootstrap/sitecustomize.py"],
+            "debugpy.server.tracing": ["*.pyi"],
+            "debugpy.server.injection": [
+                "binaries/*.so",
+                "binaries/*.dylib",
+                "binaries/*.dll",
+                "helpers/*.py",
+                "posix/*.c",
+                "posix/*.sh",
+                "windows/*.c",
+                "windows/*.bat",
             ],
         },
-        ext_modules=ExtModules(),
-        has_ext_modules=lambda: True,
         cmdclass=cmds,
-        # allow the user to call "debugpy" instead of "python -m debugpy"
+        # Allow invoking the CLI and adapter directly, instead of via
+        # "python -m debugpy" / "python -m debugpy.adapter".
         entry_points={
             "console_scripts": [
                 "debugpy = debugpy.server.cli:main",

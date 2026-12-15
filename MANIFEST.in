@@ -3,3 +3,5 @@ include DESCRIPTION.md
 global-exclude *.py[cdo]
 include versioneer.py
 include src/debugpy/_version.py
+include src/debugpy/server/tracing/_interrupt.c
+include src/debugpy/server/tracing/_live_code.c

@@ -7,6 +7,7 @@ import sys
 
 from django.conf import settings
 from django.core.management import execute_from_command_line
+from django.core.management.commands.runserver import Command as RunServerCommand
 from django.core.signals import request_finished
 from django.dispatch import receiver
 from django.http import HttpResponse
@@ -36,6 +37,21 @@ settings.configure(
         }
     ],
 )
+
+
+original_on_bind = RunServerCommand.on_bind
+
+
+def on_bind(self, server_port):
+    # Import lazily so that the autoreloader parent does not consume the
+    # backchannel connection intended for the server child.
+    from debuggee import backchannel
+
+    backchannel.send({"host": self.addr, "port": server_port, "pid": os.getpid()})
+    original_on_bind(self, server_port)
+
+
+RunServerCommand.on_bind = on_bind
 
 
 def home(request):

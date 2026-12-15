@@ -23,8 +23,7 @@ def connect(host, port):
 
     log.info("Connecting to adapter at {0}:{1}", host, port)
 
-    ipv6 = host.count(":") > 1
-    sock = sockets.create_client(ipv6)
+    sock = sockets.create_client_for_host(host)
     sock.connect((host, port))
     adapter_host = host
 

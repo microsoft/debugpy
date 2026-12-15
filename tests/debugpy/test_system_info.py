@@ -2,8 +2,9 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
-import pytest
 import sys
+
+import pytest
 
 import debugpy
 from debugpy.common import log
@@ -46,7 +47,11 @@ def expected_system_info():
                 {
                     "pid": some.int,
                     "executable": sys.executable,
+                    "name": some.str,
                     "bitness": 64 if sys.maxsize > 2**32 else 32,
+                    # Regression for microsoft/debugpy#1377: the server reports the
+                    # multiprocessing process name so clients can label processes.
+                    "processName": "MainProcess",
                 }
             ),
         }

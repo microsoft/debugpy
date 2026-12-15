@@ -19,6 +19,8 @@ def test_stdin_not_patched(pyfile, target, run, redirect_output):
 
         debuggee.setup()
         backchannel.send(sys.stdin is sys.__stdin__)
+        # Let attach_pid receive its evaluate response before the debuggee exits.
+        assert backchannel.receive() == "continue"
 
     with debug.Session() as session:
         session.config["redirectOutput"] = bool(redirect_output)
@@ -29,6 +31,7 @@ def test_stdin_not_patched(pyfile, target, run, redirect_output):
 
         is_original_stdin = backchannel.receive()
         assert is_original_stdin, "Expected sys.stdin and sys.__stdin__ to be the same."
+        backchannel.send("continue")
 
 
 @pytest.mark.parametrize("run", runners.all_launch_terminal + runners.all_attach)

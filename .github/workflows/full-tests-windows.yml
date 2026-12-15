@@ -1,0 +1,202 @@
+# Full Windows test matrix for debugpy v2
+name: Full Tests (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep_passed_logs:
+        description: Keep logs for passed tests
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches: [release/*]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: "${{ matrix.group.name }} (${{ matrix.os }}, py${{ matrix.python-version }})"
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
+        group:
+          - name: core
+            paths: >-
+              tests/debugpy/test_breakpoints.py
+              tests/debugpy/test_debugger_properties.py
+              tests/debugpy/test_step.py
+              tests/debugpy/test_fine_grained_execution.py
+              tests/debugpy/test_data_breakpoints.py
+              tests/debugpy/test_stack_metadata.py
+              tests/debugpy/test_source_mapping.py
+              tests/debugpy/test_autoreload.py
+              tests/debugpy/test_smart_step.py
+              tests/debugpy/test_run.py
+              tests/debugpy/test_evaluate.py
+              tests/debugpy/test_memory.py
+              tests/debugpy/test_output.py
+              tests/debugpy/test_log.py
+              tests/debugpy/test_args.py
+              tests/debugpy/test_completions.py
+              tests/debugpy/test_cli_args.py
+              tests/debugpy/test_env.py
+              tests/debugpy/test_input.py
+              tests/debugpy/test_stop_on_entry.py
+              tests/debugpy/test_threads.py
+              tests/debugpy/test_disconnect.py
+              tests/debugpy/test_system_info.py
+              tests/debugpy/test_vs_specific.py
+              tests/debugpy/test_source_references.py
+          - name: exceptions
+            paths: >-
+              tests/debugpy/test_exception.py
+              tests/debugpy/test_trigger_exception_handler.py
+              tests/debugpy/test_exclude_rules.py
+              tests/debugpy/test_justmycode.py
+              tests/debugpy/test_tracing.py
+              tests/debugpy/test_sys_monitoring_execution_flow.py
+              tests/debugpy/test_docstrings.py
+              tests/debugpy/test_numpy.py
+              tests/debugpy/test_path_mapping.py
+              tests/debugpy/test_source_paths.py
+              tests/debugpy/test_pandas.py
+          - name: unit
+            paths: >-
+              tests/tests/
+              tests/debugpy/test_api.py
+              tests/debugpy/adapter/
+              tests/debugpy/common/
+              tests/debugpy/server/inspect/
+              tests/debugpy/server/test_cli.py
+              tests/debugpy/server/test_output_redirect.py
+          - name: integration
+            paths: >-
+              tests/debugpy/test_multiproc.py
+              tests/debugpy/test_flask.py
+              tests/debugpy/test_django.py
+              tests/debugpy/test_jinja.py
+              tests/debugpy/test_gevent.py
+              tests/debugpy/test_template_step.py
+          - name: attach
+            paths: >-
+              tests/debugpy/test_attach.py
+              tests/debugpy/test_restart.py
+              tests/debugpy/test_remote_exec_attach.py
+              tests/debugpy/test_shutdown.py
+              tests/debugpy/test_terminate.py
+              tests/debugpy/server/test_attach_to_pid.py
+              tests/debugpy/server/test_pid_attach_recovery.py
+              tests/debugpy/test_lazy_imports.py
+              tests/debugpy/test_attach_startup.py
+        exclude:
+          # Native Windows ARM64 Python builds start at 3.11.
+          - os: windows-11-arm
+            python-version: "3.10"
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: ${{ matrix.os == 'windows-11-arm' && 'arm64' || '' }}
+          allow-prereleases: true
+
+      - name: Verify Windows ARM64 Python
+        if: matrix.os == 'windows-11-arm'
+        shell: python
+        env:
+          EXPECTED_FREE_THREADED: ${{ endsWith(matrix.python-version, 't') }}
+        run: |
+          import os
+          import platform
+          import sys
+          import sysconfig
+
+          print(f"Python: {sys.version}")
+          print(f"Machine: {platform.machine()}")
+          print(f"Platform: {sysconfig.get_platform()}")
+          print(f"Py_GIL_DISABLED: {sysconfig.get_config_var('Py_GIL_DISABLED')}")
+          if hasattr(sys, "_is_gil_enabled"):
+              print(f"GIL enabled: {sys._is_gil_enabled()}")
+          if sysconfig.get_platform() != "win-arm64":
+              raise RuntimeError("Expected native Windows ARM64 Python")
+          expected_free_threaded = os.environ["EXPECTED_FREE_THREADED"] == "true"
+          if bool(sysconfig.get_config_var("Py_GIL_DISABLED")) != expected_free_threaded:
+              raise RuntimeError("Unexpected free-threading configuration")
+
+      - name: Build attach DLLs
+        shell: cmd # zizmor: ignore[misfeature]
+        run: |
+          REM Prefer VS 2026 while supporting runner images with VS 2022.
+          set "VCVARSALL=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+          if exist "%ProgramFiles%\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" set "VCVARSALL=%ProgramFiles%\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+          call "%VCVARSALL%" ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }} || exit /b 1
+          cd src\debugpy\server\injection\windows
+          call build_dlls.bat ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
+
+      - name: Install tox
+        run: python -m pip install tox
+
+      - name: Install test dependencies
+        shell: bash
+        run: |
+          if [[ "${{ matrix.python-version }}" == *t ]]; then
+            python -m pip install -r tests/requirements-base.txt
+          else
+            python -m pip install -r tests/requirements.txt
+          fi
+
+      - name: Run tests
+        env:
+          KEEP_PASSED_LOGS: ${{ inputs.keep_passed_logs || false }}
+        run: |
+          PYTEST_LOG_ARGS=()
+          if [[ "${KEEP_PASSED_LOGS:-false}" == "true" ]]; then
+            PYTEST_LOG_ARGS+=(--debugpy-log-passed)
+          fi
+          if [[ "${{ matrix.python-version }}" == *t ]]; then
+            python -m pip install -e .
+            python -m pytest \
+              "${PYTEST_LOG_ARGS[@]}" \
+              --junitxml="${{ github.workspace }}/test-results.xml" \
+              -o 'timeout=300' \
+              -o 'addopts=-m "not manual"' \
+              -v \
+              ${{ matrix.group.paths }}
+          else
+            TOX_ENV="py$(echo '${{ matrix.python-version }}' | tr -d '.')"
+            python -m tox -e "$TOX_ENV" -- \
+              "${PYTEST_LOG_ARGS[@]}" \
+              --junitxml="${{ github.workspace }}/test-results.xml" \
+              -o 'timeout=300' \
+              -o 'addopts=-m "not manual"' \
+              -v \
+              ${{ matrix.group.paths }}
+          fi
+        shell: bash
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.group.name }}-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ${{ github.workspace }}/test-results.xml
+
+      - name: Upload debugpy logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debugpy-logs-${{ matrix.group.name }}-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: tests/_logs/
+          if-no-files-found: warn

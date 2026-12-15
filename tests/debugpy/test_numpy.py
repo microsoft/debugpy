@@ -2,8 +2,68 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import pytest
+
 from tests import debug
 from tests.patterns import some
+
+numpy = pytest.importorskip("numpy", reason="numpy is not installed")
+
+
+@pytest.mark.parametrize(
+    ("start", "count", "indices", "include_length"),
+    [
+        pytest.param(500, 2, [510, 511], False, id="deep-page"),
+        pytest.param(0, 1, [10], False, id="first-page"),
+        pytest.param(999, 5, [1009], True, id="last-page"),
+        pytest.param(1000, 1, [], True, id="length-only"),
+        pytest.param(1001, 1, [], False, id="past-end"),
+        pytest.param(999, None, [1009], True, id="unbounded-tail"),
+    ],
+)
+def test_ndarray_range_paging(monkeypatch, start, count, indices, include_length):
+    from debugpy.server.eval import (
+        IndexedVariablesGroup,
+        VariableContainer,
+        ValueFormat,
+    )
+
+    class CountedArray:
+        def __init__(self):
+            self.values = numpy.arange(1010) * 2
+            self.reads = []
+
+        def __len__(self):
+            return len(self.values)
+
+        def __getitem__(self, index):
+            self.reads.append(index)
+            return self.values[index]
+
+    array = CountedArray()
+    registry = {}
+    monkeypatch.setattr(VariableContainer, "_all", registry)
+    fmt = ValueFormat()
+    # The array can shrink after the debugger creates the group.
+    group = IndexedVariablesGroup(None, array, 10, 1020, fmt, "values")
+    assert group.__getstate__()["indexedVariables"] == 1001
+
+    page = list(group.variables({"indexed"}, fmt, fmt, start, count))
+
+    expected: list[tuple[str, int, str | None]] = [
+        (str(i), i * 2, f"(values)[{i}]") for i in indices
+    ]
+    if include_length:
+        expected.append(("len()", len(array), None))
+    assert [(item.name, item.value, item.evaluate_name) for item in page] == expected
+    if include_length:
+        assert page[-1].id == 0
+        assert page[-1].__getstate__()["presentationHint"] == {
+            "attributes": ["readOnly"]
+        }
+    assert all(item.id != 0 for item in page[: len(indices)])
+    assert array.reads == indices
+    assert set(registry) - {group.id} == {item.id for item in page if item.id != 0}
 
 
 def test_ndarray(pyfile, target, run):
@@ -51,7 +111,7 @@ def test_ndarray(pyfile, target, run):
                 {
                     "type": "int32",
                     "name": "0",
-                    "value": some.str.containing("123"),
+                    "value": "123",
                     "variablesReference": some.int,
                 }
             ),
@@ -59,7 +119,7 @@ def test_ndarray(pyfile, target, run):
                 {
                     "type": "int32",
                     "name": "1",
-                    "value": some.str.containing("456"),
+                    "value": "456",
                     "variablesReference": some.int,
                 }
             ),
@@ -73,5 +133,58 @@ def test_ndarray(pyfile, target, run):
                 }
             ),
         ]
+
+        tail = session.request(
+            "variables",
+            {"variablesReference": items["variablesReference"], "start": 1, "count": 0},
+        )["variables"]
+        assert [(item["name"], item["value"]) for item in tail] == [
+            ("1", "456"),
+            ("len()", "2"),
+        ]
+
+        session.request_continue()
+
+
+def test_large_ndarray_is_paged_not_dumped(pyfile, target, run):
+    # gh-1310 / gh-1494 / gh-1660 / gh-1968: the Variables pane must not freeze on
+    # large / high-dimensional arrays. The (6,)*10 array is presented as six
+    # indexed children (its first dimension), with a bounded value preview.
+    @pyfile
+    def code_to_debug():
+        import numpy
+        import debuggee
+
+        debuggee.setup()
+        # 6**10 == 60_466_176 elements; a naive full enumeration would hang.
+        q_table = numpy.zeros((6,) * 10)
+        print(q_table.size)  # @bp
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        scopes = session.request("scopes", {"frameId": stop.frame_id})["scopes"]
+        globals_ref = scopes[0]["variablesReference"]
+        vars = session.request(
+            "variables",
+            {"variablesReference": globals_ref},
+        )["variables"]
+
+        (q,) = (v for v in vars if v["name"] == "q_table")
+
+        # Paged by first dimension only - NOT by total element count.
+        assert q["indexedVariables"] == 6
+        # The repr is truncated, not a multi-megabyte dump.
+        assert len(q["value"]) <= 1100
+
+        # Expanding the array yields the indexed-range group plus named children.
+        a_vars = session.request(
+            "variables",
+            {"variablesReference": q["variablesReference"]},
+        )["variables"]
+        (items,) = (v for v in a_vars if v["name"].startswith("[0:"))
+        assert items["indexedVariables"] == 6 + 1  # 6 rows + len()
 
         session.request_continue()

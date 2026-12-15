@@ -4,6 +4,7 @@
 
 import os
 import sys
+
 import pytest
 
 from debugpy.common import log
@@ -23,6 +24,8 @@ def test_args(pyfile, target, run):
 
         debuggee.setup()
         backchannel.send(sys.argv)
+        # Let attach_pid receive its evaluate response before the debuggee exits.
+        assert backchannel.receive() == "continue"
 
     args = ["--arg1", "arg2", "-arg3", "--", "arg4", "-a"]
 
@@ -32,20 +35,82 @@ def test_args(pyfile, target, run):
             pass
         argv = backchannel.receive()
         assert argv == [some.str] + args
+        backchannel.send("continue")
 
 
 @pytest.mark.parametrize("target", targets.all)
 @pytest.mark.parametrize("run", runners.all_launch)
-@pytest.mark.parametrize("expansion", ["preserve", "expand"])
-@pytest.mark.parametrize("python_with_space", [False, True])
-def test_shell_expansion(pyfile, tmpdir, target, run, expansion, python_with_space):
-    if expansion == "expand" and run.console == "internalConsole":
-        pytest.skip('Shell expansion is not supported for "internalConsole"')
+def test_shell_expansion_preserve(pyfile, target, run):
+    """Test that arguments passed as a list are preserved unchanged."""
+
+    @pyfile
+    def code_to_debug():
+        import sys
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+        backchannel.send(sys.argv)
+
+    argslist = ["0", "$1", "2"]
+    with debug.Session() as session:
+        backchannel = session.open_backchannel()
+        with run(session, target(code_to_debug, args=argslist)):
+            pass
+
+        argv = backchannel.receive()
+
+    assert argv == [some.str] + argslist
+
+
+@pytest.mark.parametrize("target", targets.all)
+@pytest.mark.parametrize("run", runners.all_launch_terminal)
+def test_shell_expansion_expand(pyfile, target, run):
+    """Test shell expansion when arguments are passed as a string.
     
-    # Skip tests with python_with_space=True and target="code" on Windows
-    # because .cmd wrappers cannot properly handle multiline string arguments
-    if (python_with_space and target == targets.Code and sys.platform == "win32"):
-        pytest.skip('Windows .cmd wrapper cannot handle multiline code arguments')
+    Only applicable to terminal modes (integrated/external) since
+    internalConsole has no shell to perform expansion.
+    """
+
+    @pyfile
+    def code_to_debug():
+        import sys
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+        backchannel.send(sys.argv)
+
+    def expand(args):
+        log.info("Before expansion: {0}", args)
+        for i, arg in enumerate(args):
+            if arg.startswith("$"):
+                args[i] = arg[1:]
+        log.info("After expansion: {0}", args)
+
+    class Session(debug.Session):
+        def run_in_terminal(self, args, cwd, env):
+            expand(args)
+            return super().run_in_terminal(args, cwd, env)
+
+    argslist = ["0", "$1", "2"]
+    args = " ".join(argslist)
+    with Session() as session:
+        backchannel = session.open_backchannel()
+        with run(session, target(code_to_debug, args=args)):
+            pass
+
+        argv = backchannel.receive()
+
+    expand(argslist)
+    assert argv == [some.str] + argslist
+
+
+@pytest.mark.parametrize("run", runners.all_launch_terminal)
+@pytest.mark.parametrize("expansion", ["preserve", "expand"])
+def test_python_executable_with_space(pyfile, tmpdir, run, expansion):
+    """A python interpreter path containing a space must be quoted in
+    runInTerminal so the shell does not split it (upstream debugpy #1982)."""
 
     @pyfile
     def code_to_debug():
@@ -59,145 +124,99 @@ def test_shell_expansion(pyfile, tmpdir, target, run, expansion, python_with_spa
     def expand(args):
         if expansion != "expand":
             return
-        log.info("Before expansion: {0}", args)
         for i, arg in enumerate(args):
             if arg.startswith("$"):
                 args[i] = arg[1:]
-        log.info("After expansion: {0}", args)
 
     captured_run_in_terminal_args = []
-    
+
     class Session(debug.Session):
         def run_in_terminal(self, args, cwd, env):
-            captured_run_in_terminal_args.append(args[:])  # Capture a copy of the args
+            captured_run_in_terminal_args.append(args[:])
             expand(args)
             return super().run_in_terminal(args, cwd, env)
 
+    # Create a python interpreter wrapper in a directory whose name has a space.
+    python_dir = tmpdir / "python with space"
+    python_dir.mkdir()
+    if sys.platform == "win32":
+        wrapper = python_dir / "python.cmd"
+        wrapper.write(f'@echo off\n"{sys.executable}" %*')
+    else:
+        wrapper = python_dir / "python.sh"
+        wrapper.write(f'#!/bin/sh\nexec "{sys.executable}" "$@"')
+        os.chmod(wrapper.strpath, 0o777)
+
     argslist = ["0", "$1", "2"]
     args = argslist if expansion == "preserve" else " ".join(argslist)
-    
-    with Session() as session:
-        # Create a Python wrapper with a space in the path if requested
-        if python_with_space:
-            # Create a directory with a space in the name
-            python_dir = tmpdir / "python with space"
-            python_dir.mkdir()
-            
-            if sys.platform == "win32":
-                wrapper = python_dir / "python.cmd"
-                wrapper.write(f'@echo off\n"{sys.executable}" %*')
-            else:
-                wrapper = python_dir / "python.sh"
-                wrapper.write(f'#!/bin/sh\nexec "{sys.executable}" "$@"')
-                os.chmod(wrapper.strpath, 0o777)
-            
-            session.config["python"] = wrapper.strpath
-        
-        backchannel = session.open_backchannel()
-        with run(session, target(code_to_debug, args=args)):
-            pass
 
+    with Session() as session:
+        session.config["python"] = wrapper.strpath
+        backchannel = session.open_backchannel()
+        with run(session, targets.Program(code_to_debug, args=args)):
+            pass
         argv = backchannel.receive()
 
     expand(argslist)
     assert argv == [some.str] + argslist
 
-    # Verify that the python executable path is correctly quoted if it contains spaces
-    if python_with_space and captured_run_in_terminal_args:
-        terminal_args = captured_run_in_terminal_args[0]
-        log.info("Captured runInTerminal args: {0}", terminal_args)
-        
-        # Check if the python executable (first arg) contains a space
-        python_arg = terminal_args[0]
-        assert "python with space" in python_arg, \
-            f"Expected 'python with space' in python path: {python_arg}"
-        if expansion == "expand":
-            assert (python_arg.startswith('"') or python_arg.startswith("'")), f"Python_arg is not quoted: {python_arg}"
+    # The interpreter path (first runInTerminal arg) must contain the space and,
+    # when shell expansion is on, be quoted so the shell keeps it as one token.
+    assert captured_run_in_terminal_args
+    python_arg = captured_run_in_terminal_args[0][0]
+    log.info("Captured python arg: {0}", python_arg)
+    assert "python with space" in python_arg
+    if expansion == "expand":
+        assert python_arg.startswith('"') or python_arg.startswith("'")
 
 
 @pytest.mark.parametrize("run", runners.all_launch_terminal)
 @pytest.mark.parametrize("expansion", ["preserve", "expand"])
 def test_debuggee_filename_with_space(tmpdir, run, expansion):
-    """Test that a debuggee filename with a space gets properly quoted in runInTerminal."""
-    
-    # Create a script file with a space in both directory and filename
-    
-    # Create a Python script with a space in the filename
+    """A debuggee filename containing a space must be quoted in runInTerminal so
+    the shell does not split it (upstream debugpy #1982)."""
+
     script_dir = tmpdir / "test dir"
     script_dir.mkdir()
     script_file = script_dir / "script with space.py"
-    
-    script_content = """import sys
-import debuggee
-from debuggee import backchannel
+    script_file.write(
+        "import sys\n"
+        "import debuggee\n"
+        "from debuggee import backchannel\n"
+        "debuggee.setup()\n"
+        "backchannel.send(sys.argv)\n"
+    )
 
-debuggee.setup()
-backchannel.send(sys.argv)
+    captured_request_args = []
 
-import time
-time.sleep(2)
-"""
-    script_file.write(script_content)
-    
-    captured_run_in_terminal_request = []
-    captured_run_in_terminal_args = []
-    
     class Session(debug.Session):
         def _process_request(self, request):
             if request.command == "runInTerminal":
-                # Capture the raw runInTerminal request before any processing
-                args_from_request = list(request.arguments.get("args", []))
-                captured_run_in_terminal_request.append({
-                    "args": args_from_request,
-                    "argsCanBeInterpretedByShell": request.arguments.get("argsCanBeInterpretedByShell", False)
-                })
+                captured_request_args.append(
+                    list(request.arguments.get("args", []))
+                )
             return super()._process_request(request)
-        
-        def run_in_terminal(self, args, cwd, env):
-            # Capture the processed args after the framework has handled them
-            captured_run_in_terminal_args.append(args[:])
-            return super().run_in_terminal(args, cwd, env)
-    
+
     argslist = ["arg1", "arg2"]
     args = argslist if expansion == "preserve" else " ".join(argslist)
-    
+
     with Session() as session:
         backchannel = session.open_backchannel()
-        target = targets.Program(script_file, args=args)
-        with run(session, target):
+        with run(session, targets.Program(script_file, args=args)):
             pass
-        
         argv = backchannel.receive()
-    
+
     assert argv == [some.str] + argslist
-    
-    # Verify that runInTerminal was called
-    assert captured_run_in_terminal_request, "Expected runInTerminal request to be sent"
-    request_data = captured_run_in_terminal_request[0]
-    terminal_request_args = request_data["args"]
-    args_can_be_interpreted_by_shell = request_data["argsCanBeInterpretedByShell"]
-    
-    log.info("Captured runInTerminal request args: {0}", terminal_request_args)
-    log.info("argsCanBeInterpretedByShell: {0}", args_can_be_interpreted_by_shell)
-    
-    # With expansion="expand", argsCanBeInterpretedByShell should be True
+
+    # The raw runInTerminal request must carry the script path as a single arg.
+    assert captured_request_args
+    terminal_args = captured_request_args[0]
+    log.info("Captured runInTerminal args: {0}", terminal_args)
+    matching = [a for a in terminal_args if "script with space.py" in a]
+    assert matching, f"script path missing from runInTerminal args: {terminal_args}"
     if expansion == "expand":
-        assert args_can_be_interpreted_by_shell, \
-            "Expected argsCanBeInterpretedByShell=True for expansion='expand'"
-    
-    # Find the script path in the arguments (it should be after the debugpy launcher args)
-    script_path_found = False
-    for arg in terminal_request_args:
-        if "script with space.py" in arg:
-            script_path_found = True
-            log.info("Found script path argument: {0}", arg)
-            
-            # NOTE: With shell expansion enabled, we currently have a limitation:
-            # The test framework splits the last arg by spaces when argsCanBeInterpretedByShell=True,
-            # which makes it incompatible with quoting individual args. This causes issues with
-            # paths containing spaces. This is a known limitation that needs investigation.
-            # For now, just verify the script path is found.
-            break
-    
-    assert script_path_found, \
-        f"Expected to find 'script with space.py' in runInTerminal args: {terminal_request_args}"
+        # With shell expansion, the script path arg must be quoted as one token.
+        script_arg = matching[0]
+        assert script_arg.startswith('"') or script_arg.startswith("'")
+
+

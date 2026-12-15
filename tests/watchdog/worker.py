@@ -2,35 +2,32 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
-"""The main script for the watchdog worker process.
-"""
+"""The IPC worker and independent orphan-cleanup guardian."""
 
 # This code runs in a separate process, and should not import pytest or tests!
 # Do not import debugpy on top level, either - sys.path needs to be fixed first -
 # this is done in main().
 
 import collections
+import json
 import psutil
 import sys
-import time
 
 
 ProcessInfo = collections.namedtuple("ProcessInfo", ["process", "name"])
 
 
-def main(tests_pid):
+def main(tests_pid, log_filename):
     from debugpy.common import log, messaging
 
     # log.stderr_levels |= {"info"}
     log.timestamp_format = "06.3f"
-    log_file = log.to_file(prefix="tests.watchdog")
+    log_file = log.to_file(filename=log_filename)
 
     stream = messaging.JsonIOStream.from_stdio(f"tests-{tests_pid}")
     log.info("Spawned WatchDog-{0} for tests-{0}", tests_pid)
-    tests_process = psutil.Process(tests_pid)
     stream.write_json(["watchdog", log_file.filename])
 
-    spawned_processes = {}  # pid -> ProcessInfo
     try:
         stop = False
         while not stop:
@@ -56,19 +53,6 @@ def main(tests_pid):
                     name,
                     pid,
                 )
-                try:
-                    _, old_name = spawned_processes[pid]
-                except KeyError:
-                    pass
-                else:
-                    log.warning(
-                        "WatchDog-{0} already tracks a process with pid={1}: {2}",
-                        tests_pid,
-                        pid,
-                        old_name,
-                    )
-                spawned_processes[pid] = ProcessInfo(psutil.Process(pid), name)
-
             elif command == "unregister_spawn":
                 pid, name = args
                 pid = int(pid)
@@ -79,8 +63,6 @@ def main(tests_pid):
                     name,
                     pid,
                 )
-                spawned_processes.pop(pid, None)
-
             else:
                 raise AssertionError(f"Unknown watchdog command: {command!r}")
 
@@ -96,63 +78,85 @@ def main(tests_pid):
         except Exception:
             log.swallow_exception()
 
-        # If the test runner becomes a zombie process, it is still considered alive,
-        # and wait() will block indefinitely. Poll status instead.
-        while True:
-            try:
-                status = tests_process.status()
-            except Exception:
-                # If we can't even get its status, assume that it's dead.
-                break
-
-            # If it's dead or a zombie, time to clean it up.
-            if status in (psutil.STATUS_DEAD, psutil.STATUS_ZOMBIE):
-                break
-
-            # Otherwise, let's wait a bit to see if anything changes.
-            try:
-                tests_process.wait(0.1)
-            except Exception:
-                pass
-
-        leftover_processes = {proc for proc, _ in spawned_processes.values()}
-        for proc, _ in spawned_processes.values():
-            try:
-                leftover_processes |= proc.children(recursive=True)
-            except Exception:
-                pass
-
-        leftover_processes = {proc for proc in leftover_processes if proc.is_running()}
-        if not leftover_processes:
-            return
-
-        # Wait a bit to allow the terminal to catch up on the test runner output.
-        time.sleep(0.3)
-
-        log.newline(level="warning")
-        log.warning(
-            "tests-{0} process terminated unexpectedly, and left some orphan child "
-            "processes behind: {1!r}",
-            tests_pid,
-            sorted({proc.pid for proc in leftover_processes}),
-        )
-
-        for proc in leftover_processes:
-            log.warning(
-                "WatchDog-{0} killing orphaned test child process (pid={1})",
-                tests_pid,
-                proc.pid,
-            )
-
-            try:
-                proc.kill()
-            except psutil.NoSuchProcess:
-                pass
-            except Exception:
-                log.swallow_exception()
-
         log.info("WatchDog-{0} exiting", tests_pid)
 
 
+def cleanup_processes(registrations):
+    from debugpy.common import log
+
+    errors = []
+    leftover_processes = {proc for proc, _ in registrations if proc.is_running()}
+    for proc in tuple(leftover_processes):
+        try:
+            leftover_processes.update(proc.children(recursive=True))
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error as exc:
+            log.swallow_exception("Could not enumerate children of {0}:", proc.pid)
+            errors.append(f"Could not enumerate children of {proc.pid}: {exc!r}")
+
+    for proc in leftover_processes:
+        log.warning("Watchdog killing orphaned test child process (pid={0})", proc.pid)
+        try:
+            proc.kill()
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error as exc:
+            log.swallow_exception("Could not kill orphan process {0}:", proc.pid)
+            errors.append(f"Could not kill orphan process {proc.pid}: {exc!r}")
+
+    _, alive = psutil.wait_procs(leftover_processes, timeout=5)
+    if alive:
+        error = f"Orphan processes did not exit: {[proc.pid for proc in alive]!r}"
+        log.error("{0}", error)
+        errors.append(error)
+    return errors
+
+
+def guard(tests_pid, tests_created, registry_filename, log_filename):
+    from debugpy.common import log, messaging
+
+    log.timestamp_format = "06.3f"
+    log.to_file(filename=log_filename)
+    try:
+        tests_process = psutil.Process(tests_pid)
+        if tests_process.create_time() != tests_created:
+            tests_process = None
+    except psutil.NoSuchProcess:
+        tests_process = None
+
+    stream = messaging.JsonIOStream.from_stdio(f"tests-{tests_pid} guardian")
+    stream.write_json(["guardian"])
+    stream.close()
+
+    while tests_process is not None and tests_process.is_running():
+        try:
+            if tests_process.status() in (psutil.STATUS_DEAD, psutil.STATUS_ZOMBIE):
+                break
+            tests_process.wait(0.1)
+        except psutil.NoSuchProcess:
+            break
+        except psutil.TimeoutExpired:
+            continue
+
+    with open(registry_filename, encoding="utf-8") as f:
+        records = json.load(f)
+    registrations = []
+    for record in records:
+        try:
+            process = psutil.Process(record["pid"])
+            if process.create_time() == record["created"]:
+                registrations.append(ProcessInfo(process, record["name"]))
+        except psutil.NoSuchProcess:
+            pass
+    errors = cleanup_processes(registrations)
+    if errors:
+        raise RuntimeError("\n".join(errors))
+    log.info("Watchdog guardian for tests-{0} exiting", tests_pid)
+
+
 if __name__ == "__main__":
-    main(int(sys.argv[1]))
+    if sys.argv[1] == "--guardian":
+        guard(int(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5])
+    else:
+        main(int(sys.argv[1]), sys.argv[2])

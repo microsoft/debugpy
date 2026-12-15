@@ -3,7 +3,18 @@
 # for license information.
 
 import ctypes
-from ctypes.wintypes import BOOL, DWORD, HANDLE, LARGE_INTEGER, LPCSTR, UINT
+from ctypes.wintypes import (
+    BOOL,
+    DWORD,
+    HANDLE,
+    LARGE_INTEGER,
+    LPCSTR,
+    SHORT,
+    SMALL_RECT,
+    UINT,
+    WCHAR,
+    WORD,
+)
 
 from debugpy.common import log
 
@@ -51,6 +62,20 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+class COORD(ctypes.Structure):
+    _fields_ = [("X", SHORT), ("Y", SHORT)]
+
+
+class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", COORD),
+        ("dwCursorPosition", COORD),
+        ("wAttributes", WORD),
+        ("srWindow", SMALL_RECT),
+        ("dwMaximumWindowSize", COORD),
+    ]
+
+
 JobObjectExtendedLimitInformation = JOBOBJECTCLASS(9)
 
 JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
@@ -64,14 +89,14 @@ def _errcheck(is_error_result=(lambda result: not result)):
     def impl(result, func, args):
         if is_error_result(result):
             log.debug("{0} returned {1}", func.__name__, result)
-            raise ctypes.WinError() # pyright: ignore[reportAttributeAccessIssue]
+            raise ctypes.WinError()
         else:
             return result
 
     return impl
 
 
-kernel32 = ctypes.windll.kernel32 # pyright: ignore[reportAttributeAccessIssue]
+kernel32 = ctypes.windll.kernel32
 
 kernel32.AssignProcessToJobObject.errcheck = _errcheck()
 kernel32.AssignProcessToJobObject.restype = BOOL
@@ -102,3 +127,44 @@ kernel32.SetInformationJobObject.argtypes = (HANDLE, JOBOBJECTCLASS, LPVOID, DWO
 kernel32.TerminateJobObject.errcheck = _errcheck()
 kernel32.TerminateJobObject.restype = BOOL
 kernel32.TerminateJobObject.argtypes = (HANDLE, UINT)
+
+kernel32.GetConsoleMode.restype = BOOL
+kernel32.GetConsoleMode.argtypes = (HANDLE, LPDWORD)
+
+kernel32.GetConsoleScreenBufferInfo.errcheck = _errcheck()
+kernel32.GetConsoleScreenBufferInfo.restype = BOOL
+kernel32.GetConsoleScreenBufferInfo.argtypes = (
+    HANDLE,
+    ctypes.POINTER(CONSOLE_SCREEN_BUFFER_INFO),
+)
+
+kernel32.FillConsoleOutputCharacterW.errcheck = _errcheck()
+kernel32.FillConsoleOutputCharacterW.restype = BOOL
+kernel32.FillConsoleOutputCharacterW.argtypes = (HANDLE, WCHAR, DWORD, COORD, LPDWORD)
+
+kernel32.FillConsoleOutputAttribute.errcheck = _errcheck()
+kernel32.FillConsoleOutputAttribute.restype = BOOL
+kernel32.FillConsoleOutputAttribute.argtypes = (HANDLE, WORD, DWORD, COORD, LPDWORD)
+
+kernel32.SetConsoleCursorPosition.errcheck = _errcheck()
+kernel32.SetConsoleCursorPosition.restype = BOOL
+kernel32.SetConsoleCursorPosition.argtypes = (HANDLE, COORD)
+
+
+def is_console(handle):
+    return bool(kernel32.GetConsoleMode(handle, ctypes.byref(DWORD())))
+
+
+def clear_console(handle):
+    info = CONSOLE_SCREEN_BUFFER_INFO()
+    kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info))
+    origin = COORD(0, 0)
+    size = info.dwSize.X * info.dwSize.Y
+    written = DWORD()
+    kernel32.FillConsoleOutputCharacterW(
+        handle, " ", size, origin, ctypes.byref(written)
+    )
+    kernel32.FillConsoleOutputAttribute(
+        handle, info.wAttributes, size, origin, ctypes.byref(written)
+    )
+    kernel32.SetConsoleCursorPosition(handle, origin)

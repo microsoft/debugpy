@@ -8,7 +8,8 @@ import dataclasses
 import functools
 import typing
 
-from debugpy import _version
+from debugpy.common import _package_version
+from debugpy.common.inspection import VariableFormat, VariableRegistration
 
 
 # Expose debugpy.server API from subpackage, but do not actually import it unless
@@ -25,6 +26,7 @@ Endpoint = typing.Tuple[str, int]
 @dataclasses.dataclass(frozen=True)
 class CliOptions:
     """Options that were passed to the debugpy CLI entry point."""
+
     mode: typing.Literal["connect", "listen"]
     target_kind: typing.Literal["file", "module", "code", "pid"]
     address: Endpoint
@@ -54,7 +56,7 @@ def _api(cancelable=False):
                 wrapped = getattr(api, f.__name__)
                 return wrapped.cancel(*args, **kwargs)
 
-            wrapper.cancel = cancel # pyright: ignore
+            wrapper.cancel = cancel
 
         return wrapper
 
@@ -62,7 +64,7 @@ def _api(cancelable=False):
 
 
 @_api()
-def log_to(__path: str | typing.TextIO) -> None:
+def log_to(__path: str) -> None:
     """Generate detailed debugpy logs in the specified directory.
 
     The directory must already exist. Several log files are generated,
@@ -72,9 +74,10 @@ def log_to(__path: str | typing.TextIO) -> None:
 
 @_api()
 def configure(__properties: dict[str, typing.Any] | None = None, **kwargs) -> None:
-    """Sets debug configuration properties that cannot be set in the
-    "attach" request, because they must be applied as early as possible
-    in the process being debugged.
+    """Sets startup configuration before listen() or connect().
+
+    Some properties must be applied as early as possible in the process
+    being debugged, rather than in the client's "attach" request.
 
     For example, a "launch" configuration with subprocess debugging
     disabled can be defined entirely in JSON::
@@ -103,6 +106,38 @@ def configure(__properties: dict[str, typing.Any] | None = None, **kwargs) -> No
     or as separate keyword arguments::
 
         debugpy.configure({"subProcess": False})
+
+    The "python" property specifies the Python interpreter that debugpy
+    should use when it needs to spawn a child process - for example, the
+    debug adapter started by `debugpy.listen()`. By default this is
+    `sys.executable`. When Python is embedded in a host application (so
+    that `sys.executable` points at that application rather than at a
+    Python interpreter), set "python" to the path of the actual
+    interpreter so that debugpy can spawn it correctly::
+
+        debugpy.configure(python="/path/to/python")
+
+    "redirectOutput" (bool, default False), "rules" (list, default []), and
+    "maxExceptionStackFrames" (int, default 0) provide per-session defaults.
+    Explicit client values, including False, [] and 0, override them. They
+    activate at configurationDone and are cleared on disconnect, without
+    changing the startup defaults used on the next attach.
+
+    Each rule has a Boolean "include" and a non-empty string "path" or
+    "module"; path takes precedence if both are present. Rules are copied
+    so caller mutations do not change the defaults.
+
+    The exception limit applies only to formatted exception tracebacks:
+    0 is unlimited, positive N selects the first N frames (outermost
+    first), and negative -N selects the last N (nearest the exception).
+    Booleans are not accepted as exception limits.
+
+    "qt" enables optional Qt 6 worker tracing: "none", "auto", "pyside6",
+    or "pyqt6". "guiEventLoop" enables optional event processing on the
+    suspended main thread: "none", "qt" (or "qt6"), "tk", or "matplotlib".
+    Both default to "none". An explicit launch or attach setting takes
+    precedence for that session. GUI dependencies are checked in the
+    debuggee only when starting a session with the integration enabled.
     """
 
 
@@ -133,10 +168,15 @@ def listen(
     adapter that it starts. Use `wait_for_client` to block execution
     until the client connects.
     """
-    ...
+
 
 @_api()
-def connect(__endpoint: Endpoint | int, *, access_token: str | None = None, parent_session_pid: int | None = None) -> Endpoint:
+def connect(
+    __endpoint: Endpoint | int,
+    *,
+    access_token: str | None = None,
+    parent_session_pid: int | None = None,
+) -> Endpoint:
     """Tells an existing debug adapter instance that is listening on the
     specified address to debug this process.
 
@@ -155,13 +195,13 @@ def connect(__endpoint: Endpoint | int, *, access_token: str | None = None, pare
     adapter that it connects to. Use `wait_for_client` to block
     execution until the client connects.
     """
-    ...
+
 
 @_api(cancelable=True)
 def wait_for_client() -> None:
-    """If there is a client connected to the debug adapter that is
-    debugging this process, returns immediately. Otherwise, blocks
-    until a client connects to the adapter.
+    """Returns immediately if a client is already debugging this process.
+    Otherwise, waits for a client to finish configuring the debug session.
+    A pending wait returns even if that client then disconnects.
 
     While this function is waiting, it can be canceled by calling
     `wait_for_client.cancel()` from another thread.
@@ -173,7 +213,6 @@ def is_client_connected() -> bool:
     """True if a client is connected to the debug adapter that is
     debugging this process.
     """
-    ...
 
 
 @_api()
@@ -213,49 +252,87 @@ def trace_this_thread(__should_trace: bool):
 
 
 @_api()
+def register_variable_formatter(
+    selector: type | typing.Callable[[object], bool],
+    formatter: typing.Callable[[object, VariableFormat], str],
+    *,
+    include_subclasses: bool = False,
+    replace: bool = False,
+) -> VariableRegistration:
+    """Register a process-local custom variable string presentation.
+
+    selector is a type, matched exactly unless include_subclasses=True,
+    or a predicate that accepts a value and returns bool. Precedence is
+    exact type, concrete bases in MRO order, virtual bases in registration
+    order, then predicates in registration order, before built-in rules.
+
+    formatter(value, format) returns str. The immutable format supplies
+    the remaining length budget, hex and evaluate context. Output is
+    truncated to that budget; callbacks must themselves return promptly.
+    Preserve the concrete type when producing an editable representation.
+
+    Registering the same selector again raises ValueError unless replace
+    is True. Replacement keeps its priority. The returned handle supports
+    unregister() and with statements. In-flight calls may finish after
+    removal. Callback failures are logged and use built-in formatting.
+    """
+    raise NotImplementedError
+
+
+@_api()
+def register_variable_inspector(
+    selector: type | typing.Callable[[object], bool],
+    inspector: typing.Callable[[object], typing.Mapping[str, object]],
+    *,
+    include_subclasses: bool = False,
+    replace: bool = False,
+) -> VariableRegistration:
+    """Register a process-local custom variable child inspector.
+
+    Selectors, precedence, replacement and lifetime follow
+    register_variable_formatter(). inspector(value) returns a finite
+    mapping of display names to child values, sorted by name for display.
+    Its synthetic children have no evaluateName and cannot be assigned
+    through setVariable; ordinary scope variables remain editable.
+
+    The registry holds strong references until removal or replacement.
+    Callbacks run outside registry locks and must return promptly.
+    Invalid results and callback failures are logged and use built-in
+    inspection for the affected value, without disabling other providers.
+    """
+    raise NotImplementedError
+
+
+@_api()
 def trigger_exception_handler(
     __excinfo: (
         typing.Tuple[type, BaseException, typing.Any] | BaseException | None
     ) = None,
     as_uncaught: bool = True,
 ) -> None:
-    """Stops the debugger on an already-caught exception, as if it
-    were unhandled, allowing inspection of the exception and the
-    call stack at the point of failure.
+    """Stops on an already-caught exception for post-mortem debugging.
 
-    The exception may be passed as an exception instance or as a
-    (type, value, traceback) tuple; with no argument, the current
-    exception is used.
+    `__excinfo` may be an exception instance or a `(type, value,
+    traceback)` tuple. If omitted, the current exception is obtained
+    from `sys.exc_info()`.
 
-    If as_uncaught is true (default), the stop respects the client's
-    exception breakpoint configuration: if breaking on uncaught
-    exceptions is not enabled, or its filters exclude this exception,
-    nothing happens. If false, the debugger stops regardless, on the
-    innermost traceback frame that is not internal to the debugger.
+    If `as_uncaught` is true, the stop respects the client's uncaught
+    exception breakpoint configuration. If false, the debugger stops
+    regardless of that configuration.
 
-    Does nothing when no client is connected, when there is no
-    exception to show, or when the traceback has no suitable frame.
-    On resume, the program continues normally. Since the traceback
-    has already been unwound, stepping from the stop behaves like
-    pdb.post_mortem(): frames can be inspected but not stepped
-    through.
-
-    Example::
-
-        try:
-            risky_operation()
-        except Exception:
-            debugpy.trigger_exception_handler()
-            raise
+    This function does nothing when no client is connected, there is no
+    exception with a traceback, or the traceback has no suitable frame.
+    Since the traceback has already unwound, its frames can be inspected
+    but cannot be stepped through.
     """
 
 
 def get_cli_options() -> CliOptions | None:
     """Returns the CLI options that were processed by debugpy.
-    
+
     These options are all the options after the CLI args and
     environment variables that were processed on startup.
-    
+
     If the debugpy CLI entry point was not called in this process, the
     returned value is None.
     """
@@ -278,9 +355,9 @@ def get_cli_options() -> CliOptions | None:
         target=options.target,
         wait_for_client=options.wait_for_client,
         adapter_access_token=options.adapter_access_token,
-        config=options.config,
-        parent_session_pid=options.parent_session_pid,
+        config=dict(options.config),
+        parent_session_pid=getattr(options, "parent_session_pid", None),
     )
 
 
-__version__: str = _version.get_versions()["version"]
+__version__: str = _package_version.VERSION

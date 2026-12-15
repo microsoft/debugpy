@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-import sys
+
 import debuggee
 
 
-def ಏನಾದರೂ_ಮಾಡು():
-    print("ಏನೋ ಮಾಡಿದೆ".encode(sys.stdout.encoding, errors="replace"))  # @bp
-
-
 debuggee.setup()
+
+
+def ಏನಾದರೂ_ಮಾಡು():
+    print("one")
+    print("two")  # @bp
+
+
 ಏನಾದರೂ_ಮಾಡು()

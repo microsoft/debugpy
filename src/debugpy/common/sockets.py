@@ -2,63 +2,142 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import ipaddress
+import os
 import socket
 import sys
 import threading
-from typing import Any, Callable, Union
 
 from debugpy.common import log
 from debugpy.common.util import hide_thread_from_debugger
 
+
+ALLOW_REMOTE_ENV = "DEBUGPY_ALLOW_REMOTE"
+"""Operators set this (to a truthy value) to opt in to binding debug listeners
+to non-loopback interfaces, which exposes a code-execution endpoint to other
+hosts."""
+
+
+def is_loopback_host(host):
+    """Return True if binding to ``host`` only exposes the local machine.
+
+    ``None``, the empty string and ``"localhost"`` are treated as loopback, as
+    are any numeric addresses in the loopback range (127.0.0.0/8, ::1). Any
+    other hostname is conservatively treated as non-loopback, since we cannot
+    prove where it resolves.
+    """
+    if host is None:
+        return True
+    h = host.strip().lower()
+    if h in ("", "localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def remote_listening_allowed():
+    """Return True if the operator has opted in to non-loopback debug listeners."""
+    value = os.environ.get(ALLOW_REMOTE_ENV, "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
 def can_bind_ipv4_localhost():
-    """Check if we can bind to IPv4 localhost."""
+    """Return True if we can bind to IPv4 localhost (127.0.0.1)."""
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        # Try to bind to IPv4 localhost on port 0 (any available port)
-        sock.bind(("127.0.0.1", 0))
-        sock.close()
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+        finally:
+            sock.close()
         return True
     except (socket.error, OSError, AttributeError):
         return False
+
 
 def can_bind_ipv6_localhost():
-    """Check if we can bind to IPv6 localhost."""
+    """Return True if we can bind to IPv6 localhost (::1)."""
     try:
         sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        # Try to bind to IPv6 localhost on port 0 (any available port)
-        sock.bind(("::1", 0))
-        sock.close()
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("::1", 0))
+        finally:
+            sock.close()
         return True
     except (socket.error, OSError, AttributeError):
         return False
 
+
 def get_default_localhost():
-    """Get the default localhost address.
-    Defaults to IPv4 '127.0.0.1', but falls back to IPv6 '::1' if IPv4 is unavailable.
+    """Return the default loopback address to bind/connect to.
+
+    Defaults to IPv4 ``"127.0.0.1"``, but falls back to IPv6 ``"::1"`` if IPv4
+    loopback is unavailable. If neither can be bound, IPv4 is still returned as
+    a last resort (a very unusual situation).
     """
-    # First try IPv4 (preferred default)
     if can_bind_ipv4_localhost():
         return "127.0.0.1"
-
-    # Fall back to IPv6 if IPv4 is not available
     if can_bind_ipv6_localhost():
         return "::1"
-    
-    # If neither works, still return IPv4 as a last resort
-    # (this is a very unusual situation)
     return "127.0.0.1"
 
+
+def is_ipv6_host(host):
+    """Return True if ``host`` is an IPv6 literal (e.g. ``"::1"``)."""
+    return host is not None and host.count(":") > 1
+
+
 def get_address(sock):
-    """Gets the socket address host and port."""
+    """Return the ``(host, port)`` pair for a socket.
+
+    Unlike ``sock.getsockname()``, this also works for IPv6 sockets, whose
+    address is a 4-tuple ``(host, port, flowinfo, scopeid)``.
+    """
     try:
         host, port = sock.getsockname()[:2]
     except Exception as exc:
         log.swallow_exception("Failed to get socket address:")
         raise RuntimeError(f"Failed to get socket address: {exc}") from exc
-
     return host, port
+
+
+def enforce_listen_policy(component, host, has_access_token):
+    """Guard a listener bind against silently exposing a remote code-execution endpoint.
+
+    A debug listener accepts connections that can evaluate arbitrary code in the
+    debuggee, so binding one to a non-loopback interface is a deliberate,
+    security-sensitive act. Loopback binds are always allowed. Non-loopback
+    binds are refused unless the operator opts in via ``DEBUGPY_ALLOW_REMOTE``;
+    even then, binding without an access token logs a prominent warning because
+    any reachable host could take control of the debuggee.
+
+    Raises:
+        RuntimeError: if ``host`` is non-loopback and the operator has not
+            opted in.
+    """
+    if is_loopback_host(host):
+        return
+    if not remote_listening_allowed():
+        raise RuntimeError(
+            f"Refusing to bind {component} to non-loopback address {host!r}: this "
+            f"exposes a debug endpoint that can execute arbitrary code in the "
+            f"debuggee to other hosts. Bind to 127.0.0.1 (and tunnel over SSH if "
+            f"you need remote access), or set {ALLOW_REMOTE_ENV}=1 to opt in "
+            f"deliberately."
+        )
+    if not has_access_token:
+        log.warning(
+            "SECURITY: {0} is bound to non-loopback address {1!r} with no access "
+            "token. Any host that can reach this port can execute arbitrary code "
+            "in the debuggee. Restrict access with a firewall or SSH tunnel, and "
+            "prefer configuring an access token.",
+            component,
+            host,
+        )
+
 
 def create_server(host, port=0, backlog=socket.SOMAXCONN, timeout=None):
     """Return a local server socket listening on the given port."""
@@ -68,35 +147,48 @@ def create_server(host, port=0, backlog=socket.SOMAXCONN, timeout=None):
         host = get_default_localhost()
     if port is None:
         port = 0
-    ipv6 = host.count(":") > 1
-    server: Union[socket.socket, None] = None
+    ipv6 = is_ipv6_host(host)
+
     try:
         server = _new_sock(ipv6)
-        if port != 0:
-            # If binding to a specific port, make sure that the user doesn't have
-            # to wait until the OS times out the socket to be able to use that port
-            # again.if the server or the adapter crash or are force-killed.
-            if sys.platform == "win32":
-                server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            else:
-                try:
-                    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                except (AttributeError, OSError):  # pragma: no cover
-                    pass  # Not available everywhere
+        if sys.platform == "win32":
+            # Windows SO_REUSEADDR permits competing live listeners, even on
+            # loopback. Require exclusive ownership, including ephemeral ports.
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif port != 0:
+            # If binding to a specific port, allow the port to be reused after the
+            # previous socket closes (including TIME_WAIT state), so that the user
+            # doesn't have to wait for the OS to time out before reconnecting after
+            # a crash or disconnect on non-Windows platforms.
+            try:
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            except (AttributeError, OSError):  # pragma: no cover
+                pass  # Not available everywhere
         server.bind((host, port))
         if timeout is not None:
             server.settimeout(timeout)
         server.listen(backlog)
     except Exception:  # pragma: no cover
-        if server is not None:
-            server.close()
+        server.close()
         raise
     return server
 
 
 def create_client(ipv6=False):
-    """Return a client socket that may be connected to a remote address."""
+    """Return a client socket that may be connected to a remote address.
+
+    Pass ``ipv6=True`` (or use ``create_client_for_host``) when the target
+    address is an IPv6 literal.
+    """
     return _new_sock(ipv6)
+
+
+def create_client_for_host(host):
+    """Return a client socket suitable for connecting to ``host``.
+
+    Chooses an IPv6 socket when ``host`` is an IPv6 literal, otherwise IPv4.
+    """
+    return _new_sock(is_ipv6_host(host))
 
 
 def _new_sock(ipv6=False):
@@ -140,7 +232,7 @@ def close_socket(sock):
     sock.close()
 
 
-def serve(name: str, handler: Callable[[socket.socket], Any], host: str, port: int=0, backlog=socket.SOMAXCONN, timeout: Union[int, None]=None):
+def serve(name, handler, host, port=0, backlog=socket.SOMAXCONN, timeout=None):
     """Accepts TCP connections on the specified host and port, and invokes the
     provided handler function for every new connection.
 
@@ -150,7 +242,7 @@ def serve(name: str, handler: Callable[[socket.socket], Any], host: str, port: i
     assert backlog > 0
 
     try:
-        listener: socket.socket = create_server(host, port, backlog, timeout)
+        listener = create_server(host, port, backlog, timeout)
     except Exception:  # pragma: no cover
         log.reraise_exception(
             "Error listening for incoming {0} connections on {1}:{2}:", name, host, port
@@ -173,7 +265,19 @@ def serve(name: str, handler: Callable[[socket.socket], Any], host: str, port: i
                 other_host,
                 other_port,
             )
-            handler(sock)
+            try:
+                handler(sock)
+            except Exception:
+                # One failed connection (e.g. a peer that already left) must not
+                # stop the listener from accepting later connections.
+                log.swallow_exception(
+                    "Error handling incoming {0} connection from {1}:{2}:",
+                    name,
+                    other_host,
+                    other_port,
+                    level="warning",
+                )
+                close_socket(sock)
 
     thread = threading.Thread(target=accept_worker)
     thread.daemon = True

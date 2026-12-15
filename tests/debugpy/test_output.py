@@ -2,49 +2,16 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
-import codecs
 import pytest
 import sys
 
-from _pydevd_bundle.pydevd_constants import IS_PY312_OR_GREATER
-from debugpy.launcher import output
 from tests import debug
-from tests.debug import runners
+from tests.debug import runners, targets
 
 # When debuggee exits, there's no guarantee currently that all "output" events have
 # already been sent. To ensure that they are, all tests below must set a breakpoint
 # on the last line of the debuggee, and stop on it. Since debugger sends its events
 # sequentially, by the time we get to "stopped", we also have all the output events.
-
-
-def test_zero_byte_write_stops_after_fd_closed():
-    class ZeroThenFailStream:
-        def __init__(self):
-            self.write_count = 0
-
-        def write(self, _data):
-            self.write_count += 1
-            if self.write_count == 1:
-                return 0
-            raise AssertionError("write retried after a zero-byte write")
-
-        def flush(self):
-            pass
-
-    stream = ZeroThenFailStream()
-    capture = output.CaptureOutput.__new__(output.CaptureOutput)
-    capture.category = "stdout"
-    capture._fd = None
-    capture._decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
-    capture._stream = stream
-    capture._encode = codecs.getencoder("utf-8")
-
-    # Leave an incomplete character buffered, then finalize after the descriptor
-    # has already been cleared.
-    capture._process_chunk(b"\xc3")
-    capture._process_chunk(b"", final=True)
-
-    assert stream.write_count == 1
 
 
 @pytest.mark.parametrize("run", runners.all)
@@ -54,7 +21,7 @@ def test_with_no_output(pyfile, target, run):
         import debuggee
 
         debuggee.setup()
-        x = 4  # @wait_for_output
+        ()  # @wait_for_output
 
     with debug.Session() as session:
         session.config["redirectOutput"] = True
@@ -65,15 +32,7 @@ def test_with_no_output(pyfile, target, run):
         session.wait_for_stop("breakpoint")
         session.request_continue()
 
-    output = session.output("stdout")
-    lines = []
-    for line in output.splitlines(keepends=True):
-        if not line.startswith("Attaching to PID:"):
-            lines.append(line)
-    
-    output = "".join(lines)
-    
-    assert not output
+    assert not session.output("stdout")
     assert not session.output("stderr")
     if session.debuggee is not None:
         assert not session.captured_stdout()
@@ -88,7 +47,7 @@ def test_with_tab_in_output(pyfile, target, run):
         debuggee.setup()
         a = "\t".join(("Hello", "World"))
         print(a)
-        x = 4  # @wait_for_output
+        ()  # @wait_for_output
 
     with debug.Session() as session:
         session.config["redirectOutput"] = True
@@ -111,7 +70,7 @@ def test_redirect_output_and_eval(pyfile, target, run, redirect_mode):
 
         debuggee.setup()
         sys.stdout.write("line\n")
-        x = 4  # @wait_for_output
+        ()  # @wait_for_output
 
     with debug.Session() as session:
         if redirect_mode == "redirectOutput":
@@ -136,13 +95,11 @@ def test_redirect_output_and_eval(pyfile, target, run, redirect_mode):
 
         session.request_continue()
 
-    assert "line" in session.output("stdout")
-    assert "evaluated" in session.output("stdout")
+    assert session.output("stdout") == "line\nevaluated\n"
 
 
 @pytest.mark.parametrize("run", runners.all)
 @pytest.mark.parametrize("redirect", ["enabled", "disabled"])
-@pytest.mark.skipif(IS_PY312_OR_GREATER, reason="Flakey test")
 def test_redirect_output(pyfile, target, run, redirect):
     @pyfile
     def code_to_debug():
@@ -152,7 +109,7 @@ def test_redirect_output(pyfile, target, run, redirect):
         for i in [111, 222, 333, 444]:
             print(i)
 
-        x = 4  # @wait_for_output
+        ()  # @wait_for_output
 
     with debug.Session() as session:
         session.config["redirectOutput"] = redirect == "enabled"
@@ -164,16 +121,57 @@ def test_redirect_output(pyfile, target, run, redirect):
         session.request_continue()
 
     output = session.output("stdout")
-    lines = []
-    for line in output.splitlines(keepends=True):
-        if not line.startswith("Attaching to PID:"):
-            lines.append(line)
-    
-    output = "".join(lines)
     if redirect == "enabled":
         assert output == "111\n222\n333\n444\n"
     else:
         assert not output
+
+
+@pytest.mark.parametrize(
+    "console, redirect, expected",
+    [
+        (None, None, True),
+        ("internalConsole", None, True),
+        ("externalTerminal", True, True),
+        ("externalTerminal", False, False),
+    ],
+)
+def test_launcher_output_ownership_with_startup_capture(
+    pyfile, console, redirect, expected
+):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+        import sys
+
+        debuggee.setup()
+        assert sys.stdout.fileno() >= 0
+        assert sys.stderr.fileno() >= 0
+        sys.stdout.write("launcher stdout\f\n")
+        sys.stderr.write("launcher stderr\n")
+        ()  # @wait_for_output
+
+    with debug.Session() as session:
+        def before_request(command, arguments):
+            if command == "launch" and console is None:
+                del arguments["console"]
+
+        session.before_request = before_request
+        session.config.env["DEBUGPY_EXTRA_ARGV"] = "--configure-redirectOutput true"
+        if redirect is not None:
+            session.config["redirectOutput"] = redirect
+        with runners.launch(
+            session, targets.Program(code_to_debug), console=console or "internalConsole"
+        ):
+            session.set_breakpoints(code_to_debug, all)
+
+        session.wait_for_stop("breakpoint")
+        session.request_continue()
+
+    assert session.output("stdout") == ("launcher stdout\f\n" if expected else "")
+    assert session.output("stderr") == ("launcher stderr\n" if expected else "")
+    if console == "externalTerminal":
+        assert session.captured_stdout().replace(b"\r\n", b"\n") == b"launcher stdout\f\n"
 
 
 def test_non_ascii_output(pyfile, target, run):
@@ -185,7 +183,7 @@ def test_non_ascii_output(pyfile, target, run):
         debuggee.setup()
         a = b"\xc3\xa9 \xc3\xa0 \xc3\xb6 \xc3\xb9\n"
         sys.stdout.buffer.write(a)
-        x = 4  # @wait_for_output
+        ()  # @wait_for_output
 
     with debug.Session() as session:
         session.config["redirectOutput"] = True
@@ -206,6 +204,98 @@ def test_non_ascii_output(pyfile, target, run):
 
 if sys.platform == "win32":
 
+    @pytest.mark.parametrize("redirect", [False, True])
+    def test_external_console_cls(pyfile, redirect):
+        @pyfile
+        def code_to_debug():
+            import ctypes as c
+            from ctypes import wintypes as w
+            import msvcrt
+            import os
+            import time
+
+            import debuggee
+            from debuggee import backchannel
+
+            class Coord(c.Structure):
+                _fields_ = [("x", w.SHORT), ("y", w.SHORT)]
+
+            class ScreenInfo(c.Structure):
+                _fields_ = [
+                    ("size", Coord),
+                    ("cursor", Coord),
+                    ("attributes", w.WORD),
+                    ("window", w.SMALL_RECT),
+                    ("maximum_size", Coord),
+                ]
+
+            kernel32 = c.WinDLL("kernel32", use_last_error=True)
+            read = kernel32.ReadConsoleOutputCharacterW
+            read.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, Coord, c.POINTER(w.DWORD)]
+            write = kernel32.WriteConsoleOutputCharacterW
+            write.argtypes = [w.HANDLE, w.LPCWSTR, w.DWORD, Coord, c.POINTER(w.DWORD)]
+            cursor = kernel32.SetConsoleCursorPosition
+            cursor.argtypes = [w.HANDLE, Coord]
+            screen = kernel32.GetConsoleScreenBufferInfo
+            screen.argtypes = [w.HANDLE, c.POINTER(ScreenInfo)]
+
+            def check(ok):
+                if not ok:
+                    raise c.WinError(c.get_last_error())
+
+            debuggee.setup()
+            marker = "console clear marker"
+            cells = c.create_unicode_buffer(len(marker) + 1)
+            count = w.DWORD()
+            info = ScreenInfo()
+            at = Coord(0, 5)
+            fd = os.open("CONOUT$", os.O_RDWR | os.O_BINARY)
+            try:
+                console = msvcrt.get_osfhandle(fd)
+                print(marker, flush=True)
+                check(write(console, marker, len(marker), at, c.byref(count)))
+                assert count.value == len(marker)
+                check(cursor(console, Coord(10, 6)))
+                assert os.system("cls") == 0
+
+                # With redirection the launcher's reader clears asynchronously.
+                deadline = time.monotonic() + 5
+                while True:
+                    check(read(console, cells, len(marker), at, c.byref(count)))
+                    check(screen(console, c.byref(info)))
+                    observed = [cells.value, [info.cursor.x, info.cursor.y]]
+                    if observed == [" " * len(marker), [0, 0]]:
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+                backchannel.send(observed)
+            finally:
+                os.close(fd)
+
+        with debug.Session() as session:
+            session.captured_output = set()
+            session.config["redirectOutput"] = redirect
+            backchannel = session.open_backchannel()
+
+            def run_in_terminal(args, cwd, env):
+                session.spawn_debuggee.env.update(env)
+                session.spawn_debuggee(args[1:], cwd or None, args[0], new_console=True)
+                session.debuggee_is_launcher = True
+                return {}
+
+            session.run_in_terminal = run_in_terminal
+            with runners.launch(
+                session, targets.Program(code_to_debug), console="externalTerminal"
+            ):
+                pass
+            observed = backchannel.receive()
+
+        assert session.output("stdout") == (
+            "console clear marker\n\f" if redirect else ""
+        )
+        assert observed == [" " * len("console clear marker"), [0, 0]]
+
     @pytest.mark.parametrize("redirect_output", ["", "redirect_output"])
     def test_pythonw_output(pyfile, target, run, redirect_output):
         @pyfile
@@ -214,7 +304,7 @@ if sys.platform == "win32":
 
             debuggee.setup()
             print("ok")
-            x = 4  # @wait_for_output
+            ()  # @wait_for_output
 
         with debug.Session() as session:
             # Don't capture launcher output - we want to see how it handles not

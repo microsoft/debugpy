@@ -5,14 +5,42 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
+import math
 import os
 import sys
-from typing import Any, Callable, Union, cast
 
 import debugpy
-from debugpy import adapter, common, launcher
+from debugpy import adapter, common
 from debugpy.common import json, log, messaging, sockets
+from debugpy.common.configuration import validate_integration_options
+from debugpy.common.typing import override
 from debugpy.adapter import clients, components, launchers, servers, sessions
+
+
+def _validate_terminal_launch_timeout(value):
+    if value == ():
+        return ()
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError("must be a non-negative finite number")
+    return float(value) or None
+
+
+def _launcher_dir() -> str:
+    """Filesystem path of the debugpy.launcher package.
+
+    Computed from this module's location rather than importing the launcher
+    package, so that loading the adapter never statically pulls the launcher
+    process entry point into the adapter's import graph. The launcher is a
+    separately-spawned process; the relationship is a runtime one, not an
+    import-time one."""
+    return os.path.join(os.path.dirname(os.path.dirname(__file__)), "launcher")
+
 
 class Client(components.Component):
     """Handles the client side of a debug session."""
@@ -25,10 +53,14 @@ class Client(components.Component):
 
     class Capabilities(components.Capabilities):
         PROPERTIES = {
+            # defaults for optional properties in DAP "initialize request"
             "supportsVariableType": False,
             "supportsVariablePaging": False,
             "supportsRunInTerminalRequest": False,
             "supportsMemoryReferences": False,
+            "supportsProgressReporting": False,
+            "supportsInvalidatedEvent": False,
+            "supportsMemoryEvent": False,
             "supportsArgsCanBeInterpretedByShell": False,
             "supportsStartDebuggingRequest": False,
         }
@@ -57,6 +89,7 @@ class Client(components.Component):
             stream = messaging.JsonIOStream.from_socket(sock)
 
         with sessions.Session() as session:
+            session.check_component("client")
             super().__init__(session, stream)
 
             self.client_id = None
@@ -67,7 +100,7 @@ class Client(components.Component):
             fully handled.
             """
 
-            self.start_request: Union[messaging.Request, None] = None
+            self.start_request = None
             """The "launch" or "attach" request as received from the client.
             """
 
@@ -89,7 +122,7 @@ class Client(components.Component):
 
             self.known_subprocesses = set()
 
-            session.client = self
+            session.bind_client(self)
             session.register()
 
         # For the transition period, send the telemetry events with both old and new
@@ -110,13 +143,14 @@ class Client(components.Component):
                 "data": {"packageVersion": debugpy.__version__},
             },
         )
-        sessions.report_sockets()
+        # Startup belongs to this client, even while an older session is registered.
+        self.report_sockets()
 
     def propagate_after_start(self, event):
-        # pydevd starts sending events as soon as we connect, but the client doesn't
-        # expect to see any until it receives the response to "launch" or "attach"
-        # request. If client is not ready yet, save the event instead of propagating
-        # it immediately.
+        # The debug server starts sending events as soon as we connect, but the
+        # client doesn't expect to see any until it receives the response to
+        # "launch" or "attach" request. If client is not ready yet, save the
+        # event instead of propagating it immediately.
         if self._deferred_events is not None:
             self._deferred_events.append(event)
             log.debug("Propagation deferred.")
@@ -124,12 +158,11 @@ class Client(components.Component):
             self.client.channel.propagate(event)
 
     def _propagate_deferred_events(self):
-        if self._deferred_events is not None:
-            log.debug("Propagating deferred events to {0}...", self.client)
-            for event in self._deferred_events:
-                log.debug("Propagating deferred {0}", event.describe())
-                self.client.channel.propagate(event)
-            log.info("All deferred events propagated to {0}.", self.client)
+        log.debug("Propagating deferred events to {0}...", self.client)
+        for event in self._deferred_events:
+            log.debug("Propagating deferred {0}", event.describe())
+            self.client.channel.propagate(event)
+        log.info("All deferred events propagated to {0}.", self.client)
         self._deferred_events = None
 
     # Generic event handler. There are no specific handlers for client events, because
@@ -141,9 +174,11 @@ class Client(components.Component):
             self.server.channel.propagate(event)
 
     # Generic request handler, used if there's no specific handler below.
-    @message_handler
+    @message_handler(lock_session=False)
     def request(self, request):
-        return self.server.channel.delegate(request)
+        with self.session:
+            outgoing = self.session.require_server().channel.propagate(request)
+        return outgoing.wait_for_response()
 
     @message_handler
     def initialize_request(self, request):
@@ -154,87 +189,71 @@ class Client(components.Component):
         self.capabilities = self.Capabilities(self, request)
         self.expectations = self.Expectations(self, request)
         self._initialize_request = request
-
-        exception_breakpoint_filters = [
-            {
-                "filter": "raised",
-                "label": "Raised Exceptions",
-                "default": False,
-                "description": "Break whenever any exception is raised.",
-            },
-            {
-                "filter": "uncaught",
-                "label": "Uncaught Exceptions",
-                "default": True,
-                "description": "Break when the process is exiting due to unhandled exception.",
-            },
-            {
-                "filter": "userUnhandled",
-                "label": "User Uncaught Exceptions",
-                "default": False,
-                "description": "Break when exception escapes into library code.",
-            },
-        ]
-
-        return {
-            "supportsCompletionsRequest": True,
-            "supportsConditionalBreakpoints": True,
-            "supportsConfigurationDoneRequest": True,
-            "supportsDebuggerProperties": True,
-            "supportsDelayedStackTraceLoading": True,
-            "supportsEvaluateForHovers": True,
-            "supportsExceptionInfoRequest": True,
-            "supportsExceptionOptions": True,
-            "supportsFunctionBreakpoints": True,
-            "supportsHitConditionalBreakpoints": True,
-            "supportsLogPoints": True,
-            "supportsModulesRequest": True,
-            "supportsSetExpression": True,
-            "supportsSetVariable": True,
-            "supportsValueFormattingOptions": True,
-            "supportTerminateDebuggee": True,
-            "supportsTerminateRequest": True,
-            "supportsGotoTargetsRequest": True,
-            "supportsClipboardContext": True,
-            "exceptionBreakpointFilters": exception_breakpoint_filters,
-            "supportsStepInTargetsRequest": True,
-        }
+        capabilities = dict(adapter.CAPABILITIES)
+        capabilities["supportsCancelRequest"] = True
+        if self.client_id in ("visualstudio", "vsformac"):
+            capabilities["supportsSingleThreadExecutionRequests"] = False
+        return capabilities
 
     # Common code for "launch" and "attach" request handlers.
     #
     # See https://github.com/microsoft/vscode/issues/4902#issuecomment-368583522
     # for the sequence of request and events necessary to orchestrate the start.
-    @staticmethod
-    def _start_message_handler(
-        f: Callable[..., Any],
-    ) -> Callable[..., object | None]:
+    def _start_message_handler(f):
         @components.Component.message_handler
-        def handle(self, request: messaging.Request):
+        def handle(self, request):
             assert request.is_request("launch", "attach")
             if self._initialize_request is None:
                 raise request.isnt_valid("Session is not initialized yet")
-            if self.launcher or self.server:
+            if (
+                self.session.is_finalizing
+                or self.launcher is not None
+                or self.server is not None
+            ):
                 raise request.isnt_valid("Session is already started")
 
-            self.session.no_debug = request("noDebug", json.default(False))
-            if self.session.no_debug:
-                servers.dont_wait_for_first_connection()
+            try:
+                validate_integration_options(request.arguments)
+            except ValueError as exc:
+                raise request.isnt_valid("{0}", str(exc))
 
-            request_options: list[Any] = cast("list[Any]", request("debugOptions", json.array(str)))
-            self.session.debug_options = debug_options = set(
-                request_options
+            on_terminate = request(
+                "onTerminate", json.enum("kill", "KeyboardInterrupt", optional=True)
+            )
+            no_debug = request("noDebug", json.default(False))
+            if request.command == "attach" and no_debug:
+                raise request.isnt_valid('"noDebug" is not supported for "attach"')
+            profile = (
+                sessions.SessionProfile.DEBUG_ATTACH
+                if request.command == "attach"
+                else (
+                    sessions.SessionProfile.NO_DEBUG_LAUNCH
+                    if no_debug
+                    else sessions.SessionProfile.DEBUG_LAUNCH
+                )
+            )
+            if self.session.profile is not None and self.session.profile is not profile:
+                raise request.isnt_valid("Session is already started")
+            self._forward_terminate_request = (
+                on_terminate == "KeyboardInterrupt" and not no_debug
             )
 
-            f(self, request)
+            self.session.debug_options = debug_options = set(
+                request("debugOptions", json.array(str))
+            )
+
+            f(self, request, profile)
             if request.response is not None:
                 return
 
-            if self.server:
-                self.server.initialize(self._initialize_request)
+            self.session.validate_components()
+            if profile.requires_server:
+                server = self.session.require_server()
+                server.initialize(self._initialize_request)
                 self._initialize_request = None
 
                 arguments = request.arguments
-                if self.launcher:
+                if profile.requires_launcher:
                     redirecting = arguments.get("console") == "internalConsole"
                     if "RedirectOutput" in debug_options:
                         # The launcher is doing output redirection, so we don't need the
@@ -252,11 +271,10 @@ class Client(components.Component):
 
                     arguments["isOutputRedirected"] = redirecting
 
-                # pydevd doesn't send "initialized", and responds to the start request
-                # immediately, without waiting for "configurationDone". If it changes
-                # to conform to the DAP spec, we'll need to defer waiting for response.
+                # The debug server responds to the start request immediately without
+                # waiting for "configurationDone".
                 try:
-                    self.server.channel.request(request.command, arguments)
+                    server.channel.request(request.command, arguments)
                 except messaging.NoMoreMessages:
                     # Server closed connection before we could receive the response to
                     # "attach" or "launch" - this can happen when debuggee exits shortly
@@ -273,7 +291,13 @@ class Client(components.Component):
                 except messaging.MessageHandlingError as exc:
                     exc.propagate(request)
 
-            if self.session.no_debug:
+                if server.capabilities["supportsDataBreakpoints"]:
+                    self.channel.send_event(
+                        "capabilities",
+                        {"capabilities": {"supportsDataBreakpoints": True}},
+                    )
+
+            if not profile.requires_server:
                 self.start_request = request
                 self.has_started = True
                 request.respond({})
@@ -289,7 +313,7 @@ class Client(components.Component):
         return handle
 
     @_start_message_handler
-    def launch_request(self, request):
+    def launch_request(self, request, profile):
         from debugpy.adapter import launchers
 
         if self.session.id != 1 or len(servers.connections()):
@@ -341,7 +365,6 @@ class Client(components.Component):
             launcher_python = python[0]
 
         program = module = code = ()
-        args = []
         if "program" in request:
             program = request("program", str)
             args = [program]
@@ -374,6 +397,7 @@ class Client(components.Component):
                 optional=True,
             ),
         )
+        request.arguments["console"] = console
         console_title = request("consoleTitle", json.default("Python Debug Console"))
 
         # Propagate "args" via CLI so that shell expansion can be applied if requested.
@@ -398,20 +422,18 @@ class Client(components.Component):
         if cwd == ():
             # If it's not specified, but we're launching a file rather than a module,
             # and the specified path has a directory in it, use that.
-            cwd = None if program == () else (os.path.dirname(str(program)) or None)
+            cwd = None if program == () else (os.path.dirname(program) or None)
 
         sudo = bool(property_or_debug_option("sudo", "Sudo"))
         if sudo and sys.platform == "win32":
             raise request.cant_handle('"sudo":true is not supported on Windows.')
 
-        on_terminate = request("onTerminate", str, optional=True)
+        terminal_launch_timeout = request(
+            "terminalLaunchTimeout", _validate_terminal_launch_timeout
+        )
 
-        if on_terminate:
-            self._forward_terminate_request = on_terminate == "KeyboardInterrupt"
-
-        launcher_path = request("debugLauncherPath", os.path.dirname(launcher.__file__))
-        localhost = sockets.get_default_localhost()
-        adapter_host = request("debugAdapterHost", localhost)
+        launcher_path = request("debugLauncherPath", _launcher_dir())
+        adapter_host = request("debugAdapterHost", "127.0.0.1")
 
         try:
             servers.serve(adapter_host)
@@ -421,6 +443,10 @@ class Client(components.Component):
                 self.session,
                 exc,
             )
+
+        self.session.select_profile(profile)
+        if not profile.requires_server:
+            servers.dont_wait_for_first_connection()
 
         launchers.spawn_debuggee(
             self.session,
@@ -434,23 +460,25 @@ class Client(components.Component):
             console,
             console_title,
             sudo,
+            terminal_launch_timeout,
         )
 
     @_start_message_handler
-    def attach_request(self, request):
-        if self.session.no_debug:
-            raise request.isnt_valid('"noDebug" is not supported for "attach"')
-
+    def attach_request(self, request, profile):
         host = request("host", str, optional=True)
         port = request("port", int, optional=True)
         listen = request("listen", dict, optional=True)
         connect = request("connect", dict, optional=True)
         pid = request("processId", (int, str), optional=True)
         sub_pid = request("subProcessId", int, optional=True)
-        on_terminate = request("onTerminate", str, optional=True)
+        sudo = request("sudo", bool, optional=True)
+        linux_attach_prefer_lldb = request("linuxAttachPreferLldb", False)
 
-        if on_terminate:
-            self._forward_terminate_request = on_terminate == "KeyboardInterrupt"
+        # sudo is only valid for attach-by-PID and not on Windows
+        if sudo and pid == ():
+            raise request.isnt_valid('"sudo" is only valid with "processId"')
+        if sudo and sys.platform == "win32":
+            raise request.cant_handle('"sudo":true is not supported on Windows.')
 
         if host != () or port != ():
             if listen != ():
@@ -479,24 +507,41 @@ class Client(components.Component):
                 '"processId" and "subProcessId" are mutually exclusive'
             )
 
-        localhost = sockets.get_default_localhost()
+        if pid != ():
+            if not isinstance(pid, int):
+                try:
+                    pid = int(pid)
+                except ValueError:
+                    raise request.isnt_valid('"processId" must be parseable as int')
+            debugpy_args = request("debugpyArgs", json.array(str))
+            if (
+                linux_attach_prefer_lldb
+                and "--linux-attach-prefer-lldb" not in debugpy_args
+            ):
+                debugpy_args = debugpy_args + ["--linux-attach-prefer-lldb"]
+
         if listen != ():
             if servers.is_serving():
                 raise request.isnt_valid(
                     'Multiple concurrent "listen" sessions are not supported'
                 )
-            host = listen("host", localhost)
+            host = listen("host", sockets.get_default_localhost())
             port = listen("port", int)
+            restart_requested = request("restart", False)
+            access_token = adapter.access_token
             adapter.access_token = None
-            self.restart_requested = request("restart", False)
-            host, port = servers.serve(host, port)
+            try:
+                host, port = servers.serve(host, port)
+            except (OSError, RuntimeError) as exc:
+                adapter.access_token = access_token
+                raise request.cant_handle("{0}", exc)
+            self.restart_requested = restart_requested
         else:
             if not servers.is_serving():
-                servers.serve(localhost)
-            # servers.serve() above guarantees a listener; fail fast if it's missing
-            # rather than handing the debuggee an empty ("", 0) address it can't use.
-            assert servers.listener is not None
+                servers.serve()
             host, port = sockets.get_address(servers.listener)
+
+        self.session.select_profile(profile)
 
         # There are four distinct possibilities here.
         #
@@ -523,49 +568,86 @@ class Client(components.Component):
         # connect it to the oldest server connection that we have - in most cases, it
         # will be the one for the root debuggee process, but if it has exited already,
         # it will be some subprocess.
-        if pid != ():
-            if not isinstance(pid, int):
+        injection_status = None
+        with contextlib.ExitStack() as cleanup:
+            if pid != ():
+
+                def on_output(category, output):
+                    self.channel.send_event(
+                        "output",
+                        {
+                            "category": category,
+                            "output": output,
+                        },
+                    )
+
+                injection_diagnostics = servers.InjectionDiagnostics()
+
+                def close_injection():
+                    # The gate closes before joining helpers; no joins or control
+                    # I/O may hold the Session needed by incoming connections.
+                    with self.session.unlocked():
+                        injection_diagnostics.close()
+
+                cleanup.callback(close_injection)
+                if self.session.pid_attach_attempt is not None:
+                    self.session.pid_attach_attempt.cancel()
+                self.session.pid_attach_request = request
                 try:
-                    pid = int(pid)
-                except Exception:
-                    raise request.isnt_valid('"processId" must be parseable as int')
-            debugpy_args = request("debugpyArgs", json.array(str))
+                    injection_status = servers.InjectionStatus()
+                    with self.session.unlocked():
+                        actual_pid = servers.inject(
+                            pid,
+                            debugpy_args,
+                            on_output,
+                            self.session,
+                            sudo,
+                            diagnostics=injection_diagnostics,
+                            on_error=injection_status.fail,
+                            request=request,
+                        )
+                except Exception as exc:
+                    log.swallow_exception()
+                    message = "Error when trying to attach to PID:\n{}".format(exc)
+                    error = request.cant_handle("{0}", message)
+                    self.session.finalize(message)
+                    raise error from exc
 
-            # On Linux, optionally prefer lldb (falling back to gdb) to inject into the
-            # target process. Forwarded to the injector as a debugpy CLI switch.
-            if request("linuxAttachPreferLldb", False):
-                debugpy_args = debugpy_args + ["--linux-attach-prefer-lldb"]
-
-            def on_output(category, output):
-                self.channel.send_event(
-                    "output",
-                    {
-                        "category": category,
-                        "output": output,
-                    },
+                attachment = injection_diagnostics.attachment
+                timeout = attachment.attempt.remaining()
+                # Use the actual (resolved) PID for the connection predicate.
+                # On Windows, the stub launcher's PID may differ from the real interpreter.
+                effective_pid = actual_pid if actual_pid is not None else pid
+                pred = lambda conn: (
+                    conn.pid == effective_pid
+                    and conn.pid_attach == attachment.attempt.correlation()
                 )
-
-            try:
-                servers.inject(pid, debugpy_args, on_output)
-            except Exception as e:
-                log.swallow_exception()
-                self.session.finalize(
-                    "Error when trying to attach to PID:\n%s" % (str(e),)
-                )
-                return
-
-            timeout = common.PROCESS_SPAWN_TIMEOUT
-            pred = lambda conn: conn.pid == pid
-        else:
-            if sub_pid == ():
-                pred = lambda conn: True
-                timeout = common.PROCESS_SPAWN_TIMEOUT if listen == () else None
             else:
-                pred = lambda conn: conn.pid == sub_pid
-                timeout = 0
+                if sub_pid == ():
+                    pred = lambda conn: True
+                    timeout = common.PROCESS_SPAWN_TIMEOUT if listen == () else None
+                else:
+                    pred = lambda conn: conn.pid == sub_pid
+                    timeout = 0
 
-        self.channel.send_event("debugpyWaitingForServer", {"host": host, "port": port})
-        conn = servers.wait_for_connection(self.session, pred, timeout)
+            with self.session.unlocked():
+                self.channel.send_event(
+                    "debugpyWaitingForServer", {"host": host, "port": port}
+                )
+                conn = servers.wait_for_connection(
+                    self.session, pred, timeout, injection_status
+                )
+            if conn is not None and pid != ():
+                with self.session.unlocked():
+                    attachment.wait()
+                try:
+                    conn.attach_to_session(
+                        self.session, pid_attach=attachment, request=request
+                    )
+                except ValueError as exc:
+                    raise request.cant_handle("{0}", str(exc))
+                self.session.pid_attach_attempt = None
+                self.session.pid_attach_request = None
         if conn is None:
             if sub_pid != ():
                 # If we can't find a matching subprocess, it's not always an error -
@@ -578,24 +660,27 @@ class Client(components.Component):
                 )
                 return
 
-            raise request.cant_handle(
-                (
-                    "Timed out waiting for debug server to connect."
-                    if timeout
-                    else "There is no debug server connected to this adapter."
-                ),
-                sub_pid,
+            message = (
+                "Timed out waiting for debug server to connect."
+                if timeout
+                else "There is no debug server connected to this adapter."
             )
+            if pid != ():
+                details = injection_diagnostics.format(wait_for_output=True)
+                if details:
+                    message += "\n" + details
+            raise request.cant_handle("{0}", message)
 
-        try:
-            conn.attach_to_session(self.session)
-        except ValueError:
-            request.cant_handle("{0} is already being debugged.", conn)
+        if pid == ():
+            try:
+                conn.attach_to_session(self.session)
+            except ValueError:
+                raise request.cant_handle("{0} is already being debugged.", conn)
 
     @message_handler
-    def configurationDone_request(self, request: messaging.Request):
+    def configurationDone_request(self, request):
         if self.start_request is None or self.has_started:
-            raise request.cant_handle(
+            request.cant_handle(
                 '"configurationDone" is only allowed during handling of a "launch" '
                 'or an "attach" request'
             )
@@ -603,7 +688,7 @@ class Client(components.Component):
         try:
             self.has_started = True
             try:
-                result = self.server.channel.delegate(request)
+                result = self.session.require_server().channel.delegate(request)
             except messaging.NoMoreMessages:
                 # Server closed connection before we could receive the response to
                 # "configurationDone" - this can happen when debuggee exits shortly
@@ -628,21 +713,37 @@ class Client(components.Component):
                 self._propagate_deferred_events()
 
         # Notify the client of any child processes of the debuggee that aren't already
-        # being debugged.
+        # being debugged. Use ancestry walk to handle intermediate launcher stubs
+        # (e.g. Windows venv python.exe) between the debuggee and its children.
+        session_pid = self.session.pid
         for conn in servers.connections():
-            if conn.server is None and conn.ppid == self.session.pid:
+            if conn.server is not None or not conn.can_attach:
+                continue
+            if conn.ppid == session_pid:
                 self.notify_of_subprocess(conn)
+            elif conn.ppid is not None:
+                # Check if the conn's ppid is a descendant of session_pid via
+                # intermediate stubs (not is_first_server=True since these are
+                # already-connected extra servers).
+                if (
+                    servers._find_parent_session(conn.ppid, is_first_server=False)
+                    is self.session
+                ):
+                    self.notify_of_subprocess(conn)
 
     @message_handler
     def evaluate_request(self, request):
-        propagated_request = self.server.channel.propagate(request)
-        if propagated_request is None:
-            raise request.cant_handle(
-                '"{0}" could not be propagated to the debug server', request.command
-            )
+        propagated_request = self.session.require_server().channel.propagate(request)
 
         def handle_response(response):
-            request.respond(response.body)
+            try:
+                request.respond(response.body)
+            except messaging.JsonIOError:
+                log.swallow_exception(
+                    "{0} disconnected before its evaluate response could be sent.",
+                    self,
+                    level="warning",
+                )
 
         propagated_request.on_response(handle_response)
 
@@ -651,33 +752,45 @@ class Client(components.Component):
     @message_handler
     def pause_request(self, request):
         request.arguments["threadId"] = "*"
-        return self.server.channel.delegate(request)
+        return self.session.require_server().channel.delegate(request)
 
     @message_handler
     def continue_request(self, request):
-        request.arguments["threadId"] = "*"
+        if self.client_id in ("visualstudio", "vsformac"):
+            request.arguments["threadId"] = "*"
+            request.arguments["singleThread"] = False
 
         try:
-            return self.server.channel.delegate(request)
+            return self.session.require_server().channel.delegate(request)
         except messaging.NoMoreMessages:
-            # pydevd can sometimes allow the debuggee to exit before the queued
-            # "continue" response gets sent. Thus, a failed "continue" response
-            # indicating that the server disconnected should be treated as success.
-            return {"allThreadsContinued": True}
+            # The debuggee can sometimes exit before the queued "continue"
+            # response gets sent. A failed "continue" response indicating that
+            # the server disconnected should be treated as success.
+            return {
+                "allThreadsContinued": not request.arguments.get("singleThread", False)
+            }
 
     @message_handler
     def debugpySystemInfo_request(self, request):
         result = {"debugpy": {"version": debugpy.__version__}}
         if self.server:
             try:
-                pydevd_info: messaging.MessageDict = self.server.channel.request("pydevdSystemInfo")
+                server_info = self.server.channel.request("debugpyServerInfo")
             except Exception:
                 # If the server has already disconnected, or couldn't handle it,
                 # report what we've got.
                 pass
             else:
-                result.update(pydevd_info)
+                result.update(server_info)
         return result
+
+    @message_handler
+    def cancel_request(self, request):
+        # Active cancellable waits (such as terminal launcher startup) observe
+        # incoming "cancel" requests from the parser thread and unblock before
+        # this handler runs. Per DAP, respond successfully even if the target
+        # request or progress already completed.
+        return {}
 
     @message_handler
     def terminate_request(self, request):
@@ -686,13 +799,8 @@ class Client(components.Component):
         self.restart_requested = False
 
         if self._forward_terminate_request:
-            # According to the spec, terminate should try to do a gracefull shutdown.
-            # We do this in the server by interrupting the main thread with a Ctrl+C.
-            # To force the kill a subsequent request would do a disconnect.
-            #
-            # We only do this if the onTerminate option is set though (the default
-            # is a hard-kill for the process and subprocesses).
-            return self.server.channel.delegate(request)
+            # The server interrupts once, then forcefully exits on a second request.
+            return self.session.require_server().channel.delegate(request)
 
         self.session.finalize('client requested "terminate"', terminate_debuggee=True)
         return {}
@@ -707,29 +815,45 @@ class Client(components.Component):
         if terminate_debuggee == ():
             terminate_debuggee = None
         self.session.finalize('client requested "disconnect"', terminate_debuggee)
-        request.respond({})
-
-        if self.using_stdio:
-            # There's no way for the client to reconnect to this adapter once it disconnects
-            # from this session, so close any remaining server connections.
-            servers.stop_serving()
-            log.info("{0} disconnected from stdio; closing remaining server connections.", self)
-            for conn in servers.connections():
-                try:
-                    conn.channel.close()
-                except Exception:
-                    log.swallow_exception()
-
-        # Close the client channel since we disconnected from the client.
         try:
-            self.channel.close()
-        except Exception:
-            log.swallow_exception(level="warning")
+            request.respond({})
+        except messaging.JsonIOError:
+            log.swallow_exception(
+                "{0} disconnected before its disconnect response could be sent.",
+                self,
+                level="warning",
+            )
+            return messaging.NO_RESPONSE
+        finally:
+            try:
+                if self.using_stdio:
+                    # A stdio client cannot reconnect, so retire every server connection.
+                    try:
+                        servers.stop_serving()
+                    finally:
+                        log.info(
+                            "{0} disconnected from stdio; closing remaining server connections.",
+                            self,
+                        )
+                        for conn in servers.connections():
+                            try:
+                                conn.channel.close()
+                            except Exception:
+                                log.swallow_exception()
+            finally:
+                try:
+                    self.channel.close()
+                except Exception:
+                    log.swallow_exception(level="warning")
 
+    @override
     def disconnect(self):
         super().disconnect()
 
     def report_sockets(self):
+        if self.session.is_finalizing or not self.is_connected:
+            return False
+
         socks = [
             {
                 "host": host,
@@ -740,68 +864,94 @@ class Client(components.Component):
             if listener is not None
             for (host, port) in [sockets.get_address(listener)]
         ]
-        self.channel.send_event(
-            "debugpySockets",
-            {
-                "sockets": socks
-            },
-        )
+        try:
+            self.channel.send_event("debugpySockets", {"sockets": socks})
+        except messaging.JsonIOError:
+            log.swallow_exception(
+                "{0} disconnected while reporting sockets.", self, level="warning"
+            )
+            return False
+        return True
 
-    def notify_of_subprocess(self, conn):
+    def notify_of_subprocess(self, conn, *, accepting=False):
+        """Return whether the offer was sent or deferred until configurationDone."""
         log.info("{1} is a subprocess of {0}.", self, conn)
         with self.session:
-            if self.start_request is None or conn in self.known_subprocesses:
-                return
-            if "processId" in self.start_request.arguments:
+            if self.session.is_finalizing or not self.is_connected:
+                return False
+            if (
+                self.start_request is not None
+                and "processId" in self.start_request.arguments
+            ):
                 log.warning(
                     "Not reporting subprocess for {0}, because the parent process "
                     'was attached to using "processId" rather than "port".',
                     self.session,
                 )
-                return
+                return False
+            if accepting:
+                conn.allow_attach()
+            if not conn.can_attach or conn.server is not None:
+                return False
+            if self.start_request is None or conn in self.known_subprocesses:
+                return True
 
             log.info("Notifying {0} about {1}.", self, conn)
             body = dict(self.start_request.arguments)
+            for key in (
+                "processId",
+                "listen",
+                "preLaunchTask",
+                "postDebugTask",
+                "request",
+                "restart",
+                "args",
+                "processName",
+                "pythonArgs",
+            ):
+                body.pop(key, None)
+
+            # Label the subprocess with its multiprocessing process name when
+            # meaningful, e.g. "Process-1 [1234]". See microsoft/debugpy#1377.
+            process_name = getattr(conn, "process_name", None)
+            if process_name and process_name != "MainProcess":
+                body["name"] = "{0} [{1}]".format(process_name, conn.pid)
+            else:
+                body["name"] = "Subprocess {0}".format(conn.pid)
+            body["subProcessId"] = conn.pid
+
+            host = body.pop("host", None)
+            port = body.pop("port", None)
+            if "connect" not in body:
+                body["connect"] = {}
+            if "host" not in body["connect"]:
+                body["connect"]["host"] = host or sockets.get_default_localhost()
+            if "port" not in body["connect"]:
+                if port is None:
+                    _, port = sockets.get_address(listener)
+                body["connect"]["port"] = port
+
+            # Keep the offer ordered before session termination without waiting
+            # for the IDE's response on the accept worker.
+            if self.capabilities["supportsStartDebuggingRequest"]:
+                self.channel.send_request(
+                    "startDebugging", {"request": "attach", "configuration": body}
+                )
+            else:
+                body["request"] = "attach"
+                self.channel.send_event("debugpyAttach", body)
             self.known_subprocesses.add(conn)
             self.session.notify_changed()
-
-        for key in "processId", "listen", "preLaunchTask", "postDebugTask", "request", "restart":
-            body.pop(key, None)
-
-        body["name"] = "Subprocess {0}".format(conn.pid)
-        body["subProcessId"] = conn.pid
-
-        for key in "args", "processName", "pythonArgs":
-            body.pop(key, None)
-
-        host = body.pop("host", None)
-        port = body.pop("port", None)
-        if "connect" not in body:
-            body["connect"] = {}
-        if "host" not in body["connect"]:
-            localhost = sockets.get_default_localhost()
-            body["connect"]["host"] = host or localhost
-        if "port" not in body["connect"]:
-            if port is None:
-                # A subprocess is only reported once the client is connected, so the
-                # client listener must be serving; fail fast rather than sending the
-                # child a null port it can't connect to.
-                assert listener is not None
-                _, port = sockets.get_address(listener)
-            body["connect"]["port"] = port
-
-        if self.capabilities["supportsStartDebuggingRequest"]:
-            self.channel.request("startDebugging", {
-                "request": "attach",
-                "configuration": body,
-            })
-        else:
-            body["request"] = "attach"
-            self.channel.send_event("debugpyAttach", body)
+            return True
 
 
 def serve(host, port):
     global listener
+    sockets.enforce_listen_policy(
+        "the debug adapter client listener",
+        host,
+        has_access_token=adapter.access_token is not None,
+    )
     listener = sockets.serve("Client", Client, host, port)
     sessions.report_sockets()
     return sockets.get_address(listener)

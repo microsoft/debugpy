@@ -1,0 +1,46 @@
+# Coverage floor for the pure server-domain modules.
+#
+# These four modules are plain, deterministic logic with no live-session
+# dependency, so the fast unit band (tests/tests/) exercises them directly and
+# is expected to keep them near-fully covered:
+#
+#   * filtering.py              - glob matcher + FilesFiltering rules
+#   * path_mapping.py           - local<->remote path translation
+#   * tracing/decisions.py      - stop/step decision policy
+#   * tracing/frame_classification.py - stdlib/site-packages/internal predicates
+#
+# The gate measures ONLY these modules and enforces `fail_under` so their
+# coverage can't quietly regress to integration-only. It is intentionally NOT
+# extended to the integration-heavy server modules whose remaining branches need
+# a real interpreter/DAP session and are covered by the live suites instead:
+#   * tracing/breakpoints.py    - Breakpoint registries (live in test_breakpoints)
+#   * tracing/stepping.py       - get_step_in_targets bytecode walk (test_step)
+#   * inspect/children.py, inspect/repr.py - DAP variable plumbing (test_evaluate)
+# Their pure predicates (Condition/LogMessage, Step*.is_complete, formatted_repr)
+# are still unit-tested; only their session-bound code is excluded from the gate.
+#
+# Run via the `domaincov` tox env:  tox -e domaincov
+# The broader, integration-oriented coverage run uses .coveragerc instead.
+
+[run]
+branch = True
+parallel = True
+source =
+    debugpy.server.filtering
+    debugpy.server.path_mapping
+    debugpy.server.tracing.decisions
+    debugpy.server.tracing.frame_classification
+data_file = coverage/.coverage.domain
+
+[report]
+# Floor for the pure domain modules (achieved ~92% from the unit band).
+# Raise this as coverage improves; never lower it to make a failing run pass --
+# add tests instead.
+fail_under = 90
+show_missing = True
+skip_covered = False
+exclude_also =
+    def __repr__
+    raise NotImplementedError
+    if TYPE_CHECKING:
+    if __name__ == .__main__.:

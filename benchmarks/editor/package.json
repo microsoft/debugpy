@@ -1,0 +1,21 @@
+{
+  "name": "debugpy-editor-benchmark",
+  "displayName": "debugpy editor benchmark",
+  "publisher": "debugpy-benchmarks",
+  "version": "0.0.1",
+  "private": true,
+  "engines": { "vscode": "^1.106.0" },
+  "main": "./extension.cjs",
+  "activationEvents": ["onDebug"],
+  "contributes": {
+    "debuggers": [{
+      "type": "benchmark-python",
+      "label": "Benchmark Python",
+      "configurationAttributes": { "launch": { "required": ["program"] } }
+    }]
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "2.5.2",
+    "playwright": "1.56.1"
+  }
+}

@@ -54,14 +54,12 @@ for _, submodule, _ in tests_submodules:
 from debugpy.common import json, log
 import debugpy.server  # noqa
 
-# Clean up environment variables that were automatically set when importing pydevd -
-# we don't need them in the test runner process (since pydevd is not tracing it),
-# and some tests must be able to spawn debuggee with them unset.
+# Clean up environment variables that were automatically set when importing the
+# debug server - we don't need them in the test runner process (since it is not
+# being traced), and some tests must be able to spawn debuggees with them unset.
 for name in (
     "DEBUGPY_LOG_DIR",
-    "PYDEVD_DEBUG",
-    "PYDEVD_DEBUG_FILE",
-    "PYDEVD_USE_FRAME_EVAL",
+    "DEBUGPY_UNBLOCK_THREADS_TIMEOUT",
 ):
     os.environ.pop(name, None)
 

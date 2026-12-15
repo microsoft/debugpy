@@ -11,6 +11,8 @@ https://microsoft.github.io/debug-adapter-protocol/
 # enumerated below.
 __all__ = [  # noqa
     "__version__",
+    "VariableFormat",
+    "VariableRegistration",
     "breakpoint",
     "configure",
     "connect",
@@ -19,6 +21,8 @@ __all__ = [  # noqa
     "is_client_connected",
     "listen",
     "log_to",
+    "register_variable_formatter",
+    "register_variable_inspector",
     "trace_this_thread",
     "trigger_exception_handler",
     "wait_for_client",
@@ -26,10 +30,8 @@ __all__ = [  # noqa
 
 import sys
 
-assert sys.version_info >= (3, 7), (
-    "Python 3.6 and below is not supported by this version of debugpy; "
-    "use debugpy 1.5.1 or earlier."
-)
+if sys.version_info < (3, 10):
+    raise RuntimeError("debugpy requires Python 3.10 or later")
 
 
 # Actual definitions are in a separate file to work around parsing issues causing

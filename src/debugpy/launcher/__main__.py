@@ -14,11 +14,17 @@ import sys
 
 def main():
     from debugpy import launcher
-    from debugpy.common import log, sockets
+    from debugpy.common import log
     from debugpy.launcher import debuggee
 
     log.to_file(prefix="debugpy.launcher")
-    log.describe_environment("debugpy.launcher startup environment:")
+    # Omit package enumeration so launcher startup avoids importlib.metadata
+    # disk scans while still finishing startup logging before adapter messages
+    # begin arriving on the background channel thread.
+    log.describe_environment(
+        "debugpy.launcher startup environment:",
+        package_description="",
+    )
 
     if sys.platform == "win32":
         # For windows, disable exceptions on Ctrl+C - we want to allow the debuggee
@@ -38,10 +44,9 @@ def main():
     # The first argument specifies the host/port on which the adapter is waiting
     # for launcher to connect. It's either host:port, or just port.
     adapter = launcher_argv[0]
-    host, sep, port = adapter.rpartition(":")
-    host.strip("[]")
+    host, sep, port = adapter.partition(":")
     if not sep:
-        host = sockets.get_default_localhost()
+        host = "127.0.0.1"
         port = adapter
     port = int(port)
 

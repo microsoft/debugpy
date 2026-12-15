@@ -1,0 +1,189 @@
+name: Performance comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Quick smoke, core benchmarks, or deep debugging scenarios
+        type: choice
+        options: [quick, core, deep]
+        default: quick
+      python-version:
+        description: Python version for headless benchmarks
+        type: choice
+        # Keep the version choices in sync with Full Tests.
+        options: [all, "3.10", "3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
+        default: "3.15"
+      platform:
+        description: Platform (OS/architecture) for headless benchmarks
+        type: choice
+        options: [all, ubuntu, macos, windows-x64, windows-arm64]
+        default: all
+      check:
+        description: Enforce qualified microbenchmark checks (core or deep only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Plan targets from Full Tests
+        id: matrix
+        env:
+          SUITE: ${{ inputs.suite }}
+          PYTHON_VERSION: ${{ inputs.python-version }}
+          TARGET_PLATFORM: ${{ inputs.platform }}
+          CHECK: ${{ inputs.check }}
+        run: |
+          case "$SUITE" in
+            quick|core|deep) ;;
+            *) echo "::error::Select quick, core, or deep."; exit 1 ;;
+          esac
+          if [[ "$SUITE" == quick && "$CHECK" == true ]]; then
+            echo "::error::Select core or deep to enforce timing checks."
+            exit 1
+          fi
+          python -m pip install --only-binary=:all: PyYAML==6.0.3
+          python -m benchmarks.ci plan --python-version "$PYTHON_VERSION" --platform "$TARGET_PLATFORM"
+
+  compare:
+    name: "${{ matrix.runner }} / Python ${{ matrix.python }}"
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      BENCHMARK_SUITE: ${{ inputs.suite }}
+      CHECK_PERFORMANCE: ${{ inputs.check }}
+      TARGET_RUNNER: ${{ matrix.runner }}
+      TARGET_PYTHON: ${{ matrix.python }}
+      TARGET_ID: ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.runner == 'windows-11-arm' && 'arm64' || '' }}
+          allow-prereleases: true
+
+      - name: Install deep fixture dependencies
+        if: runner.os != 'Windows' && inputs.suite == 'deep'
+        run: python -m pip install -r benchmarks/requirements-deep.txt
+
+      - name: Install harness test dependencies
+        if: inputs.suite == 'quick'
+        run: python -m pip install -r benchmarks/requirements-deep.txt pytest-timeout==2.4.0
+
+      - name: Compare isolated wheels (Linux and macOS)
+        if: runner.os != 'Windows'
+        shell: pwsh
+        run: |
+          $check = @()
+          if ($env:CHECK_PERFORMANCE -eq "true") { $check = @("--check") }
+          python -m benchmarks.ci run "$env:BENCHMARK_SUITE" --runner "$env:TARGET_RUNNER" --python-version "$env:TARGET_PYTHON" --id "$env:TARGET_ID" --output (Join-Path $env:RUNNER_TEMP benchmark-report) @check
+
+      - name: Compare isolated wheels (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd # zizmor: ignore[misfeature]
+        env:
+          MSVC_ARCH: ${{ matrix.runner == 'windows-11-arm' && 'arm64' || 'x64' }}
+        run: |
+          set "VCVARSALL=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+          if exist "%ProgramFiles%\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" set "VCVARSALL=%ProgramFiles%\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+          call "%VCVARSALL%" %MSVC_ARCH% || exit /b 1
+          if "%BENCHMARK_SUITE%"=="deep" (
+            python -m pip install -r benchmarks\requirements-deep.txt || exit /b 1
+          )
+          set "PERF_CHECK="
+          if "%CHECK_PERFORMANCE%"=="true" set "PERF_CHECK=--check"
+          python -m benchmarks.ci run "%BENCHMARK_SUITE%" --runner "%TARGET_RUNNER%" --python-version "%TARGET_PYTHON%" --id "%TARGET_ID%" --output "%RUNNER_TEMP%\benchmark-report" %PERF_CHECK%
+
+      - name: Retain raw reports and DAP transcripts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-${{ matrix.id }}
+          path: ${{ runner.temp }}/benchmark-report
+          if-no-files-found: warn
+
+  editor:
+    name: VS Code rendering (Ubuntu)
+    needs: plan
+    if: inputs.suite == 'deep'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BENCHMARK_SUITE: ${{ inputs.suite }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Restore pinned renderer driver
+        run: npm ci --prefix benchmarks/editor --ignore-scripts --no-audit --no-fund
+      - name: Measure rendered call stack in VS Code
+        run: |
+          xvfb-run -a python -m benchmarks.ci run "$BENCHMARK_SUITE" --editor-only \
+            --runner ubuntu-latest --python-version 3.12 --id vscode-ubuntu-latest \
+            --output "$RUNNER_TEMP/editor-report"
+      - name: Retain editor evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-vscode-ubuntu-latest
+          path: ${{ runner.temp }}/editor-report
+          if-no-files-found: warn
+
+  summary:
+    if: always() && needs.plan.result == 'success'
+    needs: [plan, compare, editor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: performance-*
+          path: ${{ runner.temp }}/benchmark-results
+      - name: Report all planned targets
+        if: always()
+        env:
+          PLANNED_MATRIX: ${{ needs.plan.outputs.matrix }}
+          SUITE: ${{ inputs.suite }}
+          CHECK: ${{ inputs.check }}
+        run: |
+          options=()
+          if [[ "$SUITE" == deep ]]; then options+=(--editor); fi
+          if [[ "$CHECK" == true ]]; then options+=(--check); fi
+          python -m benchmarks.ci summary --matrix "$PLANNED_MATRIX" \
+            --reports "$RUNNER_TEMP/benchmark-results" --output "$GITHUB_STEP_SUMMARY" "${options[@]}"

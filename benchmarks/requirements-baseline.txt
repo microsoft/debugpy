@@ -1,0 +1,2 @@
+# Exact released baseline; install into a separate --target directory.
+debugpy==1.8.22

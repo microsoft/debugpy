@@ -52,12 +52,12 @@ If there is no configuration phase, the runner returns directly::
 
 import contextlib
 import os
-import pytest
 import sys
+import time
 
 import debugpy
 from debugpy.common import json, log
-from tests import net, timeline
+from tests import timeline
 from tests.debug import session
 from tests.patterns import some
 
@@ -140,7 +140,7 @@ def launch(session, target, console=None, cwd=None):
     env = (
         session.spawn_adapter.env
         if config["console"] == "internalConsole"
-        else config.env
+        else session.spawn_debuggee.env
     )
     target.cli(env)
 
@@ -160,14 +160,59 @@ def _attach_common_config(session, target, cwd):
     return config
 
 
+def _configure_args(config):
+    args = []
+    for name, value in (config or {}).items():
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value)
+        args += ["--configure-" + name, str(value)]
+    return args
+
+
+def attach_pid_available():
+    """Whether attach-by-PID can run reliably on this platform."""
+    if sys.platform.startswith("linux"):
+        return True
+    if sys.platform == "darwin":
+        # Native LLDB injection requires privileges/entitlements unavailable on
+        # hosted runners. sys.remote_exec is reliable on Python 3.14+.
+        return hasattr(sys, "remote_exec")
+    if sys.platform == "win32":
+        if (
+            hasattr(sys, "remote_exec")
+            and os.environ.get("DEBUGPY_USE_INJECTION", "").strip() != "1"
+        ):
+            return True
+
+        from debugpy.server.injection.windows import _get_attach_dll, is_python_64bit
+
+        try:
+            _get_attach_dll(is_python_64bit())
+        except RuntimeError:
+            return False
+        return True
+    return False
+
+
 @_runner
 @contextlib.contextmanager
 def attach_pid(session, target, cwd=None, wait=True):
-    if wait and not sys.platform.startswith("linux"):
-        pytest.skip("https://github.com/microsoft/ptvsd/issues/1926")
+    # Note: Previously skipped on non-Linux due to pydevd injection flakiness
+    # (https://github.com/microsoft/ptvsd/issues/1926). Now using sys.remote_exec
+    # on Python 3.14+ which should be more reliable.
+
+    if not attach_pid_available():
+        import pytest
+
+        pytest.skip(
+            "attach-to-pid requires Linux (gdb), macOS with Python 3.14+ "
+            "(sys.remote_exec), or Windows with sys.remote_exec or compiled DLLs"
+        )
 
     log.info("Attaching {0} to {1} by PID.", session, target)
+    session.exit_code_unavailable = "PID injection does not own the Python entry point."
 
+    release = None
     config = session.config
     try:
         config["processId"] = int(target)
@@ -178,18 +223,22 @@ def attach_pid(session, target, cwd=None, wait=True):
         _attach_common_config(session, target, cwd)
         args = target.cli(session.spawn_debuggee.env)
 
+        ready = session.tmpdir / "attach_pid_ready"
         if wait:
-            debuggee_setup = """
+            release = session.tmpdir / "attach_pid_release"
+            debuggee_setup = f"""
+import os
 import sys
 import threading
 import time
 
+with open({ready.strpath!r}, "w"):
+    pass
+
 while "debugpy" not in sys.modules:
     time.sleep(0.1)
 
-from debuggee import scratchpad
-
-while "_attach_pid" not in scratchpad:
+while not os.path.isfile({release.strpath!r}):
     time.sleep(0.1)
     """
         else:
@@ -197,23 +246,49 @@ while "_attach_pid" not in scratchpad:
 
         session.spawn_debuggee(args, cwd=cwd, setup=debuggee_setup)
         config["processId"] = session.debuggee.pid
+        if wait:
+            # Main-thread remote execution must not interrupt the debuggee's imports.
+            deadline = time.monotonic() + 20
+            while not ready.check(file=True):
+                exit_code = session.debuggee.poll()
+                if exit_code is not None:
+                    raise RuntimeError(
+                        f"Debuggee PID {session.debuggee.pid} exited with code "
+                        f"{exit_code} before reaching debuggee.setup()"
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"Timed out waiting for debuggee PID {session.debuggee.pid} "
+                        f"to reach debuggee.setup(): {ready}"
+                    )
+                time.sleep(min(0.1, remaining))
 
     session.spawn_adapter()
     session.expect_server_socket()
     with session.request_attach():
         yield
 
-    if wait:
+    if release is not None:
+        # Final release cannot require a DAP response from an exiting debuggee.
+        release.ensure(file=True)
+    elif wait:
         session.scratchpad["_attach_pid"] = True
 
 
 @_runner
-def attach_connect(session, target, method, cwd=None, wait=True, log_dir=None):
+def attach_connect(
+    session, target, method, cwd=None, wait=True, log_dir=None, startup_config=None
+):
     log.info(
         "Attaching {0} to {1} by socket using {2}.", session, target, method.upper()
     )
 
     assert method in ("api", "cli")
+    if method == "api":
+        session.exit_code_unavailable = (
+            "API attach does not own the Python entry point."
+        )
 
     config = _attach_common_config(session, target, cwd)
     config["connect"] = {}
@@ -232,10 +307,12 @@ def attach_connect(session, target, method, cwd=None, wait=True, log_dir=None):
             args += ["--log-to", log_dir]
         if "subProcess" in config:
             args += ["--configure-subProcess", str(config["subProcess"])]
+        args += _configure_args(startup_config)
         debuggee_setup = None
     elif method == "api":
         args = []
-        api_config = {k: v for k, v in config.items() if k in {"subProcess"}}
+        api_config = {k: v for k, v in config.items() if k in {"subProcess", "breakOnSystemExitZero", "django"}}
+        api_config.update(startup_config or {})
         debuggee_setup = """
 import debugpy
 if {log_dir!r}:
@@ -266,52 +343,76 @@ if {wait!r}:
     session.expect_server_socket()
 
     session.spawn_debuggee(args, cwd=cwd, setup=debuggee_setup)
-    session.wait_for_adapter_socket()
+    host, port = session.wait_for_adapter_socket()
+    config["connect"] = {"host": host, "port": port}
     session.connect_to_adapter((host, port))
     return session.request_attach()
 
 
 attach_connect.host = "127.0.0.1"
-attach_connect.port = net.get_test_server_port()
+attach_connect.port = 0
 
 
 @_runner
-def attach_listen(session, target, method, cwd=None, log_dir=None):
+def attach_listen(
+    session, target, method, cwd=None, log_dir=None, startup_config=None
+):
     log.info(
         "Attaching {0} to {1} by socket using {2}.", session, target, method.upper()
     )
 
     assert method in ("api", "cli")
+    if method == "api":
+        session.exit_code_unavailable = (
+            "API attach does not own the Python entry point."
+        )
 
     config = _attach_common_config(session, target, cwd)
     config["listen"] = {}
     config["listen"]["host"] = host = attach_listen.host
-    config["listen"]["port"] = port = attach_listen.port
+    config["listen"]["port"] = 0
+    target_args = target.cli(session.spawn_debuggee.env)
 
     if method == "cli":
-        args = [
-            os.path.dirname(debugpy.__file__),
-            "--connect",
-            f"{host}:{port}",
-        ]
-        if log_dir is not None:
-            args += ["--log-to", log_dir]
-        if "subProcess" in config:
-            args += ["--configure-subProcess", str(config["subProcess"])]
-        debuggee_setup = None
+        configure_subprocess = (
+            str(config["subProcess"]) if "subProcess" in config else None
+        )
+
+        def make_debuggee_command(actual_host, actual_port):
+            args = [
+                os.path.dirname(debugpy.__file__),
+                "--connect",
+                f"{actual_host}:{actual_port}",
+                "--wait-for-client",
+            ]
+            if log_dir is not None:
+                args += ["--log-to", log_dir]
+            if configure_subprocess is not None:
+                args += ["--configure-subProcess", configure_subprocess]
+            args += _configure_args(startup_config)
+            return args + target_args, None
+
     elif method == "api":
-        args = []
-        api_config = {k: v for k, v in config.items() if k in {"subProcess"}}
-        debuggee_setup = f"""
+        api_config = {
+            k: v
+            for k, v in config.items()
+            if k in {"subProcess", "breakOnSystemExitZero", "django"}
+        }
+        api_config.update(startup_config or {})
+
+        def make_debuggee_command(actual_host, actual_port):
+            debuggee_setup = f"""
 import debugpy
 if {log_dir!r}:
     debugpy.log_to({log_dir!r})
 debugpy.configure({api_config!r})
-debugpy.connect({(host, port)!r})
+debugpy.connect({(actual_host, actual_port)!r})
+debugpy.wait_for_client()
 """
+            return target_args, debuggee_setup
+
     else:
         raise ValueError
-    args += target.cli(session.spawn_debuggee.env)
 
     try:
         del config["subProcess"]
@@ -319,7 +420,11 @@ debugpy.connect({(host, port)!r})
         pass
 
     def spawn_debuggee(occ):
-        assert occ.body == some.dict.containing({"host": host, "port": port})
+        assert occ.body == some.dict.containing({"host": host, "port": some.int})
+        actual_host = occ.body["host"]
+        actual_port = occ.body["port"]
+        assert actual_port > 0
+        args, debuggee_setup = make_debuggee_command(actual_host, actual_port)
         session.spawn_debuggee(args, cwd=cwd, setup=debuggee_setup)
 
     session.timeline.when(timeline.Event("debugpyWaitingForServer"), spawn_debuggee)
@@ -328,7 +433,6 @@ debugpy.connect({(host, port)!r})
 
 
 attach_listen.host = "127.0.0.1"
-attach_listen.port = net.get_test_server_port()
 
 all_launch_terminal = [
     launch.with_options(console="integratedTerminal"),
@@ -346,3 +450,10 @@ all_attach_socket = all_attach_listen + all_attach_connect
 all_attach = all_attach_socket + [attach_pid]
 
 all = all_launch + all_attach
+
+
+def with_tracing_backends(runs):
+    """Cover startup modes on the default backend and launch on the alternate."""
+    if hasattr(sys, "monitoring"):
+        return [(run, "monitoring") for run in runs] + [(launch, "settrace")]
+    return [(run, "settrace") for run in runs]

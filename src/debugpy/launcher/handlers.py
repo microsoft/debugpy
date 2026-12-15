@@ -8,10 +8,16 @@ import sys
 import debugpy
 from debugpy import launcher
 from debugpy.common import json
+from debugpy.common.configuration import validate_integration_options
 from debugpy.launcher import debuggee
 
 
 def launch_request(request):
+    try:
+        validate_integration_options(request.arguments)
+    except ValueError as exc:
+        raise request.isnt_valid("{0}", str(exc))
+
     debug_options = set(request("debugOptions", json.array(str)))
 
     # Handling of properties that can also be specified as legacy "debugOptions" flags.
@@ -53,14 +59,6 @@ def launch_request(request):
         if not request("subProcess", True):
             cmdline += ["--configure-subProcess", "False"]
 
-        qt_mode = request(
-            "qt",
-            json.enum(
-                "none", "auto", "pyside", "pyside2", "pyqt4", "pyqt5", optional=True
-            ),
-        )
-        cmdline += ["--configure-qt", qt_mode]
-
         adapter_access_token = request("adapterAccessToken", str, optional=True)
         if adapter_access_token != ():
             cmdline += ["--adapter-access-token", adapter_access_token]
@@ -96,13 +94,10 @@ def launch_request(request):
         env_changes = new_env_changes
     if "DEBUGPY_TEST" in env:
         # If we're running as part of a debugpy test, make sure that codecov is not
-        # applied to the debuggee, since it will conflict with pydevd.
+        # applied to the debuggee, since it will conflict with the debugger.
         env.pop("COV_CORE_SOURCE", None)
     env.update(env_changes)
     env = {k: v for k, v in env.items() if v is not None}
-
-    if request("gevent", False):
-        env["GEVENT_SUPPORT"] = "True"
 
     console = request(
         "console",
@@ -137,7 +132,14 @@ def launch_request(request):
             )
         debuggee.wait_on_exit_predicates.append(lambda code: code != 0)
 
-    debuggee.spawn(process_name, cmdline, env, redirect_output)
+    debuggee.spawn(
+        process_name,
+        cmdline,
+        env,
+        redirect_output,
+        clear_external_console=sys.platform == "win32"
+        and console == "externalTerminal",
+    )
     return {}
 
 

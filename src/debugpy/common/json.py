@@ -5,10 +5,87 @@
 """Improved JSON serialization.
 """
 
+from __future__ import annotations
+
+import ast
 import builtins
 import json
+import numbers
 import operator
-from typing import Any, Callable, Literal, Tuple, Union
+from typing import Any, Callable
+
+from debugpy.common.typing import override
+
+
+def _parse_encoder_kwargs(format_spec):
+    """Parse a JsonObject format spec into keyword arguments for an encoder.
+
+    ``format_spec`` looks like ``"indent=4,sort_keys=True"``. Each value is
+    parsed with :func:`ast.literal_eval`, so only literals (ints, strings,
+    booleans, ``None``, tuples, etc.) are accepted - never arbitrary
+    expressions or names. This replaces an earlier ``eval()`` of the spec,
+    which could execute attacker-influenced format strings.
+    """
+    kwargs = {}
+    for key, value in _split_top_level(format_spec):
+        try:
+            kwargs[key] = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            raise ValueError(
+                f"Invalid JSON format spec {format_spec!r}: "
+                f"{key}={value!r} is not a literal"
+            )
+    return kwargs
+
+
+def _split_top_level(format_spec):
+    """Yield ``(key, value)`` pairs from a comma-separated ``key=value`` spec.
+
+    Commas and equals signs nested inside brackets, parentheses, braces, or
+    string literals are ignored, so values such as ``separators=(',', ': ')``
+    are kept intact.
+    """
+    depth = 0
+    quote = None
+    key = None
+    token_start = 0
+    spec = format_spec.strip()
+
+    def emit(key, value):
+        value = value.strip()
+        if key is None:
+            key = value
+            value = ""
+        if not key:
+            raise ValueError(f"Invalid JSON format spec {format_spec!r}")
+        return key.strip(), value
+
+    i = 0
+    while i < len(spec):
+        ch = spec[i]
+        if quote is not None:
+            if ch == quote and spec[i - 1] != "\\":
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0:
+            if ch == "=" and key is None:
+                key = spec[token_start:i]
+                token_start = i + 1
+            elif ch == ",":
+                k, v = emit(key, spec[token_start:i])
+                yield k, v
+                key = None
+                token_start = i + 1
+        i += 1
+
+    if token_start < len(spec) or key is not None:
+        k, v = emit(key, spec[token_start:])
+        yield k, v
 
 
 JsonDecoder = json.JSONDecoder
@@ -21,6 +98,7 @@ class JsonEncoder(json.JSONEncoder):
     result is serialized instead of the object itself.
     """
 
+    @override
     def default(self, o):
         try:
             get_state = o.__getstate__
@@ -66,16 +144,12 @@ class JsonObject(object):
             format("{0} {0:indent=4,sort_keys=True}", json.repr(x))
         """
         if format_spec:
-            # At this point, format_spec is a string that looks something like
-            # "indent=4,sort_keys=True". What we want is to build a function call
-            # from that which looks like:
-            #
-            #   json_encoder_factory(indent=4,sort_keys=True)
-            #
-            # which we can then eval() to create our encoder instance.
-            make_encoder = "json_encoder_factory(" + format_spec + ")"
-            encoder = eval(
-                make_encoder, {"json_encoder_factory": self.json_encoder_factory}
+            # format_spec is a string like "indent=4,sort_keys=True". Parse it
+            # into keyword arguments for json_encoder_factory. Values are parsed
+            # as literals only (never eval'd), so a format spec can't be used to
+            # execute arbitrary code.
+            encoder = self.json_encoder_factory(
+                **_parse_encoder_kwargs(format_spec)
             )
         else:
             encoder = self.json_encoder
@@ -93,13 +167,10 @@ class JsonObject(object):
 # some substitutions - e.g. replacing () with some default value.
 
 
-def _converter(value: str, classinfo) -> Union[int, float, None]:
+def _converter(value, classinfo):
     """Convert value (str) to number, otherwise return None if is not possible"""
-    # Only int/float are accepted here (DAP number payloads are int or float);
-    # this deliberately narrows from numbers.Number and does not handle
-    # Decimal/complex/Fraction, which never appear in DAP messages.
     for one_info in classinfo:
-        if issubclass(one_info, int) or issubclass(one_info, float):
+        if issubclass(one_info, numbers.Number):
             try:
                 return one_info(value)
             except ValueError:
@@ -174,7 +245,11 @@ def enum(*values, **kwargs):
     return validate
 
 
-def array(validate_item: Union[Callable[..., Any], Literal[False]]=False, vectorize=False, size=None):
+def array(
+    validate_item: type | tuple[type, ...] | Callable[[Any], Any] | bool = False,
+    vectorize: bool = False,
+    size: int | tuple[int, ...] | set[int] | None = None,
+) -> Callable[[Any], list]:
     """Returns a validator for a JSON array.
 
     If the property is missing, it is treated as if it were []. Otherwise, it must
@@ -216,11 +291,11 @@ def array(validate_item: Union[Callable[..., Any], Literal[False]]=False, vector
         )
     elif isinstance(size, tuple):
         assert 1 <= len(size) <= 2
-        sizes = tuple(operator.index(n) for n in size)
-        min_len, max_len = (sizes + (None,))[0:2]
+        size = tuple(operator.index(n) for n in size)
+        min_len, max_len = (size + (None,))[0:2]
         validate_size = lambda value: (
             "must have at least {0} elements".format(min_len)
-            if min_len is None or len(value) < min_len
+            if len(value) < min_len
             else "must have at most {0} elements".format(max_len)
             if max_len is not None and len(value) < max_len
             else True
@@ -253,7 +328,9 @@ def array(validate_item: Union[Callable[..., Any], Literal[False]]=False, vector
     return validate
 
 
-def object(validate_value: Union[Callable[..., Any], Tuple, Literal[False]]=False):
+def object(
+    validate_value: type | tuple[type, ...] | Callable[[Any], Any] | bool = False,
+) -> Callable[[Any], dict]:
     """Returns a validator for a JSON object.
 
     If the property is missing, it is treated as if it were {}. Otherwise, it must

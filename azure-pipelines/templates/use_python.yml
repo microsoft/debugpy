@@ -1,7 +1,7 @@
 steps:
   - task: UsePythonVersion@0
     inputs:
-      versionSpec: $(python.version)
-      architecture: $(architecture)
+      versionSpec: "$(python.version)"
+      architecture: "$(architecture)"
       allowUnstable: true
-    displayName: Use Python $(python.version) $(architecture)
+    displayName: "Use Python $(python.version) $(architecture)"

@@ -1,0 +1,9 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License. See LICENSE in the project root.
+
+from collections.abc import Callable
+from types import CodeType
+
+def snapshot_codes() -> list[CodeType]: ...
+def snapshot_codes_by_filename() -> dict[str, list[CodeType]]: ...
+def set_code_watcher(callback: Callable[[CodeType], object] | None) -> bool: ...

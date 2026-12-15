@@ -5,13 +5,18 @@
 import collections
 import ctypes
 import itertools
+from json import JSONDecodeError
 import os
 import psutil
 import py
+import signal
+import site
 import subprocess
 import sys
+import sysconfig
 import time
 
+import debugpy
 import debugpy.adapter
 from debugpy.common import json, log, messaging, sockets, util
 import tests
@@ -21,9 +26,93 @@ from tests.patterns import some
 
 DEBUGGEE_PYTHONPATH = tests.root / "DEBUGGEE_PYTHONPATH"
 
+
+def _debugpy_source_pythonpath():
+    """Return debugpy's parent directory when loaded outside site-packages.
+
+    Test debuggees import ``debuggee.backchannel`` (from ``DEBUGGEE_PYTHONPATH``),
+    which imports ``debugpy.common``. In source-only runs without an installed
+    package, ``noDebug`` launches and custom-``cwd`` child processes need an
+    absolute path to the source tree on ``PYTHONPATH``. Never returns a
+    ``site-packages``, ``dist-packages``, or stdlib directory.
+    """
+    package_file = getattr(debugpy, "__file__", None)
+    if not package_file:
+        return None
+
+    root = os.path.abspath(os.path.dirname(os.path.dirname(package_file)))
+    if os.path.basename(root).lower() in ("site-packages", "dist-packages"):
+        return None
+
+    excluded = set()
+    try:
+        excluded.update(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site:
+            excluded.add(user_site)
+    except Exception:
+        pass
+    for key in ("purelib", "platlib", "stdlib", "platstdlib"):
+        path = sysconfig.get_path(key)
+        if path:
+            excluded.add(path)
+
+    resolved_root = os.path.normcase(os.path.realpath(root))
+    resolved_excluded = {
+        os.path.normcase(os.path.realpath(path)) for path in excluded if path
+    }
+    if resolved_root in resolved_excluded:
+        return None
+    return root
+
+
+def _append_pythonpath_entry(python_path, entry):
+    """Append ``entry`` to a PATH-style string unless already present as an
+    absolute path.
+    """
+    if not entry:
+        return python_path
+    if not python_path:
+        return entry
+    resolved_entry = os.path.normcase(os.path.realpath(entry))
+    for part in python_path.split(os.path.pathsep):
+        if (
+            part
+            and os.path.isabs(part)
+            and os.path.normcase(os.path.realpath(part)) == resolved_entry
+        ):
+            return python_path
+    sep = "" if python_path.endswith(os.path.pathsep) else os.path.pathsep
+    return python_path + sep + entry
+
+
+def _find_pythonpath_key(env):
+    if sys.platform == "win32":
+        matches = [key for key in env if key.upper() == "PYTHONPATH"]
+        return matches[0] if len(matches) == 1 else None
+    return "PYTHONPATH" if "PYTHONPATH" in env else None
+
+
 StopInfo = collections.namedtuple(
     "StopInfo", ["body", "frames", "thread_id", "frame_id"]
 )
+
+
+# CPython 3.10 on Windows can intermittently fault with 0xC0000005 during late
+# native process teardown (python/cpython#105400). Remove after Python 3.10
+# support ends in debugpy 2.
+_WIN_PY310_TEARDOWN_ACCESS_VIOLATION = -1073741819
+
+
+def normalize_exit_code(returncode: int) -> int:
+    """Normalize a native process status for comparison with DAP exit codes."""
+    if sys.platform == "win32":
+        # psutil can expose either sign; DAP uses a signed int32.
+        return ctypes.c_int32(returncode).value
+    return returncode & 0xFF if returncode < 0 else returncode
 
 
 class Session(object):
@@ -72,6 +161,9 @@ class Session(object):
     Automatically set to tmpdir for the current test by pytest_fixtures.test_wrapper().
     """
 
+    CHANNEL_SHUTDOWN_TIMEOUT = 30
+    CHANNEL_CLOSE_TIMEOUT = 5
+
     @classmethod
     def reset_counter(cls):
         cls._counter = itertools.count(1)
@@ -98,10 +190,15 @@ class Session(object):
         }
 
         self.debuggee = None
-        """psutil.Popen instance for the debuggee process."""
+        """The harness-owned process: debuggee for attach, launcher for terminal launch."""
+
+        self.debuggee_is_launcher = False
+        """Whether debuggee is the runInTerminal launcher supervisor."""
 
         self.adapter = None
         """psutil.Popen instance for the adapter process."""
+
+        self._adapter_tracker = None
 
         self.expected_adapter_sockets = {
             "client": {"host": some.str, "port": some.int, "internal": False},
@@ -165,6 +262,16 @@ class Session(object):
         )
         """The debug configuration for this session."""
 
+        self.exit_code_unavailable = (
+            "Subprocess bootstrap does not own the Python entry point."
+            if self.is_subprocess
+            else None
+        )
+        """An explicit reason why this session cannot report an exit code.
+
+        None requires exactly one "exited" event before "terminated".
+        """
+
         self.before_connect = lambda address: None
         """Invoked right before a socket connection to the adapter is established.
         """
@@ -191,6 +298,8 @@ class Session(object):
         self.ignore_unobserved.extend(
             [
                 timeline.Event("module"),
+                timeline.Event("capabilities"),
+                timeline.Event("loadedSource"),
                 timeline.Event("continued"),
                 timeline.Event("debugpyWaitingForServer"),
                 timeline.Event("debugpySockets"),
@@ -258,9 +367,18 @@ class Session(object):
             # Log the error, in case another one happens during shutdown.
             log.swallow_exception(exc_info=(exc_type, exc_val, exc_tb))
 
+        teardown_error = None
         if exc_type is None:
-            self.disconnect()
-            self.timeline.close()
+            try:
+                self.disconnect()
+                self.timeline.close()
+            except Exception as error:
+                # A failed drain must not prevent owned-process cleanup below.
+                teardown_error = error
+                log.swallow_exception(
+                    "{0} did not disconnect gracefully; forcing cleanup:",
+                    self.adapter_id,
+                )
         else:
             # If there was an exception, don't try to send any more messages to avoid
             # spamming log with irrelevant entries - just close the channel and kill
@@ -276,18 +394,40 @@ class Session(object):
                 log.info("Killing {0}.", self.debuggee_id)
                 try:
                     self.debuggee.kill()
-                except Exception:
+                    self.debuggee.wait(timeout=5)
+                except psutil.NoSuchProcess:
                     pass
-            self.disconnect(force=True)
+                except (psutil.AccessDenied, psutil.TimeoutExpired):
+                    log.swallow_exception("Error cleaning up {0}:", self.debuggee_id)
+                finally:
+                    if self.debuggee.poll() is not None:
+                        watchdog.unregister_spawn(self.debuggee.pid, self.debuggee_id)
+            try:
+                self.disconnect(force=True)
+            except Exception:
+                # Preserve the original test error, but continue process cleanup.
+                log.swallow_exception("Error closing {0} channel:", self.adapter_id)
 
-        if self.adapter_endpoints is not None and self.expected_exit_code is not None:
-            log.info("Waiting for {0} to close listener ports ...", self.adapter_id)
-            timeout_start = time.time()
-            while self.adapter_endpoints.check():
-                if time.time() - timeout_start > 10:
-                    log.warning("{0} listener ports did not close within 10 seconds", self.adapter_id)
-                    break
-                time.sleep(0.1)
+        if self._adapter_tracker is not None:
+            self._adapter_tracker.close(
+                kill=exc_type is not None or teardown_error is not None
+            )
+
+        if (
+            self._adapter_tracker is not None
+            and exc_type is None
+            and self.expected_exit_code is not None
+            and teardown_error is None
+        ):
+            try:
+                self._adapter_tracker.wait(timeout=30)
+            except (RuntimeError, psutil.Error) as error:
+                teardown_error = error
+                log.swallow_exception(
+                    "{0} did not exit gracefully; forcing cleanup:", self.adapter_id
+                )
+            finally:
+                self._adapter_tracker.close(kill=teardown_error is not None)
 
         if self.adapter is not None:
             log.info(
@@ -296,29 +436,68 @@ class Session(object):
                 self.adapter.pid,
             )
             try:
-                self.adapter.wait(timeout=10)
-            except Exception:
-                log.warning("{0} did not exit gracefully within 10 seconds, force-killing", self.adapter_id)
+                if teardown_error is not None:
+                    self.adapter.kill()
                 try:
+                    self.adapter.wait(
+                        timeout=(
+                            5
+                            if teardown_error is not None or exc_type is not None
+                            else 30
+                        )
+                    )
+                except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
+                    if teardown_error is None:
+                        teardown_error = RuntimeError(
+                            f"Timed out waiting for {self.adapter_id} to exit."
+                        )
+                    log.swallow_exception(
+                        "{0} did not exit gracefully; killing:", self.adapter_id
+                    )
                     self.adapter.kill()
                     self.adapter.wait(timeout=5)
-                except Exception as e:
-                    log.error("Failed to force-kill {0}: {1}", self.adapter_id, e)
-            
-            try:
-                watchdog.unregister_spawn(self.adapter.pid, self.adapter_id)
-            except Exception as e:
-                log.warning("Failed to unregister adapter spawn: {0}", e)
-            self.adapter = None
+            except Exception as error:
+                if teardown_error is None:
+                    teardown_error = error
+                log.swallow_exception("Error cleaning up {0}:", self.adapter_id)
+            finally:
+                # Keep an unreaped process registered for watchdog recovery.
+                if self.adapter.poll() is not None:
+                    watchdog.unregister_spawn(self.adapter.pid, self.adapter_id)
+                    self.adapter = None
+
+        if (
+            exc_type is None
+            and self.expected_exit_code is not None
+            and self.adapter_endpoints is not None
+            and self.adapter_endpoints.check()
+            and teardown_error is None
+        ):
+            teardown_error = RuntimeError(
+                "Endpoints file remains after adapter process exit."
+            )
 
         if self.backchannel is not None:
             self.backchannel.close()
             self.backchannel = None
 
         # Work around https://bugs.python.org/issue37380
-        for popen in self.debuggee, self.adapter:
+        # A detached debuggee may deliberately remain alive. An unreaped owned
+        # adapter, however, must retain its real status for watchdog recovery.
+        for popen in (self.debuggee,):
             if popen is not None and popen.returncode is None:
                 popen.returncode = -1
+
+        if teardown_error is not None and exc_type is None:
+            endpoints_exist = (
+                self.adapter_endpoints is not None and self.adapter_endpoints.check()
+            )
+            raise RuntimeError(
+                f"{self.adapter_id} teardown failed: {teardown_error}\n"
+                f"Endpoints file: {self.adapter_endpoints}\n"
+                f"Endpoints file exists: {endpoints_exist}\n"
+                f"Logs: {self.log_dir}"
+            ) from teardown_error
 
     @property
     def ignore_unobserved(self):
@@ -328,9 +507,9 @@ class Session(object):
     def is_subprocess(self):
         return "subProcessId" in self.config
 
-    def open_backchannel(self):
+    def open_backchannel(self, timeout=None):
         assert self.backchannel is None
-        self.backchannel = comms.BackChannel(self)
+        self.backchannel = comms.BackChannel(self, timeout=timeout)
         self.backchannel.listen()
         return self.backchannel
 
@@ -363,13 +542,16 @@ class Session(object):
         env["PYTHONWARNINGS"] = "error"
         env["DEBUGPY_TEST_SESSION_ID"] = str(self.id)
         env.prepend_to("PYTHONPATH", DEBUGGEE_PYTHONPATH.strpath)
+        env["PYTHONPATH"] = _append_pythonpath_entry(
+            env["PYTHONPATH"], _debugpy_source_pythonpath()
+        )
 
         if self._init_log_dir():
             env.update(
                 {
                     "DEBUGPY_LOG_DIR": self.log_dir.strpath,
                     "PYDEVD_DEBUG": "True",
-                    "PYDEVD_DEBUG_FILE": (self.log_dir / "pydevd.log").strpath,
+                    "PYDEVD_DEBUG_FILE": (self.log_dir / "debugpy.server.log").strpath,
                 }
             )
 
@@ -383,32 +565,23 @@ class Session(object):
         return env
 
     def _make_python_cmdline(self, exe, *args):
-        def normalize(s, strip_quotes=False):
-            # Convert py.path.local to string
-            if isinstance(s, py.path.local):
-                s = s.strpath
-            else:
-                s = str(s)
-            # Strip surrounding quotes if requested
-            if strip_quotes and len(s) >= 2 and " " in s and (s[0] == s[-1] == '"' or s[0] == s[-1] == "'"):
-                s = s[1:-1]
-            return s
+        return [
+            str(s.strpath if isinstance(s, py.path.local) else s) for s in [exe, *args]
+        ]
 
-        # Strip quotes from exe
-        result = [normalize(exe, strip_quotes=True)]
-        for arg in args:
-            # Don't strip quotes on anything except the exe
-            result.append(normalize(arg, strip_quotes=False))
-        return result
-
-    def spawn_debuggee(self, args, cwd=None, exe=sys.executable, setup=None):
+    def spawn_debuggee(
+        self, args, cwd=None, exe=sys.executable, setup=None, *, new_console=False
+    ):
         assert self.debuggee is None
         assert not len(self.captured_output - {"stdout", "stderr"})
+        assert not new_console or not self.captured_output
 
         args = self._make_python_cmdline(exe, *args)
         cwd = cwd.strpath if isinstance(cwd, py.path.local) else cwd
 
+        self._adapter_tracker = comms.AdapterTracker(self)
         env = self._make_env(self.spawn_debuggee.env, codecov=False)
+        env["DEBUGPY_TEST_ADAPTER_OWNER"] = self._adapter_tracker.endpoint
         self.adapter_endpoints = self.tmpdir / "adapter_endpoints"
         env["DEBUGPY_ADAPTER_ENDPOINTS"] = self.adapter_endpoints.strpath
         if setup is not None:
@@ -431,8 +604,13 @@ class Session(object):
             rfd, wfd = os.pipe()
             popen_fds[stream_name] = wfd
             capture_fds[stream_name] = rfd
+        console_kwargs = (
+            {"creationflags": subprocess.CREATE_NEW_CONSOLE}
+            if new_console
+            else {"stdin": subprocess.PIPE}
+        )
         self.debuggee = psutil.Popen(
-            args, cwd=cwd, env=env, bufsize=0, stdin=subprocess.PIPE, **popen_fds
+            args, cwd=cwd, env=env, bufsize=0, **console_kwargs, **popen_fds
         )
         log.info("Spawned {0} with PID={1}", self.debuggee_id, self.debuggee.pid)
         watchdog.register_spawn(self.debuggee.pid, self.debuggee_id)
@@ -442,12 +620,83 @@ class Session(object):
         for fd in popen_fds.values():
             os.close(fd)
 
-    def wait_for_adapter_socket(self):
+    def wait_for_adapter_socket(self, timeout=20):
+        """Return the published client address, or fail with startup diagnostics."""
         log.info(
             "Waiting for {0} to open the client listener socket...", self.adapter_id
         )
-        while not self.adapter_endpoints.check():
-            time.sleep(0.1)
+        deadline = time.monotonic() + timeout
+        publication_error = None
+        while True:
+            if self._adapter_tracker is not None:
+                try:
+                    self._adapter_tracker.check()
+                except RuntimeError as exc:
+                    raise self._adapter_startup_error(str(exc)) from exc
+            exit_code = self.debuggee.poll()
+            if exit_code is not None:
+                raise self._adapter_startup_error(
+                    f"debuggee exited with code {exit_code} before publishing endpoints"
+                ) from publication_error
+
+            try:
+                with open(self.adapter_endpoints.strpath, encoding="utf-8") as f:
+                    endpoints = json.loads(f.read())
+            except FileNotFoundError:
+                pass
+            except (JSONDecodeError, UnicodeDecodeError) as exc:
+                publication_error = exc
+            except OSError as exc:
+                raise self._adapter_startup_error(
+                    f"cannot read adapter endpoints: {exc}"
+                ) from exc
+            else:
+                if isinstance(endpoints, dict) and "error" in endpoints:
+                    raise self._adapter_startup_error(str(endpoints["error"]))
+                client = (
+                    endpoints.get("client") if isinstance(endpoints, dict) else None
+                )
+                if isinstance(client, dict):
+                    host, port = client.get("host"), client.get("port")
+                    if (
+                        isinstance(host, str)
+                        and host
+                        and type(port) is int
+                        and 0 < port < 65536
+                    ):
+                        return host, port
+                raise self._adapter_startup_error(
+                    f"invalid client endpoint: {client!r}"
+                )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                reason = f"timed out after {timeout}s waiting for adapter endpoints"
+                if publication_error is not None:
+                    reason += f"; last publication error: {publication_error}"
+                raise self._adapter_startup_error(reason) from publication_error
+            time.sleep(min(0.1, remaining))
+
+    def _adapter_startup_error(self, reason):
+        captured = self.captured_output
+        if (
+            isinstance(captured, output.CapturedOutput)
+            and self.debuggee.poll() is not None
+        ):
+            captured.wait(timeout=1)
+        diagnostics = [
+            f"{self.adapter_id} startup failed: {reason}",
+            f"Requested address: {self.config.get('connect')!r}",
+            f"Debuggee PID: {self.debuggee.pid}",
+            f"Endpoints file: {self.adapter_endpoints}",
+            f"Logs: {self.log_dir}",
+        ]
+        for name in ("stdout", "stderr"):
+            text = "<not captured>"
+            if isinstance(captured, output.CapturedOutput) and name in captured:
+                text = getattr(captured, name)().decode("utf-8", errors="replace")
+            diagnostics.append(f"Captured {name}:\n{text}")
+        return RuntimeError("\n".join(diagnostics))
 
     def spawn_adapter(self, args=()):
         assert self.adapter is None
@@ -494,9 +743,11 @@ class Session(object):
         log.info("Connecting to {0} at {1}:{2}", self.adapter_id, host, port)
 
         self.expected_adapter_sockets["client"]["port"] = port
+        if self.is_subprocess:
+            # The parent adapter is already accepting debug server connections.
+            self.expect_server_socket()
 
-        ipv6 = host.count(":") > 1
-        sock = sockets.create_client(ipv6)
+        sock = sockets.create_client_for_host(host)
         sock.connect(address)
 
         stream = messaging.JsonIOStream.from_socket(sock, name=self.adapter_id)
@@ -526,6 +777,16 @@ class Session(object):
 
     def send_request(self, command, arguments=None, proceed=True):
         self.before_request(command, arguments)
+
+        if (
+            command in ("disconnect", "terminate")
+            and self.start_command == "attach"
+            and self.exit_code is None
+            and self.exit_code_unavailable is None
+        ):
+            self.exit_code_unavailable = (
+                "Attach session ended before the process reported its exit."
+            )
 
         if self.timeline.is_frozen and proceed:
             self.proceed()
@@ -564,19 +825,23 @@ class Session(object):
             watchdog.register_spawn(pid, f"{self.debuggee_id}-subprocess-{pid}")
 
         elif event.event == "debugpySockets":
-            assert not self.is_subprocess
             sockets = list(event("sockets", json.array(json.object())))
             for purpose, expected_socket in self.expected_adapter_sockets.items():
                 if expected_socket is None:
                     continue
-                socket = None
-                for socket in sockets:
-                    if socket == expected_socket:
-                        break
-                assert (
-                    socket is not None
-                ), f"Expected {purpose} socket {expected_socket} not reported by adapter"
-                sockets.remove(socket)
+                matched_socket = next(
+                    (
+                        socket
+                        for socket in sockets
+                        if socket == expected_socket
+                    ),
+                    None,
+                )
+                assert matched_socket is not None, (
+                    f"Expected {purpose} socket {expected_socket} "
+                    "not reported by adapter"
+                )
+                sockets.remove(matched_socket)
             assert not sockets, f"Unexpected sockets reported by adapter: {sockets}"
 
             if self.start_command == "launch":
@@ -590,7 +855,7 @@ class Session(object):
                     self.expected_adapter_sockets["launcher"] = {
                         "host": some.str,
                         "port": some.int,
-                        "internal": False,
+                        "internal": True,
                     }
 
     def run_in_terminal(self, args, cwd, env):
@@ -599,22 +864,25 @@ class Session(object):
             exe = self._shell_unquote(exe)
             args = [self._shell_unquote(a) for a in args]
         self.spawn_debuggee.env.update(env)
-        self.spawn_debuggee(args, cwd, exe=exe)
+        # An empty DAP cwd means to inherit the terminal's current directory.
+        self.spawn_debuggee(args, cwd or None, exe=exe)
+        self.debuggee_is_launcher = True
         return {}
 
     @staticmethod
     def _shell_unquote(s):
         s = str(s)
-        if len(s) >= 2 and s[0] == s[-1] and s[0] in ("\"", "'"):
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
             return s[1:-1]
         return s
 
     @classmethod
     def _split_shell_arg_string(cls, s):
-        """Split a shell argument string into args, honoring simple single/double quotes.
+        """Split a shell argument string into args, honoring simple quotes.
 
-        This is intentionally minimal: it matches how terminals remove surrounding quotes
-        before passing args to the spawned process, which our tests need to emulate.
+        This is intentionally minimal: it matches how terminals remove
+        surrounding quotes before passing args to the spawned process, which
+        the tests need to emulate when "argsCanBeInterpretedByShell" is set.
         """
         s = str(s)
         args = []
@@ -631,7 +899,7 @@ class Session(object):
                 if ch.isspace():
                     flush()
                     continue
-                if ch in ("\"", "'"):
+                if ch in ('"', "'"):
                     quote = ch
                     continue
                 current.append(ch)
@@ -648,11 +916,13 @@ class Session(object):
         self.timeline.record_request(request, block=False)
         if request.command == "runInTerminal":
             args = request("args", json.array(str, vectorize=True))
-            args_can_be_interpreted_by_shell = request("argsCanBeInterpretedByShell", False)
+            args_can_be_interpreted_by_shell = request(
+                "argsCanBeInterpretedByShell", False
+            )
             if len(args) > 0 and args_can_be_interpreted_by_shell:
-                # The final arg is a string that contains multiple actual arguments.
-                # Split it like a shell would, but keep the rest of the args (including
-                # any quoting) intact so tests can inspect the raw runInTerminal argv.
+                # The final arg is a string that contains multiple actual
+                # arguments. Split it like a shell would, honoring quoting, so
+                # paths containing spaces survive intact.
                 last_arg = args.pop()
                 args += self._split_shell_arg_string(last_arg)
             cwd = request("cwd", ".")
@@ -678,18 +948,9 @@ class Session(object):
 
     def _process_response(self, request, response):
         self.timeline.record_response(request, response, block=False)
-        if request.command == "disconnect":
-            # Stop the message loop, since debugpy is going to close the connection
-            # from its end shortly after sending this event, and no further messages
-            # are expected.
-            log.info(
-                'Received "disconnect" response from {0}; stopping message processing.',
-                self.adapter_id,
-            )
-            try:
-                self.channel.close()
-            except Exception:
-                pass
+        # A disconnect response can precede trailing events and transport EOF.
+        # The main thread drains the channel; a handler must not close its reader
+        # underneath the parser or prevent owned-process cleanup.
 
     def _process_disconnect(self):
         self.timeline.mark("disconnect", block=False)
@@ -703,7 +964,15 @@ class Session(object):
         self.channel = messaging.JsonMessageChannel(stream, handlers)
         self.channel.start()
 
-        self.wait_for_next(
+        def wait_for_startup(expectation):
+            occurrence = self.wait_for_next(expectation | timeline.Mark("disconnect"))
+            if occurrence == timeline.Mark("disconnect"):
+                reason = self.channel.disconnect_reason
+                raise RuntimeError(
+                    f"{self.adapter_id} disconnected during startup: {reason}"
+                ) from reason
+
+        wait_for_startup(
             timeline.Event(
                 "output",
                 {
@@ -722,10 +991,9 @@ class Session(object):
             )
         )
 
-        if not self.is_subprocess:
-            self.wait_for_next(timeline.Event("debugpySockets"))
+        wait_for_startup(timeline.Event("debugpySockets"))
 
-        self.request("initialize", self.capabilities)
+        self.initialize_response = self.request("initialize", self.capabilities)
 
     def all_events(self, event, body=some.object):
         return [
@@ -786,10 +1054,18 @@ class Session(object):
             )
 
     def request_launch(self):
-        if "PYTHONPATH" in self.config.env:
-            # If specified, launcher will use it in lieu of PYTHONPATH it inherited
-            # from the adapter when spawning debuggee, so we need to adjust again.
-            self.config.env.prepend_to("PYTHONPATH", DEBUGGEE_PYTHONPATH.strpath)
+        pythonpath_key = _find_pythonpath_key(self.config.env)
+        if pythonpath_key is not None:
+            value = self.config.env[pythonpath_key]
+            if isinstance(value, str):
+                # If specified, launcher will use it in lieu of PYTHONPATH it inherited
+                # from the adapter when spawning debuggee, so we need to adjust again.
+                if value:
+                    value = DEBUGGEE_PYTHONPATH.strpath + os.path.pathsep + value
+                else:
+                    value = DEBUGGEE_PYTHONPATH.strpath
+                value = _append_pythonpath_entry(value, _debugpy_source_pythonpath())
+                self.config.env[pythonpath_key] = value
 
         # Adapter is going to start listening for server and spawn the launcher at
         # this point. Server socket gets reported first.
@@ -803,7 +1079,9 @@ class Session(object):
         listen = self.config.get("listen", None)
         if listen is not None:
             assert "server" not in self.expected_adapter_sockets
-            self.expect_server_socket(listen["port"])
+            port = listen["port"]
+            expected_port = some.int if port == 0 else port
+            self.expect_server_socket(expected_port)
         return self._request_start("attach")
 
     def request_continue(self):
@@ -905,8 +1183,16 @@ class Session(object):
         ).body
 
     def wait_for_process(self):
-        process = self.wait_for_next_event("process", freeze=False)
-        assert process == some.dict.containing(
+        occurrence = self.timeline.wait_for_next(
+            timeline.Event("process")
+            | timeline.Event("terminated")
+            | timeline.Mark("disconnect"),
+            freeze=False,
+        )
+        assert occurrence == timeline.Event("process"), (
+            f"Expected 'process' event before session ended, got {occurrence!r}"
+        )
+        assert occurrence.body == some.dict.containing(
             {
                 "startMethod": self.start_request.command,
                 "name": some.str,
@@ -921,13 +1207,14 @@ class Session(object):
         expected_frames=None,
         expected_text=None,
         expected_description=None,
+        all_threads_stopped=True,
     ):
         stopped = self.wait_for_next_event("stopped")
 
         expected_stopped = {
             "reason": reason,
             "threadId": some.int,
-            "allThreadsStopped": True,
+            "allThreadsStopped": all_threads_stopped,
         }
         if expected_text is not None:
             expected_stopped["text"] = expected_text
@@ -937,7 +1224,7 @@ class Session(object):
             "step",
             "exception",
             "breakpoint",
-            "function breakpoint",
+            "data breakpoint",
             "entry",
             "goto",
         ]:
@@ -953,8 +1240,6 @@ class Session(object):
             assert len(expected_frames) <= len(frames)
             assert expected_frames == frames[0 : len(expected_frames)]
 
-        assert len(frames) > 0
-
         fid = frames[0]("id", int)
         return StopInfo(stopped, frames, tid, fid)
 
@@ -969,31 +1254,97 @@ class Session(object):
             config = dict(message.body("configuration", dict))
             assert "request" not in config
             config["request"] = "attach"
-        return Session(config)
+        child = Session(config)
+        # Subprocess debuggees (e.g. Flask reloader, Django dev-server subprocess)
+        # may be killed during teardown and exit with a non-zero code.  Allow any
+        # integer exit code so the "exited" event handler does not crash the worker.
+        child.expected_exit_code = some.int
+        return child
 
     def wait_for_disconnect(self):
         self.timeline.wait_until_realized(timeline.Mark("disconnect"), freeze=True)
 
+    def _is_win_py310_launcher_teardown_av(
+        self, returncode: int, exited, killed_on_timeout: bool
+    ) -> bool:
+        return (
+            sys.platform == "win32"
+            and sys.version_info[:2] == (3, 10)
+            and self.debuggee_is_launcher
+            and not killed_on_timeout
+            and self.exit_code_unavailable is None
+            and len(exited) == 1
+            and self.exit_code is not None
+            and (
+                self.expected_exit_code is None
+                or self.exit_code == self.expected_exit_code
+            )
+            and returncode == _WIN_PY310_TEARDOWN_ACCESS_VIOLATION
+        )
+
     def wait_for_exit(self):
+        killed_on_timeout = False
+        launcher_killed = False
         if self.debuggee is not None:
             log.info("Waiting for {0} to exit ...", self.debuggee_id)
             try:
-                self.debuggee.wait()
+                self.debuggee.wait(timeout=10)
+            except psutil.TimeoutExpired:
+                # Debuggee didn't exit on its own (e.g. Flask dev server).
+                killed_on_timeout = True
+                log.info("{0} did not exit in time, killing.", self.debuggee_id)
+                self.debuggee.kill()
+                if self.exit_code is None and self.exit_code_unavailable is None:
+                    if self.start_command == "attach":
+                        self.exit_code_unavailable = (
+                            "The attached debuggee was forcibly killed after an exit timeout."
+                        )
+                    elif self.start_command == "launch" and self.debuggee_is_launcher:
+                        self.exit_code_unavailable = (
+                            "The launcher supervisor was forcibly killed after an exit timeout."
+                        )
+                self.debuggee.wait(timeout=5)
+                kill_status = (
+                    signal.SIGTERM if sys.platform == "win32" else -signal.SIGKILL
+                )
+                launcher_killed = (
+                    self.debuggee_is_launcher and self.debuggee.returncode == kill_status
+                )
             except Exception:
                 pass
             finally:
-                watchdog.unregister_spawn(self.debuggee.pid, self.debuggee_id)
+                if self.debuggee.returncode is not None:
+                    watchdog.unregister_spawn(self.debuggee.pid, self.debuggee_id)
 
         self.wait_for_terminated()
+        self.timeline.freeze()
 
-        # FIXME: "exited" event is not properly reported in attach scenarios at the
-        # moment, so the exit code is only checked if it's present.
-        if self.debuggee is not None and self.exit_code is not None:
-            returncode = self.debuggee.returncode
-            if sys.platform == "win32":
-                # Popen reports the unsigned DWORD, but "exited" reports it as int32.
-                returncode = ctypes.c_int32(returncode).value
-            assert returncode == self.exit_code
+        exited = self.all_events("exited")
+        if self.exit_code_unavailable is None:
+            assert len(exited) == 1, 'Expected exactly one "exited" event.'
+        else:
+            assert len(exited) <= 1
+        if exited:
+            self.expect_realized(
+                timeline.Event("exited") >> timeline.Event("terminated")
+            )
+
+        if self.debuggee is not None:
+            returncode = normalize_exit_code(self.debuggee.returncode)
+            if self._is_win_py310_launcher_teardown_av(
+                returncode, exited, killed_on_timeout
+            ):
+                log.warning(
+                    "Ignoring Windows Python 3.10 launcher teardown 0xC0000005 "
+                    "after clean DAP exit (exit_code={0}).",
+                    self.exit_code,
+                )
+            else:
+                if self.expected_exit_code is not None:
+                    assert returncode == self.expected_exit_code
+                # The launcher's kill status is not the debuggee's DAP exit code.
+                if self.exit_code is not None and not launcher_killed:
+                    assert returncode == self.exit_code
         return self.exit_code
 
     def wait_for_terminated(self):
@@ -1011,6 +1362,7 @@ class Session(object):
         if self.channel is None:
             return
 
+        channel = self.channel
         try:
             if not force:
                 self.request("disconnect")
@@ -1019,11 +1371,18 @@ class Session(object):
             pass
         finally:
             try:
-                self.channel.close()
-            except Exception:
-                pass
-            self.channel.wait()
-            self.channel = None
+                if not force:
+                    # Let a stdio peer observe EOF without closing the active reader.
+                    # Socket streams share reader/writer and await the peer's EOF.
+                    if not channel.stream._shared_reader_writer:
+                        channel.stream.close_write()
+                    channel.wait(timeout=self.CHANNEL_SHUTDOWN_TIMEOUT)
+            finally:
+                # If close fails, a join would wait on the same read. Let the
+                # caller recover the owned process before the parser can exit.
+                channel.close()
+                channel.wait(timeout=self.CHANNEL_CLOSE_TIMEOUT)
+                self.channel = None
 
 
 Session.reset_counter()

@@ -9,6 +9,7 @@ import queue
 import threading
 
 from debugpy.common import json, log, messaging, timestamp
+from debugpy.common.typing import override
 
 from tests.patterns import some
 
@@ -510,6 +511,7 @@ class DerivativeExpectation(Expectation):
             self.timeline = tl
 
     @property
+    @override
     def has_lower_bound(self):
         return all(exp.has_lower_bound for exp in self.expectations)
 
@@ -570,7 +572,8 @@ class DerivativeExpectation(Expectation):
         yield _DEDENT
         yield ")"
 
-    def __repr__(self):
+    @override
+    def __repr__(self) -> str:
         def indent():
             return indent.level * "    " if newline else ""
 
@@ -620,6 +623,7 @@ class SequencedExpectation(DerivativeExpectation):
     def second(self):
         return self.expectations[1]
 
+    @override
     def test(self, first, last):
         assert isinstance(first, Occurrence)
         assert isinstance(last, Occurrence)
@@ -634,6 +638,7 @@ class SequencedExpectation(DerivativeExpectation):
                     yield reasons
 
     @property
+    @override
     def has_lower_bound(self):
         return self.first.has_lower_bound or self.second.has_lower_bound
 
@@ -641,6 +646,7 @@ class SequencedExpectation(DerivativeExpectation):
 class OrExpectation(DerivativeExpectation):
     OPERATOR = "|"
 
+    @override
     def test(self, first, last):
         assert isinstance(first, Occurrence)
         assert isinstance(last, Occurrence)
@@ -649,6 +655,7 @@ class OrExpectation(DerivativeExpectation):
             for reasons in exp.test(first, last):
                 yield reasons
 
+    @override
     def __or__(self, other):
         assert isinstance(other, Expectation)
         return OrExpectation(*(self.expectations + (other,)))
@@ -657,6 +664,7 @@ class OrExpectation(DerivativeExpectation):
 class AndExpectation(DerivativeExpectation):
     OPERATOR = "&"
 
+    @override
     def test(self, first, last):
         assert isinstance(first, Occurrence)
         assert isinstance(last, Occurrence)
@@ -676,13 +684,16 @@ class AndExpectation(DerivativeExpectation):
                 yield reasons
 
     @property
+    @override
     def has_lower_bound(self):
         return any(exp.has_lower_bound for exp in self.expectations)
 
+    @override
     def __and__(self, other):
         assert isinstance(other, Expectation)
         return AndExpectation(*(self.expectations + (other,)))
 
+    @override
     def __repr__(self):
         return "(" + " & ".join(repr(exp) for exp in self.expectations) + ")"
 
@@ -690,6 +701,7 @@ class AndExpectation(DerivativeExpectation):
 class XorExpectation(DerivativeExpectation):
     OPERATOR = "^"
 
+    @override
     def test(self, first, last):
         assert isinstance(first, Occurrence)
         assert isinstance(last, Occurrence)
@@ -706,9 +718,11 @@ class XorExpectation(DerivativeExpectation):
             yield reasons
 
     @property
+    @override
     def has_lower_bound(self):
         return all(exp.has_lower_bound for exp in self.expectations)
 
+    @override
     def __xor__(self, other):
         assert isinstance(other, Expectation)
         return XorExpectation(*(self.expectations + (other,)))
@@ -723,6 +737,7 @@ class ConditionalExpectation(DerivativeExpectation):
     def expectation(self):
         return self.expectations[0]
 
+    @override
     def test(self, first, last):
         assert isinstance(first, Occurrence)
         assert isinstance(last, Occurrence)
@@ -732,6 +747,7 @@ class ConditionalExpectation(DerivativeExpectation):
             if self.condition(*occs):
                 yield reasons
 
+    @override
     def describe(self, newline):
         yield "?"
         yield self.expectation
@@ -741,6 +757,7 @@ class PatternExpectation(Expectation):
     def __init__(self, *circumstances):
         self.circumstances = circumstances
 
+    @override
     def test(self, first, last):
         assert isinstance(first, Occurrence)
         assert isinstance(last, Occurrence)
@@ -755,6 +772,7 @@ class PatternExpectation(Expectation):
             rest = rest[:-2] + ")"
         return f"<{self.circumstances[0]}{rest}>"
 
+    @override
     def __repr__(self):
         return self.describe()
 
@@ -923,6 +941,7 @@ class Occurrence(Expectation):
         assert isinstance(expectation, Expectation)
         return expectation == self
 
+    @override
     def test(self, first, last):
         assert isinstance(first, Occurrence)
         assert isinstance(last, Occurrence)
@@ -943,13 +962,16 @@ class Occurrence(Expectation):
     def __ge__(self, occurrence):
         return self is occurrence or self > occurrence
 
-    def __rshift__(self, expectation):
-        assert isinstance(expectation, Expectation)
-        return expectation.after(self)
+    @override
+    def __rshift__(self, other):
+        assert isinstance(other, Expectation)
+        return other.after(self)
 
+    @override
     def __hash__(self):
         return hash(id(self))
 
+    @override
     def __repr__(self):
         return (
             "" if self.observed else "*"
@@ -1012,6 +1034,7 @@ class MessageOccurrence(Occurrence):
     def __call__(self, *args, **kwargs):
         return self.message(*args, **kwargs)
 
+    @override
     def describe_circumstances(self):
         id = collections.OrderedDict(self._id)
 
@@ -1023,6 +1046,7 @@ class MessageOccurrence(Occurrence):
 
     # For messages, we don't want to include their index, because they already have
     # "seq" to identify them uniquely, and including both is confusing.
+    @override
     def __repr__(self):
         return ("" if self.observed else "*") + self.describe_circumstances()
 
@@ -1043,14 +1067,17 @@ class EventOccurrence(MessageOccurrence):
         return self.message.body
 
     @property
+    @override
     def _key(self):
         return self.event
 
     @property
+    @override
     def _data(self):
         return self.body
 
     @property
+    @override
     def _id(self):
         return super()._id + [("event", self.message.event)]
 
@@ -1074,14 +1101,17 @@ class RequestOccurrence(MessageOccurrence):
         return self.message.arguments
 
     @property
+    @override
     def _key(self):
         return self.command
 
     @property
+    @override
     def _data(self):
         return self.arguments
 
     @property
+    @override
     def _id(self):
         return super()._id + [("command", self.message.command)]
 
@@ -1119,14 +1149,17 @@ class ResponseOccurrence(MessageOccurrence):
         return self.message.success
 
     @property
+    @override
     def _key(self):
         return self.request
 
     @property
+    @override
     def _data(self):
         return self.body
 
     @property
+    @override
     def _id(self):
         return super()._id + [
             ("command", self.message.request.command),

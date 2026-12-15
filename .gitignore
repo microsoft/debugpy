@@ -5,14 +5,12 @@ __pycache__/
 
 # C extensions
 *.so
-*.dylib
-*.dll
-*.pdb
-*.exe
+*.pyd
 
 # Distribution / packaging
 .Python
 env/
+build/
 develop-eggs/
 dist/
 downloads/
@@ -27,10 +25,8 @@ var/
 wheels/
 wheelhouse/
 *.egg-info/
-*.dist-info/
 .installed.cfg
 *.egg
-build/
 
 # PyInstaller
 #  Usually these files are written by a python script from a template
@@ -45,7 +41,7 @@ pip-delete-this-directory.txt
 # Unit test / coverage reports
 coverage/html/
 coverage/coverage.xml
-tests/_logs/*.log
+tests/_logs/
 .tox/
 .coverage
 .coverage.*
@@ -90,7 +86,8 @@ celerybeat-schedule
 *.sage.py
 
 # virtualenv
-.venv*
+.venv
+.venv*/
 venv/
 ENV/
 
@@ -120,3 +117,26 @@ ENV/
 
 # Backup files
 *.bak
+
+# Random stuff
+pip-server
+*.log
+
+# Personal scratch / dev notes files (underscore-prefixed)
+_*.txt
+_*.cmd
+
+# Root-level scratch output and dev files
+/diag.txt
+/django_err.txt
+/django_out.txt
+/full_run*.txt
+/build_injection_dlls.cmd
+/junk
+/_test_fix.py
+.claude/
+
+# Agent reports
+/reports
+# Random files not for commit
+/junk

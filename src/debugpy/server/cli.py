@@ -2,28 +2,34 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
-import json
+import atexit
+import builtins
+import inspect
+import io
 import os
 import re
+import runpy
 import sys
+from contextlib import AbstractContextManager, nullcontext
+from importlib.machinery import BuiltinImporter
 from importlib.util import find_spec
-from typing import Any, Union, Tuple, Dict, Literal
-
-# debugpy.__main__ should have preloaded pydevd properly before importing this module.
-# Otherwise, some stdlib modules above might have had imported threading before pydevd
-# could perform the necessary detours in it.
-assert "pydevd" in sys.modules
-import pydevd
-
-# Note: use the one bundled from pydevd so that it's invisible for the user.
-from _pydevd_bundle import pydevd_runpy as runpy
+from pkgutil import get_importer, read_code
+from types import ModuleType
 
 import debugpy
-import debugpy.server
-from debugpy.common import log, sockets
+from debugpy.common import log, messaging, sockets, util
 from debugpy.server import api
+from debugpy.server.adapters import Adapter
+from debugpy.server.adapters._core import (
+    _EXIT_DISCONNECT_TIMEOUT,
+    _EXIT_GRACE_TIMEOUT,
+    _adapter_belongs_to_current_process,
+    _close_channel_on_exit,
+    _default_exit_disconnect_timeout as _default_exit_disconnect_timeout,
+    _drain_channel_on_exit,
+    _ensure_exit_shutdown_registered,
+)
 
-TargetKind = Literal["file", "module", "code", "pid"]
 
 TARGET = "<filename> | -m <module> | -c <code> | --pid <pid>"
 
@@ -35,9 +41,8 @@ Usage: debugpy --listen | --connect
                [--wait-for-client]
                [--configure-<name> <value>]...
                [--log-to <path>] [--log-to-stderr]
-               [--parent-session-pid <pid>]]
+               [--parent-session-pid <pid>]
                [--adapter-access-token <token>]
-               [--disable-sys-remote-exec]]
                [--linux-attach-prefer-lldb]
                {1}
                [<arg>]...
@@ -46,26 +51,23 @@ Usage: debugpy --listen | --connect
 )
 
 
-# Changes here should be aligned with the public API CliOptions.
 class Options(object):
-    mode: Union[Literal["connect", "listen"], None] = None
-    address: Union[Tuple[str, int], None] = None
+    mode = None
+    address = None
     log_to = None
     log_to_stderr = False
-    target: Union[str, None] = None
-    target_kind: Union[TargetKind, None] = None
+    target = None
+    target_kind = None
     wait_for_client = False
     adapter_access_token = None
-    config: Dict[str, Any] = {}
-    parent_session_pid: Union[int, None] = None
-    disable_sys_remote_exec = False
-    # When attaching by PID on Linux, prefer lldb to inject into the target process,
-    # falling back to gdb if lldb is not available. gdb is used by default.
+    parent_session_pid = None
     linux_attach_prefer_lldb = False
 
 
 options = Options()
-options.config = {"qt": "none", "subProcess": True}
+# Only user-supplied --configure-<name> overrides; the schema, defaults,
+# types and valid values all live in api's canonical config store.
+options.config = {}
 
 
 def in_range(parser, start, stop):
@@ -113,7 +115,8 @@ def set_address(mode):
         if options.address is not None:
             raise ValueError("--listen and --connect are mutually exclusive")
 
-        # It's either host:port, or just port.
+        # It's either host:port, or just port. host may be an IPv6 literal,
+        # optionally wrapped in brackets, e.g. "[::1]:5678" or "::1:5678".
         value = next(it)
         host, sep, port = value.rpartition(":")
         host = host.strip("[]")
@@ -138,23 +141,10 @@ def set_config(arg, it):
     assert arg.startswith(prefix)
     name = arg[len(prefix) :]
     value = next(it)
-
-    if name not in options.config:
-        raise ValueError("unknown property {0!r}".format(name))
-
-    expected_type = type(options.config[name])
-    try:
-        if expected_type is bool:
-            value = {"true": True, "false": False}[value.lower()]
-        else:
-            value = expected_type(value)
-    except Exception:
-        raise ValueError("{0!r} must be a {1}".format(name, expected_type.__name__))
-
-    options.config[name] = value
+    options.config[name] = api.parse_config_value(name, value, coerce_from_str=True)
 
 
-def set_target(kind: TargetKind, parser=(lambda x: x), positional=False):
+def set_target(kind, parser=(lambda x: x), positional=False):
     def do(arg, it):
         options.target_kind = kind
         target = parser(arg if positional else next(it))
@@ -170,7 +160,6 @@ def set_target(kind: TargetKind, parser=(lambda x: x), positional=False):
                     import locale
 
                     target = target.decode(locale.getpreferredencoding(False))
-
         options.target = target
 
     return do
@@ -190,9 +179,9 @@ switches = [
     ("--connect",               "<address>",        set_address("connect")),
     ("--wait-for-client",       None,               set_const("wait_for_client", True)),
     ("--configure-.+",          "<value>",          set_config),
-    ("--parent-session-pid",    "<pid>",            set_arg("parent_session_pid", lambda x: int(x) if x else None)),
+
     ("--adapter-access-token",   "<token>",         set_arg("adapter_access_token")),
-    ("--disable-sys-remote-exec", None,             set_const("disable_sys_remote_exec", True)),
+    ("--parent-session-pid",     "<pid>",           set_arg("parent_session_pid", lambda x: int(x) if x else None)),
     ("--linux-attach-prefer-lldb", None,            set_const("linux_attach_prefer_lldb", True)),
 
     # Targets. The "" entry corresponds to positional command line arguments,
@@ -205,7 +194,6 @@ switches = [
 # fmt: on
 
 
-# Consume all the args from argv
 def consume_argv():
     while len(sys.argv) >= 2:
         value = sys.argv[1]
@@ -213,73 +201,8 @@ def consume_argv():
         yield value
 
 
-# Consume all the args from a given list
-def consume_args(args: list):
-    if args is sys.argv:
-        yield from consume_argv()
-    else:
-        while args:
-            value = args[0]
-            del args[0]
-            yield value
-
-
-# Parse the args from the command line, then from the environment.
-# Args from the environment are only used if they are not already set from the command line.
-def parse_args():
-
-    # keep track of the switches we've seen so far
-    seen = set()
-
-    parse_args_from_command_line(seen)
-    parse_args_from_environment(seen)
-
-    # if the target is not set, or is empty, this is an error
-    if options.target is None or options.target == "":
-        raise ValueError("missing target: " + TARGET)
-
-    if options.mode is None:
-        raise ValueError("either --listen or --connect is required")
-    if options.adapter_access_token is not None and options.mode != "connect":
-        raise ValueError("--adapter-access-token requires --connect")
-    if options.parent_session_pid is not None and options.mode != "connect":
-        raise ValueError("--parent-session-pid requires --connect")
-    if options.target_kind == "pid" and options.wait_for_client:
-        raise ValueError("--pid does not support --wait-for-client")
-
-    assert options.target_kind is not None
-    assert options.address is not None
-
-
-def parse_args_from_command_line(seen: set):
-    parse_args_helper(sys.argv, seen)
-
-
-def parse_args_from_environment(seenFromCommandLine: set):
-    args = os.environ.get("DEBUGPY_EXTRA_ARGV")
-    if not args:
-        return
-
-    argsList = args.split()
-
-    seenFromEnvironment = set()
-    parse_args_helper(argsList, seenFromCommandLine, seenFromEnvironment, True)
-
-
-def parse_args_helper(
-    args: list,
-    seenFromCommandLine: set,
-    seenFromEnvironment: set = set(),
-    isFromEnvironment=False,
-):
-    iterator = consume_args(args)
-
-    while True:
-        try:
-            arg = next(iterator)
-        except StopIteration:
-            break
-
+def _parse_args(it, seen, *, from_environment, overridden=()):
+    for arg in it:
         switch = arg
         if not switch.startswith("-"):
             switch = ""
@@ -289,39 +212,48 @@ def parse_args_helper(
         else:
             raise ValueError("unrecognized switch " + switch)
 
-        # if we're parsing from the command line, and we've already seen the switch on the command line, this is an error
-        if not isFromEnvironment and switch in seenFromCommandLine:
-            raise ValueError("duplicate switch on command line: " + switch)
-        # if we're parsing from the environment, and we've already seen the switch in the environment, this is an error
-        elif isFromEnvironment and switch in seenFromEnvironment:
-            raise ValueError("duplicate switch from environment: " + switch)
-        # if we're parsing from the environment, and we've already seen the switch on the command line, skip it, since command line takes precedence
-        elif isFromEnvironment and switch in seenFromCommandLine:
-            # also skip the switch's value, if any, so it isn't parsed as a switch or target
+        if switch in seen:
+            origin = "from environment" if from_environment else "on command line"
+            raise ValueError("duplicate switch {0}: {1}".format(origin, switch))
+        if switch in overridden:
+            # Overridden values are consumed, but neither validated nor recorded.
             if switch and placeholder is not None:
-                next(iterator, None)
+                next(it, None)
             continue
-        # otherwise, the switch is new, so add it to the appropriate set
-        else:
-            if isFromEnvironment:
-                seenFromEnvironment.add(switch)
-            else:
-                seenFromCommandLine.add(switch)
+        seen.add(switch)
 
-        # process the switch, running the corresponding action
         try:
-            action(arg, iterator)
+            action(arg, it)
         except StopIteration:
             assert placeholder is not None
             raise ValueError("{0}: missing {1}".format(switch, placeholder))
         except Exception as exc:
             raise ValueError("invalid {0} {1}: {2}".format(switch, placeholder, exc))
 
-        # If we're parsing the command line, we're done after we've processed the target
-        # Otherwise, we need to keep parsing until all args are consumed, since the target may be set from the command line
-        # already, but there might be additional args in the environment that we want to process.
-        if not isFromEnvironment and options.target is not None:
+        if not from_environment and options.target is not None:
             break
+
+
+def parse_argv():
+    seen = set()
+    _parse_args(consume_argv(), seen, from_environment=False)
+    extra_argv = os.environ.get("DEBUGPY_EXTRA_ARGV", "").split()
+    _parse_args(iter(extra_argv), set(), from_environment=True, overridden=seen)
+
+    if options.target is None:
+        raise ValueError("missing target: " + TARGET)
+    if options.mode is None:
+        raise ValueError("either --listen or --connect is required")
+    if options.adapter_access_token is not None and options.mode != "connect":
+        raise ValueError("--adapter-access-token requires --connect")
+    if options.parent_session_pid is not None and options.mode != "connect":
+        raise ValueError("--parent-session-pid requires --connect")
+    if options.target_kind == "pid" and options.wait_for_client:
+        raise ValueError("--pid does not support --wait-for-client")
+
+    assert options.target is not None
+    assert options.target_kind is not None
+    assert options.address is not None
 
 
 def start_debugging(argv_0):
@@ -330,29 +262,156 @@ def start_debugging(argv_0):
     # run_path() and run_module() doing that, even though they will eventually.
     sys.argv[0] = argv_0
 
+    from debugpy.server import process_name
+
+    process_name.set_execution_target(options.target_kind, options.target)
+
     log.debug("sys.argv after patching: {0!r}", sys.argv)
+
+    from debugpy.server import api as _api
+
+    if _api._settrace.called:
+        # Already connected to a debugger (e.g. sitecustomize.py bootstrap
+        # connected us as a subprocess, as happens with Werkzeug's reloader).
+        # Skip configure/listen/connect — just run the target.
+        log.info(
+            "Debugging already active (subprocess bootstrap); "
+            "skipping configure/listen/connect."
+        )
+        return
 
     debugpy.configure(options.config)
 
-    if os.environ.get("DEBUGPY_RUNNING", "false") != "true":
-        if options.mode == "listen" and options.address is not None:
-            debugpy.listen(options.address)
-        elif options.mode == "connect" and options.address is not None:
-            debugpy.connect(options.address, access_token=options.adapter_access_token, parent_session_pid=options.parent_session_pid)
+    if options.mode == "listen":
+        debugpy.listen(options.address)
+    elif options.mode == "connect":
+        debugpy.connect(
+            options.address,
+            access_token=options.adapter_access_token,
+            parent_session_pid=options.parent_session_pid,
+        )
+    else:
+        raise AssertionError(repr(options.mode))
+
+    # When debugpy is launched by the debug adapter (via the launcher), it will
+    # connect back to the adapter using an access token. In that scenario, the
+    # adapter must be able to send breakpoint configuration before user code
+    # starts running, otherwise fast-starting programs can exit before
+    # configurationDone is processed. To handle that, we wait for the client
+    # to be ready here.
+    if options.wait_for_client or (options.mode == "connect" and options.adapter_access_token):
+        debugpy.wait_for_client()
+
+
+def _ensure_settrace_on_main_thread():
+    """Install settrace on the main thread if using the SettraceEngine."""
+    from debugpy.server.api import _ensure_settrace_on_this_thread
+    _ensure_settrace_on_this_thread()
+
+
+def _describe_environment_without_tracing(header):
+    """Call log.describe_environment() with tracing suspended.
+
+    describe_environment() iterates over installed packages via importlib.metadata,
+    which triggers a large number of LINE events under sys.monitoring or sys.settrace
+    — each requiring path resolution and breakpoint lookups. This causes severe
+    performance degradation (10+ second hangs) before user code starts running.
+
+    Suppress callbacks on this thread without disabling stops on running peers.
+    """
+    from debugpy.server.tracing import tracer
+
+    engine = tracer._engine
+    previous_tracing = engine.suspend_current_thread_tracing()
+    try:
+        log.describe_environment(header)
+    finally:
+        engine.resume_current_thread_tracing(previous_tracing)
+
+
+_MISSING = object()
+
+
+def _run_code_as_main(code, path, *, mod_spec=None, script_name=None):
+    """Run code in a temporary main module with multiprocessing aliases aligned."""
+    previous_mp_main = sys.modules.get("__mp_main__", _MISSING)
+    had_mp_main = previous_mp_main is not _MISSING
+
+    with runpy._TempModule("__main__") as temp_module, runpy._ModifiedArgv0(path):
+        if had_mp_main:
+            sys.modules["__mp_main__"] = temp_module.module
+        try:
+            runpy._run_code(
+                code,
+                temp_module.module.__dict__,
+                mod_name="__main__",
+                mod_spec=mod_spec,
+                pkg_name="",
+                script_name=script_name,
+            )
+        finally:
+            if had_mp_main:
+                sys.modules["__mp_main__"] = previous_mp_main
+
+
+def _compile_supports_module():
+    try:
+        return "module" in inspect.signature(compile).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+_COMPILE_SUPPORTS_MODULE = _compile_supports_module()
+
+
+def _get_code_from_file(path, mod_name="__main__"):
+    """Load compiled bytecode or compile source code from a script file."""
+    decoded_path = os.fsdecode(path)
+    code_path = os.path.abspath(decoded_path)
+    with io.open_code(code_path) as stream:
+        code = read_code(stream)
+    if code is None:
+        with io.open_code(code_path) as stream:
+            source = stream.read()
+        if _COMPILE_SUPPORTS_MODULE:
+            code = compile(
+                source, decoded_path, "exec", dont_inherit=True, module=mod_name
+            )
         else:
-            raise AssertionError(repr(options.mode))
+            code = compile(source, decoded_path, "exec", dont_inherit=True)
+    return code
 
-        if options.wait_for_client:
-            debugpy.wait_for_client()
 
-    os.environ["DEBUGPY_RUNNING"] = "true"
+def _run_file_as_main(path):
+    path = os.fsdecode(path)
+    code = _get_code_from_file(path, "__main__")
+    _run_code_as_main(code, path, script_name=path)
+
+
+def _run_importer_path_as_main(path):
+    """Run __main__ from a directory, archive, or custom path importer."""
+    path = os.fsdecode(path)
+    sys.path.insert(0, path)
+    try:
+        _, mod_spec, code = runpy._get_main_module_details()
+        _run_code_as_main(code, path, mod_spec=mod_spec)
+    finally:
+        try:
+            sys.path.remove(path)
+        except ValueError:
+            pass
+
+
+def _is_legacy_null_importer(importer):
+    # Python 3.10-3.11's runpy treats imp.NullImporter like no importer.
+    importer_type = type(importer)
+    return (
+        importer_type.__module__ == "imp"
+        and importer_type.__name__ == "NullImporter"
+    )
 
 
 def _skip_sys_path_prepend():
-    # Python does not prepend the script's parent directory (for a file target)
-    # or the current directory (for -m / -c) to sys.path in isolated mode (-I) or
-    # safe-path mode (-P / PYTHONSAFEPATH), so debugpy shouldn't either.
-    # `sys.flags.safe_path` was added in Python 3.11; fall back to False on older versions.
     return sys.flags.isolated or getattr(sys.flags, "safe_path", False)
 
 
@@ -364,26 +423,42 @@ def run_file():
     # if the target is a file (rather than a directory), it does not add its
     # parent directory to sys.path. Thus, importing other modules from the
     # same directory is broken unless sys.path is patched here.
-    # In isolated / safe-path mode, Python itself doesn't add the script directory,
-    # so don't do it here either.
+    #
+    # The "program" target may be a directory (or a zipfile) that contains a
+    # __main__.py, exactly like running `python path/to/dir/`. Importer-backed
+    # targets retain runpy.run_path() semantics while keeping multiprocessing's
+    # main-module aliases aligned. See microsoft/debugpy#268.
 
-    if target is not None and os.path.isfile(target):
+    if os.path.isfile(target):
         if not _skip_sys_path_prepend():
-            target_dir = os.path.dirname(target)
-            sys.path.insert(0, target_dir)
+            dir = os.path.dirname(target)
+            sys.path.insert(0, dir)
     else:
         log.debug("Not a file: {0!r}", target)
 
-    log.describe_environment("Pre-launch environment:")
+    _describe_environment_without_tracing("Pre-launch environment:")
 
+    _ensure_settrace_on_main_thread()
     log.info("Running file {0!r}", target)
-    runpy.run_path(target, run_name="__main__")
+    # CPython's command line makes the main script's __file__ an absolute path
+    # (bpo-20443, Python 3.9+). runpy.run_path() uses the path exactly as given,
+    # so when the program is launched with a relative "program" + "cwd", __file__
+    # would otherwise stay relative - unlike running the script directly with
+    # Python. Absolutize the path so __file__ (and the code object's co_filename)
+    # match the interpreter's own behavior. sys.argv[0] is left as-given by
+    # start_debugging(), which also matches CPython. See gh-1499.
+    run_target = os.path.abspath(target) if os.path.isfile(target) else target
+
+    importer = get_importer(run_target)
+    if importer is None or _is_legacy_null_importer(importer):
+        _run_file_as_main(run_target)
+    else:
+        _run_importer_path_as_main(run_target)
 
 
 def run_module():
-    # Add current directory to path, like Python itself does for -m, unless
-    # it's suppressed by isolated / safe-path mode. This must be in place before
-    # trying to use find_spec below to resolve submodules.
+    # Add current directory to path, like Python itself does for -m. This must
+    # be in place before trying to use find_spec below to resolve submodules.
     if not _skip_sys_path_prepend():
         sys.path.insert(0, str(""))
 
@@ -391,165 +466,105 @@ def run_module():
     # actually invoking it.
     argv_0 = sys.argv[0]
     try:
-        spec = None if options.target is None else find_spec(options.target)
+        spec = find_spec(options.target)
         if spec is not None:
             argv_0 = spec.origin
     except Exception:
         log.swallow_exception("Error determining module path for sys.argv")
 
     start_debugging(argv_0)
-    log.describe_environment("Pre-launch environment:")
+    _describe_environment_without_tracing("Pre-launch environment:")
+    _ensure_settrace_on_main_thread()
     log.info("Running module {0!r}", options.target)
+
+    pytest_plugin: AbstractContextManager[None] = nullcontext()
+    if options.target == "pytest" and Adapter.connected_event.is_set():
+        from debugpy.server.tracing import tracer
+
+        adapter = Adapter.instance
+        if adapter is not None and tracer._engine.owns_current_thread_trace():
+            from debugpy.server import _pytest_coverage
+
+            pytest_plugin = _pytest_coverage.install(adapter)
 
     # Docs say that runpy.run_module is equivalent to -m, but it's not actually
     # the case for packages - -m sets __name__ to "__main__", but run_module sets
     # it to "pkg.__main__". This breaks everything that uses the standard pattern
     # __name__ == "__main__" to detect being run as a CLI app. On the other hand,
     # runpy._run_module_as_main is a private function that actually implements -m.
-    try:
-        run_module_as_main = runpy._run_module_as_main
-    except AttributeError:
-        log.warning("runpy._run_module_as_main is missing, falling back to run_module.")
-        runpy.run_module(options.target, alter_sys=True)
-    else:
-        run_module_as_main(options.target, alter_argv=True)
+    with pytest_plugin:
+        try:
+            run_module_as_main = runpy._run_module_as_main
+        except AttributeError:
+            log.warning(
+                "runpy._run_module_as_main is missing, falling back to run_module."
+            )
+            runpy.run_module(options.target, alter_sys=True)
+        else:
+            run_module_as_main(options.target, alter_argv=True)
 
 
 def run_code():
-    if options.target is not None:
-        # Add current directory to path, like Python itself does for -c,
-        # unless it's suppressed by isolated / safe-path mode.
-        if not _skip_sys_path_prepend():
-            sys.path.insert(0, str(""))
-        code = compile(options.target, str("<string>"), str("exec"))
+    # Add current directory to path, like Python itself does for -c.
+    if not _skip_sys_path_prepend():
+        sys.path.insert(0, str(""))
+    code = compile(options.target, str("<string>"), str("exec"))
 
-        start_debugging(str("-c"))
+    start_debugging(str("-c"))
 
-        log.describe_environment("Pre-launch environment:")
-        log.info("Running code:\n\n{0}", options.target)
+    _describe_environment_without_tracing("Pre-launch environment:")
+    _ensure_settrace_on_main_thread()
+    log.info("Running code:\n\n{0}", options.target)
 
-        # Like "python -c", run the code as the __main__ module, so that __name__ is
-        # "__main__" and the classes and functions it defines can be pickled.
-        with runpy._TempModule("__main__") as main_module:
-            eval(code, main_module.module.__dict__)
-    else:
-        log.error("No target to run.")
+    # Keep the target's main module available through interpreter shutdown,
+    # when threads and atexit callbacks can still use it for pickling.
+    main_module = ModuleType("__main__")
+    main_module.__dict__.update(__builtins__=builtins, __loader__=BuiltinImporter)
+    previous_main = sys.modules.get("__main__")
+    sys.modules["__main__"] = main_module
+    if previous_main is not None and sys.modules.get("__mp_main__") is previous_main:
+        sys.modules["__mp_main__"] = main_module
+    exec(code, main_module.__dict__)
 
 
 def attach_to_pid():
-    pid = options.target
-    log.info("Attaching to process with PID={0}", pid)
-
-    encode = lambda s: list(bytearray(s.encode("utf-8"))) if s is not None else None
-
-    script_dir = os.path.dirname(debugpy.server.__file__)
-    assert os.path.exists(script_dir)
-    script_dir = encode(script_dir)
-
-    setup = {
-        "mode": options.mode,
-        "address": options.address,
-        "wait_for_client": options.wait_for_client,
-        "log_to": options.log_to,
-        "adapter_access_token": options.adapter_access_token,
-    }
-    setup = encode(json.dumps(setup))
-
-    # __import__ rather than an import statement, which PEP 810 lazy imports could
-    # defer past `del sys.path[0]`. The name is encoded because pydevd rejects quotes.
-    python_code = """
-import codecs;
-import json;
-import sys;
-
-decode = lambda s: codecs.utf_8_decode(bytearray(s))[0] if s is not None else None;
-
-script_dir = decode({script_dir});
-setup = json.loads(decode({setup}));
-
-sys.path.insert(0, script_dir);
-attach_pid_injected = __import__(decode({module}));
-del sys.path[0];
-
-attach_pid_injected.attach(setup);
-"""
-    python_code = (
-        python_code.replace("\r", "")
-        .replace("\n", "")
-        .format(
-            script_dir=script_dir, setup=setup, module=encode("attach_pid_injected")
-        )
+    """Attach debugpy to a running Python process.
+    
+    Uses sys.remote_exec (Python 3.14+) as the primary mechanism,
+    falling back to native injection for older Python versions
+    or if sys.remote_exec fails.
+    """
+    from debugpy.server import attach_to_pid as attach_module
+    
+    attach_module.attach(
+        pid=options.target,
+        mode=options.mode,
+        address=options.address,
+        wait_for_client=options.wait_for_client,
+        log_to=options.log_to,
+        adapter_access_token=options.adapter_access_token,
+        config=options.config,
+        linux_attach_prefer_lldb=options.linux_attach_prefer_lldb,
     )
 
-    # attempt pep 768 style code injection
-    if (not options.disable_sys_remote_exec) and hasattr(sys, "remote_exec"):
-        tmp_file_path = ""
-        try:
-            import tempfile
 
-            with tempfile.NamedTemporaryFile(delete=False) as tmp_file:
-                tmp_file_path = tmp_file.name
-                log.info(
-                    "Attempting to inject code at '{tmp_file_path}' using sys.remote_exec()",
-                    tmp_file_path=tmp_file_path,
-                )
-                tmp_file.write(python_code.encode())
-                tmp_file.write(
-                    """import os;os.remove({tmp_file_path!r});""".format(
-                        tmp_file_path=tmp_file_path
-                    ).encode()
-                )
-                tmp_file.flush()
-                tmp_file.close()
-                sys.remote_exec(pid, tmp_file_path)
-            return
-        except Exception as e:
-            if os.path.exists(tmp_file_path):
-                os.remove(tmp_file_path)
-            log.warning(
-                'Injecting code using sys.remote_exec() failed with error:\n"{e}"\nWill reattempt using pydevd.\n',
-                e=e,
-            )
-
-    log.info("Code to be injected: \n{0}", python_code.replace(";", ";\n"))
-
-    # pydevd restriction on characters in injected code.
-    assert not (
-        {'"', "'", "\r", "\n"} & set(python_code)
-    ), "Injected code should not contain any single quotes, double quotes, or newlines."
-
-    pydevd_attach_to_process_path = os.path.join(
-        os.path.dirname(pydevd.__file__), "pydevd_attach_to_process"
-    )
-
-    assert os.path.exists(pydevd_attach_to_process_path)
-    sys.path.append(pydevd_attach_to_process_path)
-
-    # Propagate the lldb preference down to add_code_to_python_process, which reads
-    # PYDEVD_ATTACH_PREFER_LLDB at call time to decide whether to prefer lldb (falling
-    # back to gdb) when injecting on Linux.
-    if options.linux_attach_prefer_lldb:
-        os.environ["PYDEVD_ATTACH_PREFER_LLDB"] = "1"
-
-    try:
-        import add_code_to_python_process  # noqa
-
-        log.info("Injecting code into process with PID={0} ...", pid)
-        add_code_to_python_process.run_python_code(
-            pid,
-            python_code,
-            connect_debugger_tracing=True,
-            show_debug_info=int(os.getenv("DEBUGPY_ATTACH_BY_PID_DEBUG_INFO", "0")),
-        )
-    except Exception:
-        log.reraise_exception("Code injection into PID={0} failed:", pid)
-    log.info("Code injection into PID={0} completed.", pid)
+def _system_exit_code(code):
+    if code is None:
+        return 0
+    if not isinstance(code, int):
+        return 1
+    code = int.__index__(code)
+    # Larger integers have different overflow behavior across CPython versions.
+    if not -(1 << 31) <= code < (1 << 31):
+        log.info("Exit status unavailable for an out-of-range SystemExit code.")
+        return None
+    return code if sys.platform == "win32" else code & 0xFF
 
 
 def main():
     original_argv = list(sys.argv)
     try:
-        parse_args()
+        parse_argv()
     except Exception as exc:
         print(str(HELP) + str("\nError: ") + str(exc), file=sys.stderr)
         sys.exit(2)
@@ -563,20 +578,68 @@ def main():
 
     log.info(
         str("sys.argv before parsing: {0!r}\n" "         after parsing:  {1!r}"),
-        original_argv,
-        sys.argv,
+        util.redact_argv_tokens(original_argv),
+        util.redact_argv_tokens(sys.argv),
     )
 
+    exit_code = None
+
+    def report_exit():
+        adapter = Adapter.instance
+        if (
+            exit_code is None
+            or adapter is None
+            or not adapter._has_started
+            or not _adapter_belongs_to_current_process(adapter)
+        ):
+            return
+        channel = adapter.channel
+        if channel is None:
+            log.info("Could not report debuggee exit status: channel is unavailable.")
+            return
+        drained = False
+        try:
+            adapter._disable_output_redirection()
+            channel.send_event("exited", {"exitCode": exit_code}, close_write=True)
+            drained = True
+            _drain_channel_on_exit(
+                channel,
+                grace_timeout=_EXIT_GRACE_TIMEOUT,
+                disconnect_timeout=_EXIT_DISCONNECT_TIMEOUT,
+            )
+        except messaging.JsonIOError:
+            log.swallow_exception("Could not report debuggee exit status", level="info")
+        finally:
+            if not drained:
+                _close_channel_on_exit(channel)
+
+    if options.target_kind != "pid":
+        # Register _shutdown_adapter_on_exit before report_exit even under PEP
+        # 810 lazy imports so LIFO runs report_exit first.
+        _ensure_exit_shutdown_registered()
+        # Run after non-daemon threads and target-registered atexit handlers.
+        # Earlier startup handlers can still run after this one under LIFO.
+        atexit.register(report_exit)
+
     try:
-        if options.target_kind is not None:
-            run = {
-                "file": run_file,
-                "module": run_module,
-                "code": run_code,
-                "pid": attach_to_pid,
-            }[options.target_kind]
-            run()
+        run = {
+            "file": run_file,
+            "module": run_module,
+            "code": run_code,
+            "pid": attach_to_pid,
+        }[options.target_kind]
+        run()
     except SystemExit as exc:
+        exit_code = _system_exit_code(exc.code)
         log.reraise_exception(
             "Debuggee exited via SystemExit: {0!r}", exc.code, level="debug"
         )
+    except KeyboardInterrupt:
+        # CPython may re-raise SIGINT; the resulting status is platform-dependent.
+        log.info("Exit status unavailable for an interrupted debuggee.")
+        raise
+    except BaseException:
+        exit_code = 1
+        raise
+    else:
+        exit_code = 0

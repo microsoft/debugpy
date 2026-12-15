@@ -5,6 +5,7 @@
 import os
 import re
 import threading
+import time
 
 from debugpy.common import log
 
@@ -24,6 +25,9 @@ class CapturedOutput(object):
 
     def __str__(self):
         return f"CapturedOutput[{self.session.id}]"
+
+    def __contains__(self, name):
+        return name in self._chunks
 
     def _worker(self, fd, name):
         chunks = self._chunks[name]
@@ -62,9 +66,13 @@ class CapturedOutput(object):
         if not self._worker_threads:
             return
         log.debug("Waiting for remaining {0} output...", self.session.debuggee_id)
+        deadline = None if timeout is None else time.monotonic() + timeout
         for t in self._worker_threads:
-            t.join(timeout)
-        self._worker_threads[:] = []
+            remaining = (
+                None if deadline is None else max(0, deadline - time.monotonic())
+            )
+            t.join(remaining)
+        self._worker_threads[:] = [t for t in self._worker_threads if t.is_alive()]
 
     def _output(self, which, encoding, lines):
         try:

@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/microsoft/debugpy2/benchmarks/schema-v2",
+  "title": "Neutral debugger performance report, version 2",
+  "type": "object",
+  "required": [
+    "schema_version", "status", "started_at", "finished_at", "settings",
+    "host", "workload_sha256", "driver_fingerprint", "identities",
+    "configuration_order", "samples", "summary", "common_dap",
+    "environment_policy", "resources", "limitations"
+  ],
+  "properties": {
+    "schema_version": {"const": 2},
+    "status": {
+      "enum": ["incomplete", "failed", "inconclusive", "regression", "within_threshold"]
+    },
+    "started_at": {"type": "string", "format": "date-time"},
+    "finished_at": {"type": "string", "format": "date-time"},
+    "settings": {"type": "object"},
+    "host": {"type": "object"},
+    "workload_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "driver_fingerprint": {"$ref": "#/$defs/fingerprint"},
+    "identities": {
+      "type": "object",
+      "additionalProperties": {"type": "object"}
+    },
+    "configuration_order": {"type": "array", "items": {"type": "object"}},
+    "samples": {"type": "array", "items": {"$ref": "#/$defs/sample"}},
+    "summary": {"type": "array", "items": {"$ref": "#/$defs/summary"}},
+    "failure": {"$ref": "#/$defs/failure"},
+    "common_dap": {"type": "object"},
+    "environment_policy": {"type": "object"},
+    "resources": {
+      "type": "object",
+      "required": ["source", "scope"],
+      "properties": {
+        "source": {"enum": ["windows_job", "none", "posix_wait4"]},
+        "scope": {"const": "sample"}
+      },
+      "additionalProperties": false
+    },
+    "limitations": {"type": "array", "items": {"type": "string"}}
+  },
+  "$defs": {
+    "fingerprint": {
+      "type": "object",
+      "required": ["sha256", "files"],
+      "properties": {
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "files": {"type": "integer", "minimum": 1}
+      }
+    },
+    "failure": {
+      "type": ["object", "null"],
+      "required": ["type", "message"],
+      "properties": {"type": {"type": "string"}, "message": {"type": "string"}}
+    },
+    "sample_resources": {
+      "type": "object",
+      "oneOf": [
+        {
+          "required": [
+            "status", "user_cpu_100ns", "kernel_cpu_100ns", "total_processes",
+            "active_processes", "terminated_processes", "peak_job_memory_bytes"
+          ],
+          "properties": {
+            "status": {"const": "collected"},
+            "user_cpu_100ns": {"type": "integer", "minimum": 0},
+            "kernel_cpu_100ns": {"type": "integer", "minimum": 0},
+            "total_processes": {"type": "integer", "minimum": 0},
+            "active_processes": {"type": "integer", "minimum": 0},
+            "terminated_processes": {"type": "integer", "minimum": 0},
+            "peak_job_memory_bytes": {"type": "integer", "minimum": 0}
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["status", "cpu_time_ns", "cpu_scope"],
+          "properties": {
+            "status": {"const": "collected"},
+            "cpu_time_ns": {"type": "integer", "minimum": 0},
+            "cpu_scope": {"enum": ["contained_tree", "root_and_waited_descendants"]}
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["status", "reason"],
+          "properties": {
+            "status": {"const": "not_collected"},
+            "reason": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
+        },
+        {
+          "required": ["status", "error"],
+          "properties": {
+            "status": {"const": "error"},
+            "error": {"type": "object", "$ref": "#/$defs/failure"}
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "sample": {
+      "type": "object",
+      "required": [
+        "index", "phase", "control_position", "cell", "workload", "iterations",
+        "mode", "status", "metrics_ns", "correctness", "transcript", "markers",
+        "stdout", "stderr", "failure", "cleanup", "root_exit_code", "resources"
+      ],
+      "properties": {
+        "index": {"type": "integer", "minimum": 0},
+        "phase": {"enum": ["calibration", "warmup", "measurement"]},
+        "control_position": {"enum": ["before", "after", null]},
+        "cell": {"enum": ["plain", "baseline", "candidate"]},
+        "workload": {"enum": ["lines", "calls", "exceptions", "stdlib"]},
+        "iterations": {"type": "integer", "minimum": 1},
+        "mode": {
+          "enum": ["plain", "imported", "listening", "attached", "unreachable", "interactive"]
+        },
+        "status": {"enum": ["passed", "failed"]},
+        "metrics_ns": {
+          "type": "object",
+          "additionalProperties": {"type": "integer", "minimum": 1}
+        },
+        "correctness": {
+          "type": "object", "required": ["passed"],
+          "properties": {"passed": {"type": "boolean"}}
+        },
+        "transcript": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["direction", "at_ns", "message"],
+            "properties": {
+              "direction": {"enum": ["send", "receive"]},
+              "at_ns": {"type": "integer", "minimum": 1},
+              "body_bytes": {"type": "integer", "minimum": 1},
+              "message": {"type": "object"}
+            }
+          }
+        },
+        "markers": {"type": "array", "items": {"type": "object"}},
+        "stdout": {"type": "string"},
+        "stderr": {"type": "string"},
+        "failure": {"$ref": "#/$defs/failure"},
+        "cleanup": {
+          "type": "object", "required": ["complete"],
+          "properties": {
+            "complete": {"type": "boolean"},
+            "directory_error": {"$ref": "#/$defs/failure"}
+          }
+        },
+        "root_exit_code": {"type": ["integer", "null"]},
+        "resources": {"$ref": "#/$defs/sample_resources"}
+      }
+    },
+    "ratio": {
+      "type": "object",
+      "required": ["median_ratio", "ci95"],
+      "properties": {
+        "median_ratio": {"type": "number", "exclusiveMinimum": 0},
+        "ci95": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"type": "number", "exclusiveMinimum": 0}
+        },
+        "median_difference_ns": {"type": "number"},
+        "difference_ci95_ns": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"type": "number"}
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "workload", "mode", "cell", "metric", "count", "median_ns",
+        "p90_ns", "p95_ns", "p99_ns", "median_ci95_ns", "relative_spread"
+      ],
+      "properties": {
+        "workload": {"type": "string"},
+        "mode": {"type": "string"},
+        "cell": {"type": "string"},
+        "metric": {"type": "string"},
+        "count": {"type": "integer", "minimum": 1},
+        "median_ns": {"type": "number", "exclusiveMinimum": 0},
+        "p90_ns": {"type": "number", "exclusiveMinimum": 0},
+        "p95_ns": {"type": "number", "exclusiveMinimum": 0},
+        "p99_ns": {"type": "number", "exclusiveMinimum": 0},
+        "median_ci95_ns": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"type": "number", "exclusiveMinimum": 0}
+        },
+        "relative_spread": {"type": "number", "minimum": 0},
+        "over_plain": {"$ref": "#/$defs/ratio"},
+        "over_baseline": {"$ref": "#/$defs/ratio"},
+        "verdict": {
+          "enum": [
+            "unstable_controls", "insufficient_samples", "unstable_samples",
+            "regression", "within_threshold", "non_equivalent_work", "inconclusive_interval"
+          ]
+        }
+      }
+    }
+  }
+}

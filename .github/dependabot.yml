@@ -18,8 +18,6 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
-    labels:
-      - "dependencies"
     groups:
       python-test-dependencies:
         patterns:
@@ -31,8 +29,6 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
-    labels:
-      - "dependencies"
     groups:
       github-actions:
         patterns:

@@ -1,0 +1,632 @@
+# CI workflow for debugpy v2
+# Quick smoke tests on push/PR: Ubuntu 3.10+3.15,
+# Windows (x64) 3.10+3.15, Windows ARM64 3.15,
+# macOS 3.10+3.15
+# For full cross-platform/cross-version coverage, see full-tests.yml
+
+name: CI
+
+on:
+  push:
+    branches: [main, release/*]
+  pull_request:
+    branches: [main, release/*]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint [CI]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - run: pip install ruff
+      - run: ruff check .
+
+  portable-wheel:
+    name: Build portable wheel [CI]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build and verify the portable wheel
+        env:
+          CC: /bin/false
+          DEBUGPY_BUILD_PORTABLE: "1"
+        run: |
+          python -m pip install build
+          python -m build --wheel
+          python - <<'PY'
+          from email.parser import BytesParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheel, = Path('dist').glob('*.whl')
+          assert wheel.name.endswith('-py3-none-any.whl'), wheel
+          with ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+              metadata, = (name for name in names if name.endswith('.dist-info/METADATA'))
+              info = BytesParser().parsebytes(archive.read(metadata))
+              assert info['Requires-Python'] == '>=3.10', info['Requires-Python']
+              tags = BytesParser().parsebytes(archive.read(metadata.removesuffix('METADATA') + 'WHEEL'))
+              assert tags['Root-Is-Purelib'] == 'true', tags
+              assert tags.get_all('Tag') == ['py3-none-any'], tags
+              binaries = {name for name in names if name.endswith(('.so', '.pyd', '.dll', '.dylib'))}
+              assert not binaries, binaries
+              required = {
+                  'debugpy/py.typed',
+                  'debugpy/server/_attach_pid_worker.py',
+                  'debugpy/server/_subprocess_bootstrap/sitecustomize.py',
+                  'debugpy/server/injection/windows/__init__.py',
+              }
+              assert required <= names, required - names
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-py3-none-any
+          path: dist/*-py3-none-any.whl
+          if-no-files-found: error
+
+  portable-wheel-smoke:
+    name: Portable wheel (${{ matrix.os }}, py${{ matrix.python }}${{ matrix.non_latin && ', non-Latin paths' || '' }}) [CI]
+    needs: portable-wheel
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+            test: tests/debugpy/test_breakpoints.py::test_path_with_ampersand[launch-program]
+          - os: ubuntu-latest
+            python: "3.14"
+            test: tests/debugpy/test_remote_exec_attach.py::test_attach_pid_remote_exec_stepping[program-interpreter-adapter]
+          - os: windows-latest
+            python: "3.14"
+            test: tests/debugpy/test_remote_exec_attach.py::test_attach_pid_remote_exec_stepping[program-launcher-adapter]
+          - os: ubuntu-latest
+            python: "3.14"
+            non_latin: true
+          - os: macos-latest
+            python: "3.14"
+            architecture: arm64
+            non_latin: true
+          - os: windows-latest
+            python: "3.14"
+            non_latin: true
+          - os: windows-11-arm
+            python: "3.14"
+            architecture: arm64
+            non_latin: true
+    env:
+      CHECKOUT_PATH: ${{ matrix.non_latin && '作業場所' || '.' }}
+      VENV_NAME: ${{ matrix.non_latin && '설치환경' || 'portable-wheel-env' }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+          path: ${{ env.CHECKOUT_PATH }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          architecture: ${{ matrix.architecture || 'x64' }}
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-py3-none-any
+          path: dist
+
+      - name: Allow the Linux PID-attach smoke test to inspect its debuggee
+        if: runner.os == 'Linux' && matrix.python == '3.14' && matrix.non_latin != true
+        run: sudo sysctl kernel.yama.ptrace_scope=0
+
+      - name: Test the installed portable wheel
+        shell: bash
+        env:
+          DEBUGPY_TEST: "1"
+          SMOKE_TEST: ${{ matrix.test || 'tests/debugpy/test_breakpoints.py::test_non_latin_install_paths' }}
+          DEBUGPY_TEST_NON_LATIN_PATHS: ${{ matrix.non_latin && '1' || '' }}
+        run: |
+          wheels=("$GITHUB_WORKSPACE"/dist/*-py3-none-any.whl)
+          if [[ ${#wheels[@]} != 1 || ! -f "${wheels[0]}" ]]; then
+            echo "Expected exactly one portable wheel: ${wheels[*]}" >&2
+            exit 1
+          fi
+          cd "$RUNNER_TEMP"
+          python -m venv "$VENV_NAME"
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            venv_python="./$VENV_NAME/Scripts/python.exe"
+          else
+            venv_python="./$VENV_NAME/bin/python"
+          fi
+          "$venv_python" -m pip install --no-deps "${wheels[0]}"
+          "$venv_python" -m pip install pytest pytest-timeout psutil
+          "$venv_python" -I -c '
+          from pathlib import Path
+          import sysconfig
+          import debugpy
+          package = Path(debugpy.__file__).resolve()
+          assert package == Path(sysconfig.get_path("purelib")).resolve() / "debugpy" / "__init__.py", package
+          '
+          "$venv_python" -I -Xfrozen_modules=off -m pytest -v --junitxml=portable-wheel-results.xml \
+            "$GITHUB_WORKSPACE/$CHECKOUT_PATH/$SMOKE_TEST"
+          "$venv_python" -c '
+          from xml.etree import ElementTree as ET
+          cases = ET.parse("portable-wheel-results.xml").findall(".//testcase")
+          if len(cases) != 1 or any(cases[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+              raise SystemExit("Expected the installed-wheel smoke test to pass without skipping")
+          '
+
+  test:
+    name: "${{ matrix.group.name }} (${{ matrix.os }}, py${{ matrix.python-version }}) [CI]"
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.15"]
+        group:
+          - name: core
+            paths: >-
+              tests/debugpy/test_breakpoints.py
+              tests/debugpy/test_debugger_properties.py
+              tests/debugpy/test_step.py
+              tests/debugpy/test_fine_grained_execution.py
+              tests/debugpy/test_data_breakpoints.py
+              tests/debugpy/test_stack_metadata.py::test_source_location_changes_after_step
+              tests/debugpy/test_source_mapping.py
+              tests/debugpy/test_source_references.py
+              tests/debugpy/test_autoreload.py
+              tests/debugpy/test_run.py
+              tests/debugpy/test_evaluate.py
+              tests/debugpy/test_memory.py
+              tests/debugpy/test_output.py
+              tests/debugpy/test_log.py
+              tests/debugpy/test_args.py
+              tests/debugpy/test_completions.py
+              tests/debugpy/test_cli_args.py
+              tests/debugpy/test_env.py
+              tests/debugpy/test_input.py
+              tests/debugpy/test_stop_on_entry.py
+              tests/debugpy/test_threads.py
+              tests/debugpy/test_disconnect.py
+              tests/debugpy/test_system_info.py
+              tests/debugpy/test_vs_specific.py
+          - name: exceptions
+            paths: >-
+              tests/debugpy/test_exception.py
+              tests/debugpy/test_trigger_exception_handler.py
+              tests/debugpy/test_exclude_rules.py
+              tests/debugpy/test_justmycode.py
+              tests/debugpy/test_tracing.py
+              tests/debugpy/test_sys_monitoring_execution_flow.py
+              tests/debugpy/test_docstrings.py
+              tests/debugpy/test_numpy.py
+              tests/debugpy/test_pandas.py
+              tests/debugpy/test_path_mapping.py
+              tests/debugpy/test_source_paths.py
+          - name: unit
+            paths: >-
+              tests/tests/
+              tests/debugpy/test_api.py
+              tests/debugpy/adapter/
+              tests/debugpy/common/
+              tests/debugpy/server/inspect/
+              tests/debugpy/server/test_cli.py
+              tests/debugpy/server/test_output_redirect.py
+          - name: integration
+            paths: >-
+              tests/debugpy/test_multiproc.py
+              tests/debugpy/test_flask.py
+              tests/debugpy/test_django.py
+              tests/debugpy/test_gevent.py
+          - name: attach
+            paths: >-
+              tests/debugpy/test_attach.py
+              tests/debugpy/test_remote_exec_attach.py
+              tests/debugpy/test_shutdown.py
+              tests/debugpy/test_terminate.py
+              tests/debugpy/server/test_attach_to_pid.py
+              tests/debugpy/server/test_pid_attach_recovery.py
+              tests/debugpy/test_lazy_imports.py
+        include:
+          # Windows 3.15: core + unit + attach
+          - os: windows-latest
+            python-version: "3.15"
+            group:
+              name: core
+              paths: >-
+                tests/debugpy/test_breakpoints.py
+                tests/debugpy/test_debugger_properties.py
+                tests/debugpy/test_step.py
+                tests/debugpy/test_fine_grained_execution.py
+                tests/debugpy/test_data_breakpoints.py
+                tests/debugpy/test_stack_metadata.py::test_source_location_changes_after_step
+                tests/debugpy/test_source_mapping.py
+                tests/debugpy/test_source_references.py
+                tests/debugpy/test_autoreload.py
+                tests/debugpy/test_run.py
+                tests/debugpy/test_evaluate.py
+                tests/debugpy/test_memory.py
+                tests/debugpy/test_output.py
+                tests/debugpy/test_log.py
+                tests/debugpy/test_args.py
+                tests/debugpy/test_completions.py
+                tests/debugpy/test_cli_args.py
+                tests/debugpy/test_env.py
+                tests/debugpy/test_input.py
+                tests/debugpy/test_stop_on_entry.py
+                tests/debugpy/test_threads.py
+                tests/debugpy/test_disconnect.py
+                tests/debugpy/test_system_info.py
+                tests/debugpy/test_vs_specific.py
+          - os: windows-latest
+            python-version: "3.15"
+            group:
+              name: unit
+              paths: >-
+                tests/tests/
+                tests/debugpy/test_api.py
+                tests/debugpy/adapter/
+                tests/debugpy/common/
+                tests/debugpy/server/inspect/
+                tests/debugpy/server/test_cli.py
+                tests/debugpy/server/test_output_redirect.py
+          - os: windows-latest
+            python-version: "3.15"
+            group:
+              name: attach
+              paths: >-
+                tests/debugpy/test_attach.py
+                tests/debugpy/test_restart.py
+                tests/debugpy/test_remote_exec_attach.py
+                tests/debugpy/test_path_mapping.py::test_cross_os_remote_paths
+                tests/debugpy/test_shutdown.py
+                tests/debugpy/test_terminate.py
+                tests/debugpy/server/test_attach_to_pid.py
+                tests/debugpy/server/test_pid_attach_recovery.py
+                tests/debugpy/test_lazy_imports.py
+          # Windows 3.10: attach (settrace engine + DLL injection)
+          - os: windows-latest
+            python-version: "3.10"
+            group:
+              name: attach
+              paths: >-
+                tests/debugpy/test_attach.py
+                tests/debugpy/test_restart.py
+                tests/debugpy/test_remote_exec_attach.py
+                tests/debugpy/test_path_mapping.py::test_cross_os_remote_paths
+                tests/debugpy/test_shutdown.py
+                tests/debugpy/test_terminate.py
+                tests/debugpy/server/test_attach_to_pid.py
+                tests/debugpy/server/test_pid_attach_recovery.py
+                tests/debugpy/test_lazy_imports.py
+                tests/tests/test_windows_injection.py
+          # Windows ARM64 3.15: core + unit + attach
+          - os: windows-11-arm
+            python-version: "3.15"
+            group:
+              name: core
+              paths: >-
+                tests/debugpy/test_breakpoints.py
+                tests/debugpy/test_debugger_properties.py
+                tests/debugpy/test_step.py
+                tests/debugpy/test_fine_grained_execution.py
+                tests/debugpy/test_data_breakpoints.py
+                tests/debugpy/test_stack_metadata.py::test_source_location_changes_after_step
+                tests/debugpy/test_source_mapping.py
+                tests/debugpy/test_source_references.py
+                tests/debugpy/test_autoreload.py
+                tests/debugpy/test_run.py
+                tests/debugpy/test_evaluate.py
+                tests/debugpy/test_memory.py
+                tests/debugpy/test_output.py
+                tests/debugpy/test_log.py
+                tests/debugpy/test_args.py
+                tests/debugpy/test_completions.py
+                tests/debugpy/test_cli_args.py
+                tests/debugpy/test_env.py
+                tests/debugpy/test_input.py
+                tests/debugpy/test_stop_on_entry.py
+                tests/debugpy/test_threads.py
+                tests/debugpy/test_disconnect.py
+                tests/debugpy/test_system_info.py
+                tests/debugpy/test_vs_specific.py
+          - os: windows-11-arm
+            python-version: "3.15"
+            group:
+              name: unit
+              paths: >-
+                tests/tests/
+                tests/debugpy/test_api.py
+                tests/debugpy/adapter/
+                tests/debugpy/common/
+                tests/debugpy/server/inspect/
+                tests/debugpy/server/test_cli.py
+                tests/debugpy/server/test_output_redirect.py
+          - os: windows-11-arm
+            python-version: "3.15"
+            group:
+              name: attach
+              paths: >-
+                tests/debugpy/test_attach.py
+                tests/debugpy/test_restart.py
+                tests/debugpy/test_remote_exec_attach.py
+                tests/debugpy/test_path_mapping.py::test_cross_os_remote_paths
+                tests/debugpy/test_shutdown.py
+                tests/debugpy/test_terminate.py
+                tests/debugpy/server/test_attach_to_pid.py
+                tests/debugpy/server/test_pid_attach_recovery.py
+                tests/debugpy/test_lazy_imports.py
+          # macOS 3.15: core + unit + attach
+          - os: macos-latest
+            python-version: "3.15"
+            group:
+              name: core
+              paths: >-
+                tests/debugpy/test_breakpoints.py
+                tests/debugpy/test_debugger_properties.py
+                tests/debugpy/test_step.py
+                tests/debugpy/test_fine_grained_execution.py
+                tests/debugpy/test_data_breakpoints.py
+                tests/debugpy/test_stack_metadata.py::test_source_location_changes_after_step
+                tests/debugpy/test_source_mapping.py
+                tests/debugpy/test_source_references.py
+                tests/debugpy/test_autoreload.py
+                tests/debugpy/test_run.py
+                tests/debugpy/test_evaluate.py
+                tests/debugpy/test_memory.py
+                tests/debugpy/test_output.py
+                tests/debugpy/test_log.py
+                tests/debugpy/test_args.py
+                tests/debugpy/test_completions.py
+                tests/debugpy/test_cli_args.py
+                tests/debugpy/test_env.py
+                tests/debugpy/test_input.py
+                tests/debugpy/test_stop_on_entry.py
+                tests/debugpy/test_threads.py
+                tests/debugpy/test_disconnect.py
+                tests/debugpy/test_system_info.py
+                tests/debugpy/test_vs_specific.py
+          - os: macos-latest
+            python-version: "3.15"
+            group:
+              name: unit
+              paths: >-
+                tests/tests/
+                tests/debugpy/test_api.py
+                tests/debugpy/adapter/
+                tests/debugpy/common/
+                tests/debugpy/server/inspect/
+                tests/debugpy/server/test_cli.py
+                tests/debugpy/server/test_output_redirect.py
+          - os: macos-latest
+            python-version: "3.15"
+            group:
+              name: attach
+              paths: >-
+                tests/debugpy/test_attach.py
+                tests/debugpy/test_remote_exec_attach.py
+                tests/debugpy/test_path_mapping.py::test_cross_os_remote_paths
+                tests/debugpy/test_shutdown.py
+                tests/debugpy/test_terminate.py
+                tests/debugpy/server/test_attach_to_pid.py
+                tests/debugpy/server/test_pid_attach_recovery.py
+                tests/debugpy/test_lazy_imports.py
+          # macOS 3.10: settrace attach and native helper checks.
+          # Hosted runners skip legacy LLDB PID attachment.
+          - os: macos-latest
+            python-version: "3.10"
+            group:
+              name: attach
+              paths: >-
+                tests/debugpy/test_attach.py
+                tests/debugpy/test_remote_exec_attach.py
+                tests/debugpy/test_path_mapping.py::test_cross_os_remote_paths
+                tests/debugpy/test_shutdown.py
+                tests/debugpy/test_terminate.py
+                tests/debugpy/server/test_attach_to_pid.py
+                tests/debugpy/test_lazy_imports.py
+          # Ubuntu 3.15t: core + lazy imports (free-threaded Python)
+          - os: ubuntu-latest
+            python-version: "3.15t"
+            group:
+              name: core
+              paths: >-
+                tests/debugpy/test_breakpoints.py
+                tests/debugpy/test_debugger_properties.py
+                tests/debugpy/test_step.py
+                tests/debugpy/test_fine_grained_execution.py
+                tests/debugpy/test_data_breakpoints.py
+                tests/debugpy/test_stack_metadata.py::test_source_location_changes_after_step
+                tests/debugpy/test_source_mapping.py
+                tests/debugpy/test_autoreload.py
+                tests/debugpy/test_run.py
+                tests/debugpy/test_evaluate.py
+                tests/debugpy/test_memory.py
+                tests/debugpy/test_output.py
+                tests/debugpy/test_log.py
+                tests/debugpy/test_args.py
+                tests/debugpy/test_completions.py
+                tests/debugpy/test_cli_args.py
+                tests/debugpy/test_env.py
+                tests/debugpy/test_input.py
+                tests/debugpy/test_stop_on_entry.py
+                tests/debugpy/test_threads.py
+                tests/debugpy/test_disconnect.py
+                tests/debugpy/test_terminate.py
+                tests/debugpy/test_lazy_imports.py
+                tests/debugpy/test_system_info.py
+                tests/debugpy/test_vs_specific.py
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+
+      # Windows: set up MSVC and compile native attach DLLs
+      - name: Build attach DLLs (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd # zizmor: ignore[misfeature]
+        run: |
+          REM Prefer VS 2026 while supporting runner images with VS 2022.
+          set "VCVARSALL=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+          if exist "%ProgramFiles%\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" set "VCVARSALL=%ProgramFiles%\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+          call "%VCVARSALL%" ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }} || exit /b 1
+          cd src\debugpy\server\injection\windows
+          call build_dlls.bat ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
+
+      # Linux: build native .so and install gdb for attach tests
+      - name: Build attach .so (Linux)
+        if: runner.os == 'Linux'
+        run: bash src/debugpy/server/injection/posix/build_linux.sh
+
+      - name: Setup gdb and lldb (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq gdb lldb
+          sudo sysctl kernel.yama.ptrace_scope=0
+
+      # macOS: build native .dylib and increase file descriptor limit
+      - name: Build attach .dylib (macOS)
+        if: runner.os == 'macOS'
+        run: bash src/debugpy/server/injection/posix/build_mac.sh
+
+      - name: Increase fd limit (macOS)
+        if: runner.os == 'macOS'
+        run: ulimit -Sn 8192
+
+      - name: Install tox
+        run: python -m pip install tox
+
+      - name: Install test dependencies
+        shell: bash
+        run: |
+          if [[ "${{ matrix.python-version }}" == *t ]]; then
+            python -m pip install -r tests/requirements-base.txt
+          else
+            python -m pip install -r tests/requirements.txt
+          fi
+
+      - name: Run tests
+        run: |
+          if [[ "${{ matrix.python-version }}" == *t ]]; then
+            # Free-threaded builds (e.g. 3.15t) install as python3.15t which
+            # tox can't find. Run pytest directly — setup-python already
+            # put the right interpreter on PATH.
+            python -m pip install -e .
+            python -m pytest \
+              --junitxml="${{ github.workspace }}/test-results.xml" \
+              -o 'timeout=300' \
+              -o 'addopts=-m "not manual"' \
+              -v \
+              ${{ matrix.group.paths }}
+          else
+            TOX_ENV="py$(echo '${{ matrix.python-version }}' | tr -d '.')"
+            python -m tox -e "$TOX_ENV" -- \
+              --junitxml="${{ github.workspace }}/test-results.xml" \
+              -o 'timeout=300' \
+              -o 'addopts=-m "not manual"' \
+              -v \
+              ${{ matrix.group.paths }}
+          fi
+        shell: bash
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.group.name }}-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ${{ github.workspace }}/test-results.xml
+
+      - name: Upload debugpy logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debugpy-logs-${{ matrix.group.name }}-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: tests/_logs/
+          if-no-files-found: warn
+
+  gui:
+    name: "GUI (${{ matrix.os }}, py${{ matrix.python-version }}) [CI]"
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.15"]
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+
+      - name: Install Linux GUI libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libegl1 libgl1 libxkbcommon0 tk8.6 xvfb xauth
+
+      - name: Install GUI test dependencies
+        run: python -m pip install . -r tests/requirements.txt PySide6-Essentials PyQt6 matplotlib
+
+      - name: Run GUI tests
+        shell: bash
+        run: |
+          python -c "import _tkinter"
+          runner=()
+          if [[ "$RUNNER_OS" == Linux ]]; then runner=(xvfb-run -a); fi
+          "${runner[@]}" python -Xfrozen_modules=off -m pytest -n 2 -rs \
+            --junitxml=test-results.xml -o timeout=120 tests/debugpy/test_gui.py
+
+      - name: Upload GUI test results and failure logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gui-results-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: |
+            test-results.xml
+            tests/_logs/

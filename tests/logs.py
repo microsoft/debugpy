@@ -4,25 +4,11 @@
 
 import io
 import os
-import shutil
+import pytest_timeout
 import sys
 
 from debugpy.common import json, log
 
-
-def write_title(title, stream=None, sep="~"):
-    """Write a section title.
-    If *stream* is None sys.stderr will be used, *sep* is used to
-    draw the line.
-    """
-    if stream is None:
-        stream = sys.stderr
-    width, height = shutil.get_terminal_size()
-    fill = int((width - len(title) - 2) / 2)
-    line = " ".join([sep * fill, title, sep * fill])
-    if len(line) < width:
-        line += sep * (width - len(line))
-    stream.write("\n" + line + "\n")
 
 def dump():
     if log.log_dir is None:
@@ -41,5 +27,10 @@ def dump():
                 pass
             else:
                 path = os.path.relpath(path, log.log_dir)
-                write_title(path)
+                # pytest-timeout no longer exposes write_title() in newer versions.
+                # Fall back to a plain header so log dumps still work.
+                if hasattr(pytest_timeout, "write_title"):
+                    pytest_timeout.write_title(path)
+                else:
+                    print("\n===== {0} =====".format(path), file=sys.stderr)
                 print(s, file=sys.stderr)

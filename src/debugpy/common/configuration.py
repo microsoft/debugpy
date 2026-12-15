@@ -1,0 +1,65 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License. See LICENSE in the project root
+# for license information.
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Literal
+
+
+GUI_OPTIONS = {
+    "qt": ("none", "auto", "pyside6", "pyqt6"),
+    "guiEventLoop": ("none", "qt", "qt6", "tk", "matplotlib"),
+}
+
+DictKeyOrder = Literal["insertion", "sorted"]
+DICT_KEY_ORDER_OPTIONS: tuple[DictKeyOrder, ...] = ("insertion", "sorted")
+
+
+def validate_gui_option(name: str, value: object) -> str:
+    if not isinstance(value, str) or value not in GUI_OPTIONS[name]:
+        supported = ", ".join(GUI_OPTIONS[name])
+        raise ValueError(f"{name!r} must be one of: {supported} (got {value!r})")
+    return value
+
+
+def validate_dict_key_order(value: object) -> DictKeyOrder:
+    if not isinstance(value, str) or value not in DICT_KEY_ORDER_OPTIONS:
+        supported = ", ".join(DICT_KEY_ORDER_OPTIONS)
+        raise ValueError(f"'dictKeyOrder' must be one of: {supported} (got {value!r})")
+    return value
+
+
+def validate_adjust_breakpoint_lines(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"'adjustBreakpointLines' must be a boolean (got {value!r})")
+    return value
+
+
+def validate_integration_options(options: Mapping[str, object]) -> None:
+    for name in GUI_OPTIONS:
+        if name in options:
+            validate_gui_option(name, options[name])
+    if "dictKeyOrder" in options:
+        validate_dict_key_order(options["dictKeyOrder"])
+    if "adjustBreakpointLines" in options:
+        validate_adjust_breakpoint_lines(options["adjustBreakpointLines"])
+    formatter = options.get("debugConsoleFormatter", "default")
+    if not isinstance(formatter, str) or formatter not in ("default", "rich"):
+        raise ValueError(
+            f"'debugConsoleFormatter' must be one of: default, rich (got {formatter!r})"
+        )
+    if "debugConsoleBreakpoints" in options and not isinstance(
+        options["debugConsoleBreakpoints"], bool
+    ):
+        raise ValueError(
+            "'debugConsoleBreakpoints' must be a boolean "
+            f"(got {options['debugConsoleBreakpoints']!r})"
+        )
+    if "gevent" in options and options["gevent"] is not False:
+        raise ValueError(
+            "'gevent' must be omitted or false; debugpy has no gevent enable switch. "
+            "Remove the option and initialize debugpy with listen()/connect() before "
+            "gevent.monkey.patch_all(). See README.md#gevent-compatibility."
+        )

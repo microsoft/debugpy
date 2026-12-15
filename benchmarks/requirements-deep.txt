@@ -1,0 +1,5 @@
+# Keep the fixture stack identical for both debuggers. No pytest plugins are
+# auto-loaded by the debuggee.
+pytest==9.1.1
+Flask==3.1.3
+psutil==7.2.2

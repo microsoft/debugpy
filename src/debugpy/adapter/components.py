@@ -3,16 +3,16 @@
 # for license information.
 
 import functools
-from typing import TYPE_CHECKING, Type, TypeVar, Union, cast
 
-if TYPE_CHECKING:
-    # Dont import this during runtime. There's an order
-    # of imports issue that causes the debugger to hang.
-    from debugpy.adapter.sessions import Session
-from debugpy.common import json, log, messaging, util
+from debugpy.common import log, messaging, util
+
+# Capabilities now lives in debugpy.common.capabilities so that both the
+# adapter and the debuggee-resident server can share it without the server
+# having to import the adapter package. Re-exported here for back-compat.
+from debugpy.common.capabilities import Capabilities  # noqa: F401
 
 
-ACCEPT_CONNECTIONS_TIMEOUT = 60
+ACCEPT_CONNECTIONS_TIMEOUT = 10
 
 
 class ComponentNotAvailable(Exception):
@@ -36,7 +36,7 @@ class Component(util.Observable):
     to wait_for() a change caused by another component.
     """
 
-    def __init__(self, session: "Session", stream: "Union[messaging.JsonIOStream, None]"=None, channel: "Union[messaging.JsonMessageChannel, None]"=None):
+    def __init__(self, session, stream=None, channel=None):
         assert (stream is None) ^ (channel is None)
 
         try:
@@ -49,26 +49,25 @@ class Component(util.Observable):
 
         self.session = session
 
-        if channel is None and stream is not None:
+        if channel is None:
             stream.name = str(self)
             channel = messaging.JsonMessageChannel(stream, self)
             channel.start()
-        elif channel is not None:
+        else:
             channel.name = channel.stream.name = str(self)
             channel.handlers = self
-        assert channel is not None
         self.channel = channel
         self.is_connected = True
 
         # Do this last to avoid triggering useless notifications for assignments above.
-        self.observers = [*self.observers, lambda *_: self.session.notify_changed()]
+        self.observers += [lambda *_: self.session.notify_changed()]
 
     def __str__(self):
         return f"{type(self).__name__}[{self.session.id}]"
 
     @property
     def client(self):
-        return self.session.client
+        return self.session.require_client()
 
     @property
     def launcher(self):
@@ -82,19 +81,27 @@ class Component(util.Observable):
         return self.session.wait_for(*args, **kwargs)
 
     @staticmethod
-    def message_handler(f):
+    def message_handler(f=None, *, lock_session=True):
         """Applied to a message handler to automatically lock and unlock the session
-        for its duration, and to validate the session state.
+        for its duration (when ``lock_session=True``), and to validate the session
+        state.
 
         If the handler raises ComponentNotAvailable or JsonIOError, converts it to
-        Message.cant_handle().
+        Message.cant_handle(). Transport failures after a request has been answered
+        are logged without attempting another response.
         """
+        if f is None:
+            return functools.partial(
+                Component.message_handler, lock_session=lock_session
+            )
 
         @functools.wraps(f)
         def lock_and_handle(self, message):
             try:
-                with self.session:
-                    return f(self, message)
+                if lock_session:
+                    with self.session:
+                        return f(self, message)
+                return f(self, message)
             except ComponentNotAvailable as exc:
                 raise message.cant_handle("{0}", exc, silent=True)
             except messaging.MessageHandlingError as exc:
@@ -103,6 +110,14 @@ class Component(util.Observable):
                 else:
                     exc.propagate(message)
             except messaging.JsonIOError as exc:
+                if message.is_request() and message.response is not None:
+                    log.swallow_exception(
+                        "{0} disconnected after responding to {1}.",
+                        exc.stream.name,
+                        message.describe(),
+                        level="warning",
+                    )
+                    return None
                 raise message.cant_handle(
                     "{0} disconnected unexpectedly", exc.stream.name, silent=True
                 )
@@ -113,78 +128,3 @@ class Component(util.Observable):
         with self.session:
             self.is_connected = False
             self.session.finalize("{0} has disconnected".format(self))
-
-T = TypeVar('T')
-
-def missing(session, type: Type[T]) -> T:
-    class Missing(object):
-        """A dummy component that raises ComponentNotAvailable whenever some
-        attribute is accessed on it.
-        """
-
-        __getattr__ = __setattr__ = lambda self, *_: report()
-        __bool__ = __nonzero__ = lambda self: False
-
-    def report():
-        try:
-            raise ComponentNotAvailable(type)
-        except Exception as exc:
-            log.reraise_exception("{0} in {1}", exc, session)
-
-    return cast(T, Missing())
-
-
-class Capabilities(dict):
-    """A collection of feature flags for a component. Corresponds to JSON properties
-    in the DAP "initialize" request or response, other than those that identify the
-    party.
-    """
-
-    PROPERTIES = {}
-    """JSON property names and default values for the the capabilities represented
-    by instances of this class. Keys are names, and values are either default values
-    or validators.
-
-    If the value is callable, it must be a JSON validator; see debugpy.common.json for
-    details. If the value is not callable, it is as if json.default(value) validator
-    was used instead.
-    """
-
-    def __init__(self, component, message):
-        """Parses an "initialize" request or response and extracts the feature flags.
-
-        For every "X" in self.PROPERTIES, sets self["X"] to the corresponding value
-        from message.payload if it's present there, or to the default value otherwise.
-        """
-
-        assert message.is_request("initialize") or message.is_response("initialize")
-
-        self.component = component
-
-        payload = message.payload
-        for name, validate in self.PROPERTIES.items():
-            value = payload.get(name, ())
-            if not callable(validate):
-                validate = json.default(validate)
-
-            try:
-                value = validate(value)
-            except Exception as exc:
-                raise message.isnt_valid("{0} {1}", json.repr(name), exc)
-
-            assert (
-                value != ()
-            ), f"{validate} must provide a default value for missing properties."
-            self[name] = value
-
-        log.debug("{0}", self)
-
-    def __repr__(self):
-        return f"{type(self).__name__}: {json.repr(dict(self))}"
-
-    def require(self, *keys):
-        for key in keys:
-            if not self[key]:
-                raise messaging.MessageHandlingError(
-                    f"{self.component} does not have capability {json.repr(key)}",
-                )

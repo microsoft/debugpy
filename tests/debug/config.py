@@ -5,6 +5,8 @@
 import os
 from collections.abc import MutableMapping, MutableSet
 
+from debugpy.common.typing import override
+
 
 class DebugConfig(MutableMapping):
     """Debug configuration for a session. Corresponds to bodies of DAP "launch" and
@@ -26,25 +28,35 @@ class DebugConfig(MutableMapping):
     # it cannot be predicted, the value is ().
     PROPERTIES = {
         # Common
-        "breakOnSystemExitZero": False,
+        "adjustBreakpointLines": True,
         "breakOnSystemExit": None,
+        "breakOnSystemExitZero": False,
+        "debugConsoleBreakpoints": False,
+        "debugConsoleFormatter": "default",
         "debugOptions": [],
+        "dictKeyOrder": "insertion",
         "django": False,
         "jinja": False,
         "justMyCode": False,
         "flask": False,
+        "guiEventLoop": "none",
         "logToFile": False,
         "maxExceptionStackFrames": (),
         "name": (),
         "noDebug": False,
+        "onTerminate": "kill",
         "pathMappings": [],
         "postDebugTask": (),
         "preLaunchTask": (),
         "pyramid": False,
+        "qt": "none",
         "redirectOutput": False,
+        "resolveSymlinks": True,
         "rules": [],
+        "sendTelemetry": False,
         "showReturnValue": True,
         "steppingResumesAllThreads": True,
+        "stopAllThreadsOnSuspend": True,
         "subProcess": False,
         "successExitCodes": [0],
         "type": (),
@@ -64,12 +76,14 @@ class DebugConfig(MutableMapping):
         "pythonPath": (),
         "stopOnEntry": False,
         "sudo": False,
+        "terminalLaunchTimeout": (),
         "waitOnNormalExit": False,
         "waitOnAbnormalExit": False,
         # Attach by socket
         "listen": (),
         "connect": (),
         # Attach by PID
+        "linuxAttachPreferLldb": False,
         "processId": (),
         "variablePresentation": {
             "special": "group",
@@ -97,15 +111,19 @@ class DebugConfig(MutableMapping):
         self._env = self.Env(self)
         self._debug_options = self.DebugOptions(self)
 
+    @override
     def __iter__(self):
         return iter(self._dict)
 
+    @override
     def __len__(self):
         return len(self._dict)
 
+    @override
     def __contains__(self, key):
         return key in self._dict
 
+    @override
     def __getitem__(self, key):
         try:
             return self._dict[key]
@@ -119,9 +137,11 @@ class DebugConfig(MutableMapping):
                     return value
             raise
 
+    @override
     def __delitem__(self, key):
         del self._dict[key]
 
+    @override
     def __setitem__(self, key, value):
         assert key in self.PROPERTIES
         self._dict[key] = value
@@ -132,6 +152,7 @@ class DebugConfig(MutableMapping):
     def __getstate__(self):
         return dict(self)
 
+    @override
     def setdefault(self, key, default=None):
         if key not in self:
             self[key] = default
@@ -198,21 +219,26 @@ class DebugConfig(MutableMapping):
         def __init__(self, config):
             self.config = config
 
+        @override
         def __iter__(self):
             return iter(self.config["env"])
 
+        @override
         def __len__(self):
             return len(self.config["env"])
 
+        @override
         def __getitem__(self, key):
             return self.config["env"][key]
 
+        @override
         def __delitem__(self, key):
             env = self.config.get("env", {})
             del env[key]
             if not len(env):
                 del self.config["env"]
 
+        @override
         def __setitem__(self, key, value):
             self.config.setdefault("env", {})[key] = value
 
@@ -237,20 +263,25 @@ class DebugConfig(MutableMapping):
         def __init__(self, config):
             self.config = config
 
+        @override
         def __iter__(self):
             return iter(self.config["debugOptions"])
 
+        @override
         def __len__(self):
             return len(self.config["env"])
 
+        @override
         def __contains__(self, key):
             return key in self.config["debugOptions"]
 
+        @override
         def add(self, key):
             opts = self.config.setdefault("debugOptions", [])
             if key not in opts:
                 opts.append(key)
 
+        @override
         def discard(self, key):
             opts = self.config.get("debugOptions", [])
             opts[:] = [x for x in opts if x != key]

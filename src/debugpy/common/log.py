@@ -5,7 +5,6 @@
 import atexit
 import contextlib
 import functools
-from importlib import metadata as importlib_metadata
 import inspect
 import io
 import os
@@ -13,15 +12,10 @@ import platform
 import sys
 import threading
 import traceback
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol, Union
 
-if TYPE_CHECKING:
-    # Careful not force this import in production code, as it's not available in all
-    # code that we run.
-    from typing_extensions import TypeIs
+from debugpy.common import json, timestamp
+from debugpy.common._package_version import VERSION
 
-import debugpy
-from debugpy.common import json, timestamp, util
 
 LEVELS = ("debug", "info", "warning", "error")
 """Logging levels, lowest to highest importance.
@@ -47,6 +41,89 @@ def _update_levels():
     _levels = frozenset(level for file in _files.values() for level in file.levels)
 
 
+_WIN32_PROCESSOR_ARCHITECTURES = {
+    0: "x86",
+    5: "ARM",
+    6: "IA64",
+    9: "AMD64",
+    12: "ARM64",
+}
+
+
+def _get_windows_machine():
+    machine = (
+        os.environ.get("PROCESSOR_ARCHITEW6432")
+        or os.environ.get("PROCESSOR_ARCHITECTURE")
+        or ""
+    )
+    if machine:
+        return machine
+
+    try:
+        import ctypes
+
+        class _SYSTEM_INFO(ctypes.Structure):
+            _fields_ = [
+                ("wProcessorArchitecture", ctypes.c_uint16),
+                ("wReserved", ctypes.c_uint16),
+                ("dwPageSize", ctypes.c_uint32),
+                ("lpMinimumApplicationAddress", ctypes.c_void_p),
+                ("lpMaximumApplicationAddress", ctypes.c_void_p),
+                ("dwActiveProcessorMask", ctypes.c_size_t),
+                ("dwNumberOfProcessors", ctypes.c_uint32),
+                ("dwProcessorType", ctypes.c_uint32),
+                ("dwAllocationGranularity", ctypes.c_uint32),
+                ("wProcessorLevel", ctypes.c_uint16),
+                ("wProcessorRevision", ctypes.c_uint16),
+            ]
+
+        system_info = _SYSTEM_INFO()
+        get_native_system_info = ctypes.WinDLL("kernel32").GetNativeSystemInfo
+        get_native_system_info.argtypes = [ctypes.POINTER(_SYSTEM_INFO)]
+        get_native_system_info.restype = None
+        get_native_system_info(ctypes.byref(system_info))
+        return _WIN32_PROCESSOR_ARCHITECTURES.get(
+            system_info.wProcessorArchitecture, ""
+        )
+    except Exception:
+        return ""
+
+
+def _get_windows_platform_info():
+    # Avoid platform.platform() / platform.machine() on Windows: CPython's
+    # win32_ver() and _get_machine_win32() make synchronous WMI RPC calls that
+    # can stall process startup under contention.
+    winver = sys.getwindowsversion()
+    version = (winver.major, winver.minor, winver.build)
+    platform_version = getattr(winver, "platform_version", None)
+    if platform_version:
+        version = max(version, tuple(platform_version[:3]))
+    product = "Windows-Server" if getattr(winver, "product_type", 1) != 1 else "Windows"
+    sp_major = getattr(winver, "service_pack_major", 0)
+    sp_minor = getattr(winver, "service_pack_minor", 0)
+    csd = f"SP{sp_major}.{sp_minor}" if sp_minor else f"SP{sp_major}"
+    os_desc = f"{product}-{version[0]}.{version[1]}.{version[2]}-{csd}"
+    return os_desc, _get_windows_machine()
+
+
+def _get_platform_info():
+    if sys.platform == "win32":
+        return _get_windows_platform_info()
+    return platform.platform(), platform.machine()
+
+
+def _get_log_header():
+    os_desc, machine = _get_platform_info()
+    platform_line = f"{os_desc} {machine}".rstrip()
+    return "{0}\n{1} {2} ({3}-bit)\ndebugpy {4}".format(
+        platform_line,
+        platform.python_implementation(),
+        platform.python_version(),
+        64 if sys.maxsize > 2**32 else 32,
+        VERSION,
+    )
+
+
 class LogFile(object):
     def __init__(self, filename, file, levels=LEVELS, close_file=True):
         info("Also logging to {0}.", json.repr(filename))
@@ -55,19 +132,12 @@ class LogFile(object):
         self.close_file = close_file
         self._levels = frozenset(levels)
 
+        header = _get_log_header() if "info" in self._levels else None
         with _lock:
             _files[self.filename] = self
             _update_levels()
-            info(
-                "{0} {1}\n{2} {3} ({4}-bit)\ndebugpy {5}",
-                platform.platform(),
-                platform.machine(),
-                platform.python_implementation(),
-                platform.python_version(),
-                64 if sys.maxsize > 2**32 else 32,
-                debugpy.__version__,
-                _to_files=[self],
-            )
+            if header is not None:
+                info("{0}", header, _to_files=[self])
 
     @property
     def levels(self):
@@ -128,28 +198,63 @@ def newline(level="info"):
         stderr.write(level, "\n")
 
 
-def write(level, text: str, _to_files=all):
+@contextlib.contextmanager
+def forking():
+    """Keep debugger log streams idle across fork."""
+    with _lock:
+        yield _lock
+
+
+@contextlib.contextmanager
+def nonblocking():
+    """Skip writing log entries on this thread if another thread holds _lock."""
+    old = getattr(_tls, "nonblocking", False)
+    _tls.nonblocking = True
+    try:
+        yield
+    finally:
+        _tls.nonblocking = old
+
+
+def write(level, text, _to_files=all):
     assert level in LEVELS
 
     t = timestamp.current()
     format_string = "{0}+{1:" + timestamp_format + "}: "
     prefix = format_string.format(level[0].upper(), t)
 
-    text = getattr(_tls, "prefix", "") + text
+    tls_prefix = getattr(_tls, "prefix", "")
+    if tls_prefix:
+        text = str(tls_prefix) + text
     indent = "\n" + (" " * len(prefix))
     output = indent.join(text.split("\n"))
     output = prefix + output + "\n\n"
 
-    with _lock:
-        if _to_files is all:
-            _to_files = _files.values()
-        for file in _to_files:
-            file.write(level, output)
+    if getattr(_tls, "nonblocking", False):
+        if not _lock.acquire(blocking=False):
+            return text
+        try:
+            if _to_files is all:
+                _to_files = _files.values()
+            for file in _to_files:
+                file.write(level, output)
+        finally:
+            _lock.release()
+    else:
+        with _lock:
+            if _to_files is all:
+                _to_files = _files.values()
+            for file in _to_files:
+                file.write(level, output)
 
     return text
 
 
-def write_format(level, format_string: str, *args, **kwargs) -> Union[str, None]:
+def is_enabled(level: str) -> bool:
+    return level in _levels
+
+
+def write_format(level, format_string, *args, **kwargs):
     # Don't spend cycles doing expensive formatting if we don't have to. Errors are
     # always formatted, so that error() can return the text even if it's not logged.
     if level != "error" and level not in _levels:
@@ -185,6 +290,8 @@ def error(*args, **kwargs):
 
 def _exception(format_string="", *args, **kwargs):
     level = kwargs.pop("level", "error")
+    if level != "error" and level not in _levels:
+        return
     exc_info = kwargs.pop("exc_info", sys.exc_info())
 
     if format_string:
@@ -221,7 +328,7 @@ def swallow_exception(format_string="", *args, **kwargs):
     _exception(format_string, *args, **kwargs)
 
 
-def reraise_exception(format_string="", *args, **kwargs) -> NoReturn:
+def reraise_exception(format_string="", *args, **kwargs):
     """Like swallow_exception(), but re-raises the current exception after logging it."""
 
     assert "exc_info" not in kwargs
@@ -229,7 +336,7 @@ def reraise_exception(format_string="", *args, **kwargs) -> NoReturn:
     raise
 
 
-def to_file(filename=None, prefix=None, levels=LEVELS):
+def to_file(filename=None, prefix=None, levels=("error", "warning", "info")):
     """Starts logging all messages at the specified levels to the designated file.
 
     Either filename or prefix must be specified, but not both.
@@ -271,32 +378,45 @@ def to_file(filename=None, prefix=None, levels=LEVELS):
     return file
 
 
-@contextlib.contextmanager
+class _Prefixed:
+    __slots__ = ("_format_string", "_args", "_kwargs", "_old_prefix", "_cached")
+
+    def __init__(self, format_string, args, kwargs):
+        self._format_string = format_string
+        self._args = args
+        self._kwargs = kwargs
+        self._old_prefix = ""
+        self._cached = None
+
+    def __enter__(self):
+        self._old_prefix = getattr(_tls, "prefix", "")
+        _tls.prefix = self
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        _tls.prefix = self._old_prefix
+        return False
+
+    def __str__(self):
+        cached = self._cached
+        if cached is None:
+            prefix = self._format_string.format(*self._args, **self._kwargs)
+            old = self._old_prefix
+            cached = prefix + str(old) if old else prefix
+            self._cached = cached
+        return cached
+
+
 def prefixed(format_string, *args, **kwargs):
     """Adds a prefix to all messages logged from the current thread for the duration
     of the context manager.
     """
-    prefix = format_string.format(*args, **kwargs)
-    old_prefix = getattr(_tls, "prefix", "")
-    _tls.prefix = prefix + old_prefix
-    try:
-        yield
-    finally:
-        _tls.prefix = old_prefix
+    return _Prefixed(format_string, args, kwargs)
 
-class HasNameAndVersion(Protocol):
-    name: str
-    version: str
 
-def has_name_and_version(obj: Any) -> "TypeIs[HasNameAndVersion]":
-    try:
-        return hasattr(obj, "name") and hasattr(obj, "version")
-    except NameError:
-        return False
-
-def get_environment_description(header):
+def get_environment_description(header, *, package_description=None):
     import sysconfig
-    import site  # noqa
+    import site
 
     result = [header, "\n\n"]
     missing = object()
@@ -304,13 +424,13 @@ def get_environment_description(header):
     def report(s, *args, **kwargs):
         result.append(s.format(*args, **kwargs))
 
-    def report_paths(get_paths, label=None):
-        prefix = f"    {label or get_paths}: "
+    def call_attr(obj, name):
+        fn = getattr(obj, name, missing)
+        return missing if fn is missing else fn()
 
-        expr = None
-        if not callable(get_paths):
-            expr = get_paths
-            get_paths = lambda: util.evaluate(expr)
+    def report_paths(get_paths, label):
+        prefix = f"    {label}: "
+
         try:
             paths = get_paths()
         except AttributeError:
@@ -319,7 +439,7 @@ def get_environment_description(header):
         except Exception:  # pragma: no cover
             swallow_exception(
                 "Error evaluating {0}",
-                repr(expr) if expr else util.srcnameof(get_paths),
+                repr(label),
                 level="info",
             )
             return
@@ -342,12 +462,14 @@ def get_environment_description(header):
             prefix = " " * len(prefix)
 
     report("System paths:\n")
-    report_paths("sys.executable")
-    report_paths("sys.prefix")
-    report_paths("sys.base_prefix")
+    report_paths(lambda: getattr(sys, "executable", missing), "sys.executable")
+    report_paths(lambda: getattr(sys, "prefix", missing), "sys.prefix")
+    report_paths(lambda: getattr(sys, "base_prefix", missing), "sys.base_prefix")
     report_paths(lambda: getattr(sys, "real_prefix", missing), "sys.real_prefix")
-    report_paths("site.getsitepackages()")
-    report_paths("site.getusersitepackages()")
+    report_paths(lambda: call_attr(site, "getsitepackages"), "site.getsitepackages()")
+    report_paths(
+        lambda: call_attr(site, "getusersitepackages"), "site.getusersitepackages()"
+    )
 
     site_packages = [
         p
@@ -357,29 +479,48 @@ def get_environment_description(header):
     report_paths(lambda: site_packages, "sys.path (site-packages)")
 
     for name in sysconfig.get_path_names():
-        expr = "sysconfig.get_path({0!r})".format(name)
-        report_paths(expr)
+        report_paths(
+            lambda name=name: sysconfig.get_path(name),
+            f"sysconfig.get_path({name!r})",
+        )
 
-    report_paths("os.__file__")
-    report_paths("threading.__file__")
-    report_paths("debugpy.__file__")
+    report_paths(lambda: getattr(os, "__file__", missing), "os.__file__")
+    report_paths(lambda: getattr(threading, "__file__", missing), "threading.__file__")
+    report_paths(
+        lambda: getattr(sys.modules.get("debugpy"), "__file__", missing),
+        "debugpy.__file__",
+    )
     report("\n")
 
-    report("Installed packages:\n")
+    result.append(
+        get_package_description()
+        if package_description is None
+        else package_description
+    )
+    return "".join(result).rstrip("\n")
+
+
+def get_package_description(header="Installed packages:"):
+    """Describe installed packages; callers may explicitly reuse a labeled snapshot."""
+    from importlib import metadata
+
+    result = [header + "\n"]
     try:
-        for pkg in importlib_metadata.distributions():
-            if has_name_and_version(pkg):
-                report("    {0}=={1}\n", pkg.name, pkg.version)
-            else:
-                report("    {0}\n", pkg)
+        for pkg in metadata.distributions():
+            result.append("    {0}=={1}\n".format(pkg.name, pkg.version))
     except Exception:  # pragma: no cover
         swallow_exception("Error while enumerating installed packages.", level="info")
 
     return "".join(result).rstrip("\n")
 
 
-def describe_environment(header):
-    info("{0}", get_environment_description(header))
+def describe_environment(header, *, package_description=None):
+    if "info" not in _levels:
+        return
+    info(
+        "{0}",
+        get_environment_description(header, package_description=package_description),
+    )
 
 
 stderr = LogFile(
@@ -388,6 +529,12 @@ stderr = LogFile(
     levels=os.getenv("DEBUGPY_LOG_STDERR", "warning error").split(),
     close_file=False,
 )
+
+
+def redirect_stderr(stream):
+    """Retarget the stderr log without changing its levels."""
+    with _lock:
+        stderr.file = stream
 
 
 @atexit.register
@@ -405,8 +552,7 @@ def _repr(value):  # pragma: no cover
 
 
 def _vars(*names):  # pragma: no cover
-    frame = inspect.currentframe()
-    locals = frame.f_back.f_locals if frame is not None and frame.f_back is not None else {}
+    locals = inspect.currentframe().f_back.f_locals
     if names:
         locals = {name: locals[name] for name in names if name in locals}
     warning("$VARS {0!r}", locals)

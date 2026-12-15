@@ -3,6 +3,7 @@
 # for license information.
 
 import inspect
+from functools import lru_cache
 import os
 import py
 import pytest
@@ -35,8 +36,26 @@ def run(request):
     return request.param
 
 
+@pytest.fixture(
+    params=[
+        pytest.param(
+            "monitoring",
+            marks=pytest.mark.skipif(
+                not hasattr(sys, "monitoring"), reason="Requires sys.monitoring"
+            ),
+        ),
+        "settrace",
+    ]
+)
+def tracing_backend(request, monkeypatch):
+    monkeypatch.setenv(
+        "DEBUGPY_USE_SETTRACE", "1" if request.param == "settrace" else "0"
+    )
+    return request.param
+
+
 @pytest.fixture(autouse=True)
-def test_wrapper(request, long_tmpdir):
+def test_wrapper(request, long_tmpdir, worker_packages):
     def write_log(filename, data):
         filename = os.path.join(log.log_dir, filename)
         if not isinstance(data, bytes):
@@ -46,27 +65,19 @@ def test_wrapper(request, long_tmpdir):
 
     session.Session.reset_counter()
 
-    # Add worker-specific isolation for tmpdir and log directory
-    try:
-        worker_id = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
-        worker_suffix = f"_{worker_id}"
-    except Exception:
-        worker_suffix = ""
-
-    session.Session.tmpdir = long_tmpdir / f"session{worker_suffix}"
-    session.Session.tmpdir.ensure(dir=True)
+    session.Session.tmpdir = long_tmpdir
     original_log_dir = log.log_dir
 
     failed = True
     try:
         if log.log_dir is None:
-            log.log_dir = (long_tmpdir / f"debugpy_logs{worker_suffix}").strpath
+            log.log_dir = (long_tmpdir / "debugpy_logs").strpath
         else:
             log_subdir = request.node.nodeid
             log_subdir = log_subdir.replace("::", "/")
             for ch in r":?*|<>":
                 log_subdir = log_subdir.replace(ch, f"&#{ord(ch)};")
-            log.log_dir += "/" + log_subdir + worker_suffix
+            log.log_dir += "/" + log_subdir
 
         try:
             py.path.local(log.log_dir).remove()
@@ -77,7 +88,7 @@ def test_wrapper(request, long_tmpdir):
         with log.to_file(prefix="tests"):
             timestamp.reset()
             log.info("{0} started.", request.node.nodeid)
-            log.describe_environment("Environment:")
+            log.describe_environment("Environment:", package_description=worker_packages())
             try:
                 yield
             finally:
@@ -107,12 +118,25 @@ def test_wrapper(request, long_tmpdir):
 
     finally:
         if not failed and not request.config.option.debugpy_log_passed:
-            # try:
-            #     py.path.local(log.log_dir).remove()
-            # except Exception:
-            #     pass
-            pass
+            try:
+                py.path.local(log.log_dir).remove()
+            except Exception:
+                pass
         log.log_dir = original_log_dir
+
+
+@pytest.fixture(scope="session")
+def worker_packages():
+    @lru_cache(maxsize=1)
+    def snapshot(paths, finders, working_directory):
+        return log.get_package_description("Installed packages (test-worker snapshot):")
+
+    def describe():
+        return snapshot(
+            tuple(sys.path), tuple(id(finder) for finder in sys.meta_path), os.getcwd()
+        )
+
+    return describe
 
 
 @pytest.fixture
@@ -227,9 +251,6 @@ def pyfile(request, long_tmpdir):
         indent = len(line) - len(line.lstrip())
         source = [s[indent:] if s.strip() else "\n" for s in source]
         source = "".join(source)
-
-        # Add a sleep at the end so that the program doesn't exit before we can handle all of the messages it sent
-        source += "\nimport time\ntime.sleep(2)\n"
 
         # Write it to file.
         tmpfile = long_tmpdir / (name + ".py")

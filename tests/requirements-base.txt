@@ -1,0 +1,21 @@
+## Used to run the tests:
+
+pytest
+pytest-xdist
+pytest-cov
+pytest-timeout
+setuptools
+wheel
+
+## Used by test helpers:
+
+psutil
+
+## Used in Python code that is run/debugged by the tests:
+
+django
+flask
+numpy
+pandas
+requests
+rich

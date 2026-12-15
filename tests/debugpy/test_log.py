@@ -3,60 +3,22 @@
 # for license information.
 
 import contextlib
-import os
-import sys
-
 import pytest
 
-import debugpy
-from debugpy.common import log
 from tests import debug
 from tests.debug import runners, targets
 
 
-def test_environment_description_does_not_raise_internal_exceptions(monkeypatch):
-    from importlib import metadata as importlib_metadata
-
-    monkeypatch.delattr(sys, "real_prefix", raising=False)
-    monkeypatch.setattr(importlib_metadata, "distributions", lambda: ())
-
-    debugpy_root = os.path.dirname(debugpy.__file__)
-    real_prefix_exceptions = []
-
-    def trace(frame, event, arg):
-        # Only record AttributeErrors that mention ``real_prefix``. ``exception``
-        # events fire for every exception raised in a debugpy frame, including
-        # ones that unrelated environment probes intentionally raise and catch
-        # (e.g. ``site.getsitepackages()``), so an unfiltered assertion would be
-        # environment-dependent. Narrow it to the behavior this test targets.
-        if event == "exception" and frame.f_code.co_filename.startswith(debugpy_root):
-            exc = arg[1]
-            if isinstance(exc, AttributeError) and "real_prefix" in str(exc):
-                real_prefix_exceptions.append(exc)
-        return trace
-
-    previous_trace = sys.gettrace()
-    sys.settrace(trace)
-    try:
-        description = log.get_environment_description("Environment:")
-    finally:
-        sys.settrace(previous_trace)
-
-    assert "sys.real_prefix: <missing>" in description
-    assert real_prefix_exceptions == []
-
-
 @contextlib.contextmanager
 def check_logs(tmpdir, run):
-    # For attach_pid, there's ptvsd.server process that performs the injection,
-    # and then there's the debug server that is injected into the debuggee.
-    server_count = 2 if type(run).__name__ == "attach_pid" else 1
-
+    # PID attach runs a fixed helper that never configures debugpy logging;
+    # the resident target alone writes the server and tracer logs, whichever
+    # backend (sys.remote_exec or native injection) delivered the bootstrap.
     expected_logs = {
         "debugpy.adapter-*.log": 1,
         "debugpy.launcher-*.log": 1 if run.request == "launch" else 0,
-        "debugpy.pydevd.*.log": server_count,
-        "debugpy.server-*.log": server_count,
+        "debugpy.tracer-*.log": 1,
+        "debugpy.server-*.log": 1,
     }
 
     actual_logs = lambda: {

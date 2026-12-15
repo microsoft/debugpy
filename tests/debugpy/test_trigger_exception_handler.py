@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
+
 import pytest
 
 from tests import debug
@@ -8,37 +9,49 @@ from tests.patterns import some
 from tests.timeline import Event
 
 
-def test_trigger_exception_handler_basic(pyfile, target, run):
-    """Calling trigger_exception_handler() inside an except block should stop the debugger."""
-
+@pytest.mark.parametrize("argument", ["current", "exception", "exc_info"])
+def test_trigger_exception_handler_accepts_supported_inputs(
+    pyfile, target, run, argument
+):
     @pyfile
     def code_to_debug():
+        import os
+        import sys
+
         import debuggee
+        import debugpy
 
         debuggee.setup()
-
-        import debugpy
 
         def risky_operation():
             raise ValueError("something went wrong")  # @raise
 
+        argument = os.environ["TEST_TRIGGER_ARGUMENT"]
         try:
             risky_operation()
-        except ValueError:
-            debugpy.trigger_exception_handler()
+        except ValueError as exc:
+            if argument == "current":
+                debugpy.trigger_exception_handler()
+            elif argument == "exception":
+                debugpy.trigger_exception_handler(exc)
+            else:
+                exc_info = sys.exc_info()
+
+        if argument == "exc_info":
+            debugpy.trigger_exception_handler(exc_info)
 
     with debug.Session() as session:
+        session.config.env["TEST_TRIGGER_ARGUMENT"] = argument
         with run(session, target(code_to_debug)):
             session.request("setExceptionBreakpoints", {"filters": ["uncaught"]})
 
-        occ = session.wait_for_next(
-            Event("stopped") | Event("terminated"),
+        stop = session.wait_for_stop(
+            "exception",
+            expected_frames=[some.dap.frame(code_to_debug, line="raise")],
         )
-
-        if occ.event == "terminated":
-            pytest.fail("Debuggee exited without hitting breakpoint")
-
-        exc_info = session.request("exceptionInfo", {"threadId": occ.body["threadId"]})
+        exc_info = session.request(
+            "exceptionInfo", {"threadId": stop.thread_id}
+        )
         assert exc_info == some.dict.containing(
             {
                 "exceptionId": some.str.matching(r"(.+\.)?ValueError"),
@@ -46,68 +59,19 @@ def test_trigger_exception_handler_basic(pyfile, target, run):
                 "breakMode": "unhandled",
             }
         )
-
         session.request_continue()
 
 
-def test_trigger_exception_handler_basic_with_exception(pyfile, target, run):
-    """Can call trigger_exception_handler(e) with an exception alone."""
-
+def test_trigger_exception_handler_respects_uncaught_filter(pyfile, target, run):
     @pyfile
     def code_to_debug():
         import debuggee
+        import debugpy
 
         debuggee.setup()
 
-        import debugpy
-
-        def risky_operation():
-            raise ValueError("something went wrong")  # @raise
-
         try:
-            risky_operation()
-        except ValueError as e:
-            debugpy.trigger_exception_handler(e)
-
-    with debug.Session() as session:
-        with run(session, target(code_to_debug)):
-            session.request("setExceptionBreakpoints", {"filters": ["uncaught"]})
-
-        occ = session.wait_for_next(
-            Event("stopped") | Event("terminated"),
-        )
-
-        if occ.event == "terminated":
-            pytest.fail("Debuggee exited without hitting breakpoint")
-
-        exc_info = session.request("exceptionInfo", {"threadId": occ.body["threadId"]})
-        assert exc_info == some.dict.containing(
-            {
-                "exceptionId": some.str.matching(r"(.+\.)?ValueError"),
-                "description": "something went wrong",
-                "breakMode": "unhandled",
-            }
-        )
-
-        session.request_continue()
-
-
-def test_trigger_exception_handler_basic_no_uncaught_breakpoint(pyfile, target, run):
-    """We don't stop if the uncaught exception breakpoint isn't set."""
-
-    @pyfile
-    def code_to_debug():
-        import debuggee
-
-        debuggee.setup()
-
-        import debugpy
-
-        def risky_operation():
-            raise ValueError("something went wrong")  # @raise
-
-        try:
-            risky_operation()
+            raise ValueError("something went wrong")
         except ValueError:
             debugpy.trigger_exception_handler()
 
@@ -115,149 +79,52 @@ def test_trigger_exception_handler_basic_no_uncaught_breakpoint(pyfile, target, 
         with run(session, target(code_to_debug)):
             session.request("setExceptionBreakpoints", {"filters": []})
 
-        occ = session.wait_for_next(
-            Event("stopped") | Event("terminated"),
-        )
-
-        assert (
-            occ.event == "terminated"
-        ), "Expected debuggee to exit without hitting breakpoint"
+        occurrence = session.wait_for_next(Event("stopped") | Event("terminated"))
+        assert occurrence.event == "terminated"
 
 
-def test_trigger_exception_handler_excinfo(pyfile, target, run):
-    """We can call trigger_exception_handler with an excinfo afterwards too."""
-
+def test_trigger_exception_handler_can_repeat_same_exception(pyfile, target, run):
     @pyfile
     def code_to_debug():
-        import sys
-
         import debuggee
+        import debugpy
 
         debuggee.setup()
 
-        import debugpy
-
-        def risky_operation():
-            raise ValueError("something went wrong")  # @raise
-
         try:
-            risky_operation()
-        except ValueError:
-            excinfo = sys.exc_info()
-
-        debugpy.trigger_exception_handler(excinfo)
+            raise ValueError("something went wrong")  # @raise
+        except ValueError as exc:
+            debugpy.trigger_exception_handler(exc)
+            debugpy.trigger_exception_handler(exc)
 
     with debug.Session() as session:
         with run(session, target(code_to_debug)):
-            session.request("setExceptionBreakpoints", {"filters": ["uncaught"]})
+            session.request(
+                "setExceptionBreakpoints",
+                {"filters": ["uncaught"]},
+            )
 
-        occ = session.wait_for_next(
-            Event("stopped") | Event("terminated"),
-        )
-
-        if occ.event == "terminated":
-            pytest.fail("Debuggee exited without hitting breakpoint")
-
-        exc_info = session.request("exceptionInfo", {"threadId": occ.body["threadId"]})
-        assert exc_info == some.dict.containing(
-            {
-                "exceptionId": some.str.matching(r"(.+\.)?ValueError"),
-                "description": "something went wrong",
-                "breakMode": "unhandled",
-            }
-        )
-
-        session.request_continue()
+        for _ in range(2):
+            session.wait_for_stop(
+                "exception",
+                expected_frames=[some.dap.frame(code_to_debug, line="raise")],
+            )
+            session.request_continue()
 
 
-def test_trigger_exception_handler_restores_tracing(pyfile, target, run):
-    """Breakpoints on the same thread must still work after resuming from the stop."""
+def test_trigger_exception_handler_respects_trace_this_thread(pyfile, target, run):
+    """An opted-out thread must not stop in trigger_exception_handler()."""
 
     @pyfile
     def code_to_debug():
         import debuggee
+        import debugpy
 
         debuggee.setup()
 
-        import debugpy
-
-        def risky_operation():
-            raise ValueError("something went wrong")  # @raise
-
+        debugpy.trace_this_thread(False)
         try:
-            risky_operation()
-        except ValueError:
-            debugpy.trigger_exception_handler()
-
-        print("check here")  # @bp
-
-    with debug.Session() as session:
-        with run(session, target(code_to_debug)):
-            session.request("setExceptionBreakpoints", {"filters": ["uncaught"]})
-            session.set_breakpoints(code_to_debug, ["bp"])
-
-        session.wait_for_stop("exception")
-        session.request_continue()
-
-        session.wait_for_stop(
-            "breakpoint",
-            expected_frames=[some.dap.frame(code_to_debug, line="bp")],
-        )
-        session.request_continue()
-
-
-def test_trigger_exception_handler_no_op_paths(pyfile, target, run):
-    """Bad input raises ValueError; calling with no current exception is a no-op."""
-
-    @pyfile
-    def code_to_debug():
-        import sys
-
-        import debuggee
-
-        debuggee.setup()
-
-        import debugpy
-
-        try:
-            debugpy.trigger_exception_handler("not an exception")
-            sys.exit(1)  # should have raised ValueError
-        except ValueError:
-            pass
-
-        # No current exception -> no-op.
-        debugpy.trigger_exception_handler()
-
-        # No traceback -> no-op.
-        debugpy.trigger_exception_handler(ValueError("never raised"))
-
-    with debug.Session() as session:
-        with run(session, target(code_to_debug)):
-            session.request("setExceptionBreakpoints", {"filters": []})
-
-        occ = session.wait_for_next(
-            Event("stopped") | Event("terminated"),
-        )
-
-        assert occ.event == "terminated", "Expected debuggee to exit without stopping"
-
-
-def test_trigger_exception_handler_not_as_uncaught(pyfile, target, run):
-    """Setting as_uncaught=False enters postmortem debugging even if the uncaught exception breakpoint isn't set."""
-
-    @pyfile
-    def code_to_debug():
-        import debuggee
-
-        debuggee.setup()
-
-        import debugpy
-
-        def risky_operation():
-            raise ValueError("something went wrong")  # @raise
-
-        try:
-            risky_operation()
+            raise ValueError("something went wrong")
         except ValueError:
             debugpy.trigger_exception_handler(as_uncaught=False)
 
@@ -265,80 +132,170 @@ def test_trigger_exception_handler_not_as_uncaught(pyfile, target, run):
         with run(session, target(code_to_debug)):
             session.request("setExceptionBreakpoints", {"filters": []})
 
-        occ = session.wait_for_next(
-            Event("stopped") | Event("terminated"),
+        occurrence = session.wait_for_next(Event("stopped") | Event("terminated"))
+        assert occurrence.event == "terminated"
+
+
+def test_trigger_exception_handler_can_force_stop(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+        import debugpy
+
+        debuggee.setup()
+
+        try:
+            raise ValueError("something went wrong")  # @raise
+        except ValueError:
+            debugpy.trigger_exception_handler(as_uncaught=False)
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.request("setExceptionBreakpoints", {"filters": []})
+
+        stop = session.wait_for_stop(
+            "exception",
+            expected_frames=[some.dap.frame(code_to_debug, line="raise")],
         )
-
-        if occ.event == "terminated":
-            pytest.fail("Debuggee exited without hitting breakpoint")
-
-        exc_info = session.request("exceptionInfo", {"threadId": occ.body["threadId"]})
-        assert exc_info == some.dict.containing(
-            {
-                "exceptionId": some.str.matching(r"(.+\.)?ValueError"),
-                "description": "something went wrong",
-                "breakMode": "unhandled",
-            }
+        exc_info = session.request(
+            "exceptionInfo", {"threadId": stop.thread_id}
         )
-
+        assert exc_info["breakMode"] == "unhandled"
         session.request_continue()
 
 
-@pytest.mark.parametrize("as_uncaught", ["as_uncaught", ""])
-def test_trigger_exception_handler_preserves_frame_local(pyfile, target, run, as_uncaught):
-    """A user variable named __exception__ in the stopped frame must survive the stop.
+def test_trigger_exception_handler_restores_tracing(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+        import debugpy
 
-    On Python 3.14 deleting a real frame local raises ValueError (FrameLocalsProxy), so
-    unconditionally removing __exception__ would crash the stop; the value must be
-    restored, not deleted. Exercised for both as_uncaught modes.
-    """
+        debuggee.setup()
 
+        try:
+            raise ValueError("something went wrong")
+        except ValueError:
+            debugpy.trigger_exception_handler(as_uncaught=False)
+
+        print("check here")  # @bp
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.request("setExceptionBreakpoints", {"filters": []})
+            session.set_breakpoints(code_to_debug, ["bp"])
+
+        session.wait_for_stop("exception")
+        session.request_continue()
+        session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="bp")],
+        )
+        session.request_continue()
+
+
+def test_trigger_exception_handler_no_op_and_invalid_paths(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import sys
+
+        import debuggee
+        import debugpy
+
+        debuggee.setup()
+
+        try:
+            debugpy.trigger_exception_handler("not an exception")
+            sys.exit(1)
+        except ValueError:
+            pass
+
+        debugpy.trigger_exception_handler()
+        debugpy.trigger_exception_handler(ValueError("never raised"))
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.request("setExceptionBreakpoints", {"filters": []})
+
+        occurrence = session.wait_for_next(Event("stopped") | Event("terminated"))
+        assert occurrence.event == "terminated"
+
+
+def test_trigger_exception_handler_uses_historical_traceback_lines(
+    pyfile, target, run
+):
+    @pyfile
+    def code_to_debug():
+        import sys
+
+        import debuggee
+        import debugpy
+
+        debuggee.setup()
+
+        def inner():
+            raise ValueError("something went wrong")  # @raise
+
+        def outer():
+            inner()  # @call
+
+        try:
+            outer()  # @outer
+        except ValueError:
+            exc_info = sys.exc_info()
+
+        debugpy.trigger_exception_handler(exc_info, as_uncaught=False)
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.request("setExceptionBreakpoints", {"filters": []})
+
+        session.wait_for_stop(
+            "exception",
+            expected_frames=[
+                some.dap.frame(code_to_debug, line="raise"),
+                some.dap.frame(code_to_debug, line="call"),
+                some.dap.frame(code_to_debug, line="outer"),
+            ],
+        )
+        session.request_continue()
+
+
+@pytest.mark.parametrize("as_uncaught", [True, False])
+def test_trigger_exception_handler_preserves_exception_local(
+    pyfile, target, run, as_uncaught
+):
     @pyfile
     def code_to_debug():
         import os
         import sys
 
         import debuggee
+        import debugpy
 
         debuggee.setup()
 
-        import debugpy
-
         def risky_operation():
-            # A user local literally named __exception__ in the frame the debugger
-            # stops on: pydevd must restore it rather than delete it.
             __exception__ = "user sentinel"  # noqa: F841
-            raise ValueError("something went wrong")  # @raise
+            raise ValueError("something went wrong")
 
-        as_uncaught = os.environ["TEST_TRIGGER_AS_UNCAUGHT"] == "1"
         try:
             risky_operation()
         except ValueError:
-            debugpy.trigger_exception_handler(as_uncaught=as_uncaught)
-
-            # Reaching here proves the stop resumed without raising. The user's own
-            # __exception__ local must be intact in the (unwound) traceback frame.
+            debugpy.trigger_exception_handler(
+                as_uncaught=os.environ["TEST_AS_UNCAUGHT"] == "1"
+            )
             tb = sys.exc_info()[2]
             while tb.tb_next is not None:
                 tb = tb.tb_next
             assert tb.tb_frame.f_locals["__exception__"] == "user sentinel"
 
-        print("completed")  # @done
-
     with debug.Session() as session:
-        session.config.env["TEST_TRIGGER_AS_UNCAUGHT"] = "1" if as_uncaught else "0"
+        session.config.env["TEST_AS_UNCAUGHT"] = "1" if as_uncaught else "0"
         with run(session, target(code_to_debug)):
-            filters = ["uncaught"] if as_uncaught else []
-            session.request("setExceptionBreakpoints", {"filters": filters})
-            session.set_breakpoints(code_to_debug, ["done"])
+            session.request(
+                "setExceptionBreakpoints",
+                {"filters": ["uncaught"] if as_uncaught else []},
+            )
 
         session.wait_for_stop("exception")
-        session.request_continue()
-
-        # If trigger_exception_handler had raised (the 3.14 crash), the debuggee would
-        # terminate here instead of reaching the post-trigger breakpoint.
-        session.wait_for_stop(
-            "breakpoint",
-            expected_frames=[some.dap.frame(code_to_debug, line="done")],
-        )
         session.request_continue()
