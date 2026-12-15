@@ -561,7 +561,7 @@ class Client(components.Component):
                 pred = lambda conn: True
                 timeout = common.PROCESS_SPAWN_TIMEOUT if listen == () else None
             else:
-                pred = lambda conn: conn.pid == sub_pid
+                pred = lambda conn: conn.pid == sub_pid and not conn.process_replaced
                 timeout = 0
 
         self.channel.send_event("debugpyWaitingForServer", {"host": host, "port": port})
