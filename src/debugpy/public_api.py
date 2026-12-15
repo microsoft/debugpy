@@ -164,6 +164,11 @@ def listen(
     different from address if port was 0 in the latter, in which case
     the adapter will pick some unused ephemeral port to listen on.
 
+    When Werkzeug's reloader reruns the application in an automatically
+    attached child, that child's first matching call returns the original
+    listener's address without creating another listener. Other duplicate
+    calls still raise RuntimeError.
+
     This function does't wait for a client to connect to the debug
     adapter that it starts. Use `wait_for_client` to block execution
     until the client connects.

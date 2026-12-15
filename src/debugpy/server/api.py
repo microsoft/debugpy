@@ -4,12 +4,14 @@
 
 import atexit
 import codecs
+import operator
 import os
 import socket
 import sys
 import threading
 import types
 from contextlib import contextmanager
+from functools import partial
 
 from debugpy import common
 from debugpy.common import json, log, messaging, sockets, util
@@ -22,6 +24,7 @@ from debugpy.common.inspection import (
     VariableRegistration,
     VariableSelector,
 )
+from debugpy.server import parent_process
 from debugpy.server.adapters import Adapter
 from debugpy.server.adapters._core import _ensure_exit_shutdown_registered
 
@@ -179,6 +182,7 @@ _startup_owner = None
 _startup_starting = False
 _startup_adapter = None
 _in_process_listener: socket.socket | None = None
+_reloader_listener: tuple[Adapter, tuple[str, int], tuple[str, int]] | None = None
 _pid_attach_context = None
 _pid_attach_receipt = None
 _pid_attach_error = None
@@ -189,7 +193,7 @@ PID_ATTACH_VERSION = _pid_attach_gate.VERSION
 def _reset_startup_after_fork():
     global _startup_lock, _startup_owner, _startup_starting, _startup_adapter
     global _pid_attach_context, _pid_attach_receipt, _pid_attach_error
-    global _pid_attach_reserving, _in_process_listener
+    global _pid_attach_reserving, _in_process_listener, _reloader_listener
     if _in_process_listener is not None:
         # Do not shut down the socket shared with the parent.
         _in_process_listener.close()
@@ -198,6 +202,7 @@ def _reset_startup_after_fork():
     _startup_owner = None
     _startup_starting = False
     _startup_adapter = None
+    _reloader_listener = None
     _pid_attach_context = _pid_attach_receipt = _pid_attach_error = None
     _pid_attach_reserving = False
 
@@ -303,7 +308,7 @@ def _get_startup_adapter():
 
 def _finish_startup_disconnect():
     """Release ordinary/completed startup, never an unknown PID initialization."""
-    global _startup_owner, _startup_adapter
+    global _startup_owner, _startup_adapter, _reloader_listener
     global _pid_attach_context, _pid_attach_receipt, _pid_attach_error
     with _startup_lock:
         if _startup_starting or _pid_attach_reserving:
@@ -315,6 +320,7 @@ def _finish_startup_disconnect():
         _startup_owner = None
         if _startup_adapter is not None and _startup_adapter.channel._closed:
             _startup_adapter = None
+            _reloader_listener = None
         _pid_attach_context = _pid_attach_receipt = _pid_attach_error = None
 
 
@@ -369,6 +375,54 @@ _settrace.called = False
 # Environment variable names for subprocess debugging
 _SUBPROCESS_NOTIFY_VAR = "DEBUGPY_SUBPROCESS_NOTIFY"
 _SUBPROCESS_TOKEN_VAR = "DEBUGPY_SUBPROCESS_TOKEN"
+_SUBPROCESS_LISTENER_VAR = "DEBUGPY_SUBPROCESS_LISTENER"
+
+
+def _python_invocation_digest():
+    import hashlib
+
+    # Werkzeug replaces the original argv[0] with sys.executable on re-exec.
+    invocation = json.dumps([sys.executable, *sys.orig_argv[1:]])
+    return hashlib.sha256(invocation.encode("ascii")).hexdigest()
+
+
+def _remember_reloader_listener(record, host, port):
+    global _reloader_listener
+    if record is None or os.environ.get("WERKZEUG_RUN_MAIN") != "true":
+        return
+    try:
+        parent_pid, server, invocation, requested, published = json.loads(record)
+        requested_host, requested_port = requested
+        client_host, client_port = published
+        if not (
+            type(parent_pid) is int
+            and isinstance(requested_host, str)
+            and type(requested_port) is int
+            and 0 <= requested_port < 65536
+            and isinstance(client_host, str)
+            and type(client_port) is int
+            and 0 < client_port < 65536
+        ):
+            raise ValueError("invalid listener record")
+    except (TypeError, ValueError):
+        log.warning("Ignoring invalid subprocess listener metadata")
+        return
+    # Use the same logical parent as DAP; a Windows venv launcher can
+    # sit between the reloader child and the interpreter that owns the listener.
+    if (
+        server != [host, port]
+        or invocation != _python_invocation_digest()
+        or parent_pid != parent_process.get_parent_pid()
+    ):
+        return
+    with _startup_lock:
+        adapter = _startup_adapter
+        if _settrace.called and adapter is not None and not adapter.channel._closed:
+            _reloader_listener = (
+                adapter,
+                (requested_host, requested_port),
+                (client_host, client_port),
+            )
 
 
 def _setup_subprocess_environment(host, port, access_token=None):
@@ -382,6 +436,9 @@ def _setup_subprocess_environment(host, port, access_token=None):
     Replace inherited connection details with those of the current adapter.
     The bootstrap guards against re-entry using process-local state.
     """
+    # A new connection must not propagate a previous startup's listener.
+    os.environ.pop(_SUBPROCESS_LISTENER_VAR, None)
+
     # Set the notify address for subprocesses
     notify_addr = f"{host}:{port}"
     os.environ[_SUBPROCESS_NOTIFY_VAR] = notify_addr
@@ -463,9 +520,45 @@ def configure(properties=None, **kwargs):
     log.debug("configure{0!r}", (properties, kwargs))
 
 
-def _starts_debugging(func):
+def _normalize_debug_address(address):
+    try:
+        _, port = address
+    except Exception:
+        port = address
+        address = (sockets.get_default_localhost(), port)
+    try:
+        port.__index__()  # ensure it's int-like
+    except Exception:
+        raise ValueError("expected port or (host, port)")
+    if not (0 <= port < 2**16):
+        raise ValueError("invalid port number")
+    return address
+
+
+def _starts_debugging(func, *, reloader_replay=False):
     def debug(address, **kwargs):
-        global _startup_owner, _startup_starting
+        global _startup_owner, _startup_starting, _reloader_listener
+        replay = _reloader_listener if reloader_replay else None
+        if (
+            replay is not None
+            and kwargs.keys() <= {"in_process_debug_adapter"}
+            and not kwargs.get("in_process_debug_adapter", False)
+        ):
+            try:
+                host, port = _normalize_debug_address(address)
+                matches = (host, port) == replay[1]
+            except ValueError:
+                matches = False  # Preserve the duplicate-startup error below.
+            if matches:
+                with _startup_lock:
+                    adapter, _, published = replay
+                    if (
+                        replay is _reloader_listener
+                        and adapter is _startup_adapter
+                        and not adapter.channel._closed
+                    ):
+                        _reloader_listener = None
+                        return published
         with _startup_lock:
             coordinated = (
                 _startup_owner is threading.current_thread() and _pid_attach_reserving
@@ -480,17 +573,7 @@ def _starts_debugging(func):
                 raise RuntimeError(
                     "this process already has a debug adapter or startup in progress"
                 )
-        try:
-            _, port = address
-        except Exception:
-            port = address
-            address = (sockets.get_default_localhost(), port)
-        try:
-            port.__index__()  # ensure it's int-like
-        except Exception:
-            raise ValueError("expected port or (host, port)")
-        if not (0 <= port < 2**16):
-            raise ValueError("invalid port number")
+        address = _normalize_debug_address(address)
 
         with _startup_lock:
             if (
@@ -621,7 +704,7 @@ def _listen_in_process(host, port):
     return address
 
 
-@_starts_debugging
+@partial(_starts_debugging, reloader_replay=True)
 def listen(address, settrace_kwargs, in_process_debug_adapter=False):
     # Errors below are logged with level="info", because the caller might be catching
     # and handling exceptions, and we don't want to spam their stderr unnecessarily.
@@ -771,6 +854,17 @@ def listen(address, settrace_kwargs, in_process_debug_adapter=False):
         access_token=server_access_token,
         **settrace_kwargs
     )
+    if _config.get("subProcess", True):
+        # Hand the direct exec child the request and the actual client address.
+        os.environ[_SUBPROCESS_LISTENER_VAR] = json.dumps(
+            [
+                os.getpid(),
+                (server_host, server_port),
+                _python_invocation_digest(),
+                (host, operator.index(port)),
+                (client_host, client_port),
+            ]
+        )
     log.info("Debug server is connected to adapter at {0}:{1}", server_host, server_port)
     return client_host, client_port
 

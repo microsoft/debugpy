@@ -77,6 +77,7 @@ def _bootstrap():
         stage = "importing debugpy"
         from debugpy.server import process_name
         from debugpy.server import api as debugpy_api
+        listener = os.environ.pop(debugpy_api._SUBPROCESS_LISTENER_VAR, None)
 
         stage = "preparing subprocess metadata"
         process_name.set_multiprocessing_name_from_argv(sys.argv)
@@ -84,6 +85,7 @@ def _bootstrap():
         # Connect to the adapter
         stage = "connecting to the debug adapter"
         debugpy_api._configure_and_connect_subprocess(host, port, access_token)
+        debugpy_api._remember_reloader_listener(listener, host, port)
         
     except Exception as error:
         _report_bootstrap_failure(stage, error)

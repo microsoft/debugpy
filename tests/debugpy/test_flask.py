@@ -2,10 +2,12 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+from contextlib import ExitStack
 import os
 import pytest
 import sys
 
+from debugpy.common import sockets
 from tests import code, debug, log, net, test_data
 from tests import timeline
 from tests.debug import runners, targets
@@ -440,3 +442,142 @@ def test_flask_breakpoint_multiproc(start_flask):
 
                 child_session.request_continue()
                 assert bp_var_content in home_request.response_text()
+
+
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_flask_reloader_reuses_api_listener(pyfile, tracing_backend, ephemeral):
+    @pyfile
+    def unrelated_child():
+        import debugpy
+        import sys
+
+        try:
+            debugpy.listen(("127.0.0.1", int(sys.argv[1])))
+        except RuntimeError as exc:
+            assert "already has a debug adapter" in str(exc)
+        else:
+            raise AssertionError("Unrelated subprocess reused the listener")
+
+    @pyfile
+    def app_script():
+        import os
+        import subprocess
+        import sys
+
+        import debugpy
+        from debuggee import backchannel
+        from flask import Flask
+        from werkzeug.serving import BaseWSGIServer
+
+        app = Flask(__name__)
+
+        @app.get("/")
+        def index():
+            debugpy.breakpoint()
+            return "RELOADER_SERVED"  # @route
+
+        @app.get("/exit")
+        def shutdown():
+            os._exit(0)
+
+        child = os.environ.get("WERKZEUG_RUN_MAIN") == "true"
+        requested = ("127.0.0.1", int(sys.argv[1]))
+
+        def assert_duplicate(endpoint, **kwargs):
+            try:
+                debugpy.listen(endpoint, **kwargs)
+            except RuntimeError as exc:
+                assert "already has a debug adapter" in str(exc)
+            else:
+                raise AssertionError("Independent listen call unexpectedly succeeded")
+
+        if child:
+            assert_duplicate((requested[0], 1))
+            assert_duplicate(requested, in_process_debug_adapter=True)
+        endpoint = debugpy.listen(requested)
+        assert_duplicate(requested)
+
+        if child:
+            assert endpoint == ("127.0.0.1", int(os.environ["TEST_CLIENT_PORT"]))
+        else:
+            os.environ["TEST_CLIENT_PORT"] = str(endpoint[1])
+            debugpy.wait_for_client()
+            subprocess.run(
+                [sys.executable, sys.argv[2], sys.argv[1]],
+                env=dict(os.environ, WERKZEUG_RUN_MAIN="true"),
+                check=True,
+            )
+
+            # Werkzeug binds before starting the reloader and keeps the socket
+            # open across reloads. Report its actual port without a probe bind.
+            log_startup = BaseWSGIServer.log_startup
+
+            def report_http_port(server):
+                log_startup(server)
+                backchannel.send(server.port)
+
+            BaseWSGIServer.log_startup = report_http_port
+        app.run(
+            host="127.0.0.1",
+            port=0,
+            use_reloader=True,
+            reloader_type="stat",
+        )
+
+    def loopback_port():
+        with sockets.create_server("127.0.0.1") as listener:
+            return sockets.get_address(listener)[1]
+
+    port = 0 if ephemeral else loopback_port()
+    with debug.Session() as parent, ExitStack() as children:
+        parent.exit_code_unavailable = "The test uses socket attach."
+        http_endpoint = parent.open_backchannel(timeout=30)
+        parent.expect_server_socket()
+        parent.spawn_debuggee([app_script, str(port), unrelated_child])
+        host, port = parent.wait_for_adapter_socket()
+        parent.config["connect"] = {"host": host, "port": port}
+        parent.connect_to_adapter((host, port))
+        with parent.request_attach():
+            pass
+        unrelated = children.enter_context(parent.wait_for_next_subprocess())
+        parent.proceed()
+        unrelated.expected_exit_code = None
+        with unrelated.start():
+            pass
+
+        http = net.WebServer(http_endpoint.receive())
+        pids = {unrelated.config["subProcessId"]}
+        for generation in range(2):
+            with parent.wait_for_next_subprocess() as child:
+                pid = child.config["subProcessId"]
+                assert pid not in pids
+                pids.add(pid)
+                parent.proceed()
+                with child.start():
+                    pass
+                request = http.get("/")
+                stopped = timeline.Event("stopped")
+                assert (
+                    child.timeline.wait_for_next(stopped | timeline.Event("terminated"))
+                    == stopped
+                ), parent.captured_stderr("utf-8")
+                stop = child.wait_for_stop("breakpoint")
+                frame = stop.frames[0]
+                assert frame["line"] == app_script.lines["route"]
+                assert frame["name"] == "index"
+                result = child.request(
+                    "evaluate", {"frameId": stop.frame_id, "expression": "os.getpid()"}
+                )
+                assert int(result["result"]) == pid
+                child.request_continue()
+                response = request.wait_for_response(timeout=15)
+                assert response.status_code == 200
+                assert response.text == f"RELOADER_SERVED{generation or ''}"
+                if generation == 0:
+                    changed = app_script.mtime() + 2
+                    app_script.write(
+                        app_script.read().replace("RELOADER_SERVED", "RELOADER_SERVED1")
+                    )
+                    os.utime(str(app_script), (changed, changed))
+                else:
+                    http.get("/exit", log_errors=False)
