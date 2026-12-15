@@ -37,6 +37,14 @@ def validate_adjust_breakpoint_lines(value: object) -> bool:
     return value
 
 
+def validate_prioritize_tensor_metadata(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"'prioritizeTensorMetadata' must be a boolean (got {value!r})"
+        )
+    return value
+
+
 def validate_integration_options(options: Mapping[str, object]) -> None:
     for name in GUI_OPTIONS:
         if name in options:
@@ -45,6 +53,8 @@ def validate_integration_options(options: Mapping[str, object]) -> None:
         validate_dict_key_order(options["dictKeyOrder"])
     if "adjustBreakpointLines" in options:
         validate_adjust_breakpoint_lines(options["adjustBreakpointLines"])
+    if "prioritizeTensorMetadata" in options:
+        validate_prioritize_tensor_metadata(options["prioritizeTensorMetadata"])
     formatter = options.get("debugConsoleFormatter", "default")
     if not isinstance(formatter, str) or formatter not in ("default", "rich"):
         raise ValueError(

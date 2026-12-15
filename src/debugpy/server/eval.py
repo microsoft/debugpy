@@ -29,8 +29,14 @@ from debugpy.server.errors import DebugpyServerError
 from debugpy.server.inspect.children import (
     CustomInspector,
     MappingInspector,
+    NumpyInspector,
     ObjectInspector,
+    PrimitiveInspector,
+    StrInspector,
     inspect_children,
+    is_tensor_like,
+    split_prioritized_tensor_children,
+    tensor_metadata_priority_index,
 )
 from debugpy.server.inspect.pandas import PandasInspector
 from debugpy.server.inspect.registry import inspectors as custom_inspectors
@@ -179,6 +185,7 @@ class Value(VariableContainer):
         evaluate_name: str | None = None,
         presentation_hint: dict[str, object] | None = None,
         dict_key_order: DictKeyOrder | None = None,
+        prioritize_tensor_metadata: bool | None = None,
     ):
         is_exact_leaf = (
             type(self) in _EXACT_LEAF_VALUE_CLASSES
@@ -191,6 +198,9 @@ class Value(VariableContainer):
         self.evaluate_name = evaluate_name
         self.presentation_hint = presentation_hint
         self._dict_key_order_override: DictKeyOrder | None = dict_key_order
+        self._prioritize_tensor_metadata_override: bool | None = (
+            prioritize_tensor_metadata
+        )
         self._mapping_keys_cache: tuple[DictKeyOrder, tuple[object, ...]] | None = None
 
     def _dict_key_order(self) -> DictKeyOrder:
@@ -200,6 +210,14 @@ class Value(VariableContainer):
         if adapter is not None:
             return getattr(adapter, "_dict_key_order", "insertion")
         return "insertion"
+
+    def _prioritize_tensor_metadata(self) -> bool:
+        if self._prioritize_tensor_metadata_override is not None:
+            return self._prioritize_tensor_metadata_override
+        adapter = server.adapter()
+        if adapter is not None:
+            return bool(getattr(adapter, "_prioritize_tensor_metadata", False))
+        return False
 
     def _inspector(
         self,
@@ -341,13 +359,57 @@ class Value(VariableContainer):
                 evaluate_name=evaluate_name,
                 presentation_hint=child.presentation_hint(),
                 dict_key_order=self._dict_key_order_override,
+                prioritize_tensor_metadata=self._prioritize_tensor_metadata_override,
             )
 
-        # Numpy arrays get indexed variable grouping (ranges like [0:N])
-        from debugpy.server.inspect.children import NumpyInspector
+        prioritize_tensor = (
+            self._prioritize_tensor_metadata()
+            and not isinstance(
+                inspector,
+                (
+                    CustomInspector,
+                    PandasInspector,
+                    MappingInspector,
+                    PrimitiveInspector,
+                    StrInspector,
+                ),
+            )
+            and is_tensor_like(self.value)
+        )
 
+        # Numpy arrays get indexed variable grouping (ranges like [0:N])
         if isinstance(inspector, NumpyInspector) and "indexed" in filter:
             array_len = inspector.indexed_children_count()
+            if prioritize_tensor:
+                prioritized_named: list[Variable] = []
+                remaining_named: list[Variable] = []
+                if "named" in filter:
+                    prioritized_children, remaining_children = (
+                        split_prioritized_tensor_children(inspector.named_children())
+                    )
+                    prioritized_named = [
+                        make_variable(child) for child in prioritized_children
+                    ]
+                    remaining_named = [
+                        make_variable(child) for child in remaining_children
+                    ]
+                indexed_group: list[Variable] = []
+                if array_len > 0:
+                    indexed_group.append(
+                        IndexedVariablesGroup(
+                            self.frame,
+                            self.value,
+                            0,
+                            array_len,
+                            value_format,
+                            evaluate_name=self.evaluate_name,
+                        )
+                    )
+                combined = itertools.chain(
+                    prioritized_named, indexed_group, remaining_named
+                )
+                yield from itertools.islice(combined, start, stop)
+                return
             if array_len > 0:
                 yield IndexedVariablesGroup(
                     self.frame,
@@ -393,6 +455,16 @@ class Value(VariableContainer):
                 children = inspector.children_page(
                     "indexed" in filter, "named" in filter, start, stop
                 )
+            elif prioritize_tensor and "named" in filter:
+                prioritized_children, remaining_children = (
+                    split_prioritized_tensor_children(inspector.named_children())
+                )
+                children = itertools.chain(
+                    prioritized_children,
+                    inspector.indexed_children() if "indexed" in filter else (),
+                    remaining_children,
+                )
+                children = itertools.islice(children, start, stop)
             else:
                 children = itertools.chain(
                     inspector.indexed_children() if "indexed" in filter else (),
@@ -404,6 +476,7 @@ class Value(VariableContainer):
             return
 
         # Grouping path: collect named children into groups based on category
+        prioritized_vars: list[tuple[int, Variable]] = []
         special_vars = []  # dunder attributes
         function_vars = []  # callable attributes
         regular_named = []  # normal attributes and synthetic len()
@@ -415,6 +488,11 @@ class Value(VariableContainer):
                 continue
 
             var = make_variable(child)
+            if prioritize_tensor and category == "regular":
+                priority = tensor_metadata_priority_index(child.name)
+                if priority is not None:
+                    prioritized_vars.append((priority, var))
+                    continue
             if mode == "group":
                 if category == "special":
                     special_vars.append(var)
@@ -434,8 +512,12 @@ class Value(VariableContainer):
             except BaseException:
                 pass
 
-        # Build prefix containers first, then indexed children, then regular named vars
-        prefix = []
+        # Build prefix (prioritized tensor metadata, then grouped containers),
+        # then indexed children, then regular named vars.
+        prefix: list[Variable] = []
+        if prioritized_vars:
+            prioritized_vars.sort(key=lambda item: item[0])
+            prefix.extend(var for _, var in prioritized_vars)
         if special_vars:
             special_vars.sort(key=lambda v: v.name)
             prefix.append(
@@ -509,6 +591,7 @@ class Value(VariableContainer):
             result,
             format,
             dict_key_order=self._dict_key_order_override,
+            prioritize_tensor_metadata=self._prioritize_tensor_metadata_override,
         )
 
 
@@ -535,6 +618,7 @@ class Variable(Value):
         evaluate_name: str | None = None,
         presentation_hint: dict[str, object] | None = None,
         dict_key_order: DictKeyOrder | None = None,
+        prioritize_tensor_metadata: bool | None = None,
     ):
         super().__init__(
             frame,
@@ -543,6 +627,7 @@ class Variable(Value):
             evaluate_name=evaluate_name,
             presentation_hint=presentation_hint,
             dict_key_order=dict_key_order,
+            prioritize_tensor_metadata=prioritize_tensor_metadata,
         )
         self.name = name
 

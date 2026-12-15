@@ -48,6 +48,7 @@ class DebugConfig(MutableMapping):
         "pathMappings": [],
         "postDebugTask": (),
         "preLaunchTask": (),
+        "prioritizeTensorMetadata": False,
         "pyramid": False,
         "qt": "none",
         "redirectOutput": False,

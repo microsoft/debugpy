@@ -19,7 +19,36 @@ from debugpy.server.inspect.registry import inspectors as custom_inspectors
 from itertools import count
 
 
-__all__ = ["inspect_children"]
+__all__ = [
+    "TENSOR_METADATA_PRIORITY",
+    "inspect_children",
+    "is_tensor_like",
+    "split_prioritized_tensor_children",
+    "tensor_metadata_priority_index",
+]
+
+TENSOR_METADATA_PRIORITY: tuple[str, ...] = (
+    "shape",
+    "dtype",
+    "device",
+    "ndim",
+    "requires_grad",
+    "grad_fn",
+    "size",
+    "strides",
+)
+_TENSOR_METADATA_PRIORITY_INDEX: dict[str, int] = {
+    name: index for index, name in enumerate(TENSOR_METADATA_PRIORITY)
+}
+_KNOWN_TENSOR_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("torch", ("Tensor", "TensorBase")),
+    ("numpy", ("ndarray",)),
+    ("tensorflow", ("Tensor", "EagerTensor", "Variable", "ResourceVariable")),
+    ("jax", ("Array", "ArrayImpl", "Tracer")),
+    ("jaxlib", ("Array", "ArrayImpl")),
+    ("cupy", ("ndarray",)),
+    ("mlx", ("array",)),
+)
 
 _MAX_SORT_KEY_DEPTH = 16
 _SORT_KEY_FORMAT = ValueFormat(
@@ -546,6 +575,78 @@ class NumpyInspector(ObjectInspector):
 # Types that should not be expandable in the variables view.
 # These have attributes, but they're not useful for debugging.
 PRIMITIVE_TYPES = (int, float, bool, type(None), complex, str, bytes)
+
+
+def _is_callable_safe(value: object) -> bool:
+    try:
+        return hasattr(value, "__call__")
+    except BaseException:
+        return False
+
+
+def is_tensor_like(value: object) -> bool:
+    """Return True when ``value`` is a tensor/ndarray-like instance.
+
+    Never imports third-party libraries and guards against hostile
+    ``__getattribute__`` implementations. Class objects, primitives, and
+    mappings are excluded.
+    """
+    obj_type = type(value)
+    try:
+        mro = _TYPE_MRO(obj_type)
+    except BaseException:
+        return False
+    if type in mro:
+        return False
+    if obj_type in PRIMITIVE_TYPES or any(base in PRIMITIVE_TYPES for base in mro):
+        return False
+    try:
+        if isinstance(value, Mapping):
+            return False
+    except BaseException:
+        return False
+
+    for base in mro:
+        try:
+            module = type.__getattribute__(base, "__module__")
+            name = type.__getattribute__(base, "__name__")
+        except BaseException:
+            continue
+        if not isinstance(module, str) or not isinstance(name, str):
+            continue
+        for mod_prefix, type_names in _KNOWN_TENSOR_TYPES:
+            if (
+                module == mod_prefix or module.startswith(f"{mod_prefix}.")
+            ) and name in type_names:
+                return True
+
+    try:
+        shape = getattr(value, "shape")
+        dtype = getattr(value, "dtype")
+    except BaseException:
+        return False
+    if _is_callable_safe(shape) or _is_callable_safe(dtype):
+        return False
+    return True
+
+
+def tensor_metadata_priority_index(name: str) -> int | None:
+    return _TENSOR_METADATA_PRIORITY_INDEX.get(name)
+
+
+def split_prioritized_tensor_children(
+    children: Iterable[NamedChildObject],
+) -> tuple[list[NamedChildObject], list[NamedChildObject]]:
+    prioritized: list[tuple[int, NamedChildObject]] = []
+    remaining: list[NamedChildObject] = []
+    for child in children:
+        priority = _TENSOR_METADATA_PRIORITY_INDEX.get(child.name)
+        if priority is not None:
+            prioritized.append((priority, child))
+        else:
+            remaining.append(child)
+    prioritized.sort(key=lambda item: item[0])
+    return ([child for _, child in prioritized], remaining)
 
 
 def inspect_children(

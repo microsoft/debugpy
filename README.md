@@ -206,7 +206,7 @@ frames. See [configuration, supported edits, and reload limits](docs/auto-reload
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Local and global variables | ✅ | |
-| Structured/nested variables | ✅ | Dicts, lists, objects expanded lazily; optional sorted dict keys (`dictKeyOrder`) |
+| Structured/nested variables | ✅ | Dicts, lists, objects expanded lazily; optional sorted dict keys (`dictKeyOrder`) and tensor metadata ordering (`prioritizeTensorMetadata`) |
 | Indexed variables (paging) | ✅ | Large collections paged for performance |
 | Variable modification | ✅ | `setVariable` and `setExpression` |
 | Watch expressions | ✅ | |
@@ -237,6 +237,23 @@ name) and tie-broken by insertion index. Child values and `evaluateName`
 expressions continue to target the original keys. Dict summary previews
 (`repr`) and Python runtime order are unchanged. Disconnect resets the session
 option to `"insertion"` so reattaching uses the new session's configuration.
+
+#### Tensor metadata ordering
+
+Launch and attach configurations accept `"prioritizeTensorMetadata"` as a
+boolean (default `false`). Non-boolean values are rejected.
+
+When `"prioritizeTensorMetadata": true`, expanding a tensor or n-dimensional
+array in `variables` requests (such as PyTorch `Tensor`, NumPy `ndarray`,
+TensorFlow `Tensor`, JAX `Array`, CuPy `ndarray`, MLX `array`, or Array API
+objects with non-callable `shape` and `dtype` attributes) places available
+high-value metadata (`shape`, `dtype`, `device`, `ndim`, `requires_grad`,
+`grad_fn`, `size`, `strides`) before grouped containers, indexed element
+values, and remaining attributes. Indexed-only `variables` requests
+(`"filter": "indexed"`) continue to return only indexed children. Custom
+variable inspectors and pandas objects keep their dedicated layouts. Disconnect
+resets the option to `false` so reattaching uses the new session's
+configuration.
 
 #### Read-only bytes memory
 

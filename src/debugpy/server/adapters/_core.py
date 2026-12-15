@@ -21,6 +21,7 @@ from debugpy.common.configuration import (
     validate_adjust_breakpoint_lines,
     validate_dict_key_order,
     validate_integration_options,
+    validate_prioritize_tensor_metadata,
 )
 from debugpy.common.messaging import Request
 from debugpy.common.util import IDMap, tokens_equal
@@ -205,6 +206,7 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
     _gui_settings = GuiSettings()
     _on_terminate: str = "kill"
     _dict_key_order: DictKeyOrder = "insertion"
+    _prioritize_tensor_metadata: bool = False
     _debug_console_breakpoints: bool = False
     _adjust_breakpoint_lines: bool = True
     _interrupt_requested: bool = False
@@ -254,6 +256,7 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._auto_reload_settings = None
         self._on_terminate = "kill"
         self._dict_key_order: DictKeyOrder = "insertion"
+        self._prioritize_tensor_metadata: bool = False
         self._debug_console_breakpoints = False
         self._adjust_breakpoint_lines: bool = True
         self._interrupt_requested = False
@@ -593,6 +596,9 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._dict_key_order = validate_dict_key_order(
             request.arguments.get("dictKeyOrder", "insertion")
         )
+        self._prioritize_tensor_metadata = validate_prioritize_tensor_metadata(
+            request.arguments.get("prioritizeTensorMetadata", False)
+        )
         self._adjust_breakpoint_lines = validate_adjust_breakpoint_lines(
             request.arguments.get("adjustBreakpointLines", True)
         )
@@ -862,6 +868,7 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._rich_repl_formatter = None
         self._debug_console_breakpoints = False
         self._dict_key_order = "insertion"
+        self._prioritize_tensor_metadata = False
         self._adjust_breakpoint_lines = True
         self._path_mapper = None
         self._source_paths = None

@@ -188,3 +188,122 @@ def test_large_ndarray_is_paged_not_dumped(pyfile, target, run):
         assert items["indexedVariables"] == 6 + 1  # 6 rows + len()
 
         session.request_continue()
+
+
+def test_prioritize_tensor_metadata_dap(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import numpy
+        import debuggee
+
+        debuggee.setup()
+
+        class FakeTensor:
+            def __init__(self):
+                self._rows = [[1.0, 2.0], [3.0, 4.0]]
+                self.shape = (2, 2)
+                self.dtype = "float32"
+                self.device = "cpu"
+                self.ndim = 2
+                self.requires_grad = False
+                self.grad_fn = None
+                self.alpha = 1
+
+            def size(self):
+                return self.shape
+
+            def __len__(self):
+                return len(self._rows)
+
+            def __getitem__(self, index):
+                return self._rows[index]
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        arr = numpy.arange(24, dtype=numpy.float32).reshape(2, 3, 4)
+        tensor = FakeTensor()
+        print(arr.shape, tensor.shape)  # @bp
+
+    with debug.Session() as session:
+        session.config["prioritizeTensorMetadata"] = True
+        session.config["variablePresentation"] = {
+            "special": "group",
+            "function": "group",
+        }
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        scopes = session.request("scopes", {"frameId": stop.frame_id})["scopes"]
+        locals_ref = scopes[0]["variablesReference"]
+        local_vars = session.request(
+            "variables",
+            {"variablesReference": locals_ref},
+        )["variables"]
+
+        (arr_var,) = (v for v in local_vars if v["name"] == "arr")
+        arr_children = session.request(
+            "variables",
+            {"variablesReference": arr_var["variablesReference"]},
+        )["variables"]
+        arr_names = [v["name"] for v in arr_children]
+        expected_arr_prefix = [
+            "shape",
+            "dtype",
+            *(["device"] if hasattr(numpy.zeros(1), "device") else []),
+            "ndim",
+            "size",
+            "strides",
+            "[0:2] ",
+        ]
+        assert arr_names[: len(expected_arr_prefix)] == expected_arr_prefix
+        assert arr_children[0]["value"] == "(2, 3, 4)"
+        assert arr_children[0]["evaluateName"] == "(arr).shape"
+
+        (tensor_var,) = (v for v in local_vars if v["name"] == "tensor")
+        tensor_children = session.request(
+            "variables",
+            {"variablesReference": tensor_var["variablesReference"]},
+        )["variables"]
+        tensor_names = [v["name"] for v in tensor_children]
+        assert tensor_names[:10] == [
+            "shape",
+            "dtype",
+            "device",
+            "ndim",
+            "requires_grad",
+            "grad_fn",
+            "special variables",
+            "function variables",
+            "[0]",
+            "[1]",
+        ]
+        assert tensor_children[0]["value"] == "(2, 2)"
+        assert tensor_children[0]["evaluateName"] == "(tensor).shape"
+
+        # Indexed-only filter must not leak named metadata.
+        tensor_indexed = session.request(
+            "variables",
+            {
+                "variablesReference": tensor_var["variablesReference"],
+                "filter": "indexed",
+            },
+        )["variables"]
+        assert [v["name"] for v in tensor_indexed] == ["[0]", "[1]"]
+
+        session.request_continue()
+
+
+def test_prioritize_tensor_metadata_invalid_config(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+
+    with pytest.raises(Exception, match="prioritizeTensorMetadata"):
+        with debug.Session() as session:
+            session.config["prioritizeTensorMetadata"] = "yes"
+            with run(session, target(code_to_debug)):
+                pass
