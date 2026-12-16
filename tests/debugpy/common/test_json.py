@@ -45,3 +45,33 @@ class TestConverter:
     def test_unsupported_type_ignored_when_mixed_with_supported(self):
         # Only the supported int entry drives conversion; the Decimal entry is skipped.
         assert json._converter("7", (Decimal, int)) == 7
+
+    @pytest.mark.parametrize("value", ["false", "true", "0", "1"])
+    def test_bool_not_converted(self, value):
+        # bool("false") is True, so strings must not be converted to bool.
+        assert json._converter(value, (bool,)) is None
+
+    @pytest.mark.parametrize("value", [(), None, 1.5, [1]])
+    def test_non_str_not_converted(self, value):
+        assert json._converter(value, (int,)) is None
+
+
+class TestOfType:
+    def test_converts_zero(self):
+        assert json.of_type(int)("0") == 0
+        assert json.of_type(float)("0.0") == 0.0
+
+    @pytest.mark.parametrize("value", ["false", "true"])
+    def test_rejects_str_for_bool(self, value):
+        with pytest.raises(TypeError, match="must be bool"):
+            json.of_type(bool)(value)
+
+    def test_missing_value(self):
+        assert json.of_type(int, optional=True)(()) == ()
+        with pytest.raises(ValueError, match="must be specified"):
+            json.of_type(int)(())
+
+    @pytest.mark.parametrize("value", [None, 1.5, [1]])
+    def test_rejects_non_str_of_wrong_type(self, value):
+        with pytest.raises(TypeError, match="must be int"):
+            json.of_type(int)(value)

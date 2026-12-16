@@ -98,7 +98,12 @@ def _converter(value: str, classinfo) -> Union[int, float, None]:
     # Only int/float are accepted here (DAP number payloads are int or float);
     # this deliberately narrows from numbers.Number and does not handle
     # Decimal/complex/Fraction, which never appear in DAP messages.
+    # bool is excluded because bool("false") is True.
+    if not isinstance(value, str):
+        return None
     for one_info in classinfo:
+        if issubclass(one_info, bool):
+            continue
         if issubclass(one_info, int) or issubclass(one_info, float):
             try:
                 return one_info(value)
@@ -122,7 +127,7 @@ def of_type(*classinfo, **kwargs):
             return value
         else:
             converted_value = _converter(value, classinfo)
-            if converted_value:
+            if converted_value is not None:
                 return converted_value
 
             if not optional and value == ():
