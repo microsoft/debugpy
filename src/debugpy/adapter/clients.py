@@ -88,63 +88,73 @@ class Client(components.Component):
             self.using_stdio = False
             stream = messaging.JsonIOStream.from_socket(sock)
 
-        with sessions.Session() as session:
-            session.check_component("client")
-            super().__init__(session, stream)
+        channel_started = False
+        try:
+            with sessions.Session() as session:
+                session.check_component("client")
+                super().__init__(session, stream)
+                channel_started = True
 
-            self.client_id = None
-            """ID of the connecting client. This can be 'test' while running tests."""
+                self.client_id = None
+                """ID of the connecting client. This can be 'test' while running tests."""
 
-            self.has_started = False
-            """Whether the "launch" or "attach" request was received from the client, and
-            fully handled.
-            """
+                self.has_started = False
+                """Whether the "launch" or "attach" request was received from the client, and
+                fully handled.
+                """
 
-            self.start_request = None
-            """The "launch" or "attach" request as received from the client.
-            """
+                self.start_request = None
+                """The "launch" or "attach" request as received from the client.
+                """
 
-            self.restart_requested = False
-            """Whether the client requested the debug adapter to be automatically
-            restarted via "restart":true in the start request.
-            """
+                self.restart_requested = False
+                """Whether the client requested the debug adapter to be automatically
+                restarted via "restart":true in the start request.
+                """
 
-            self._initialize_request = None
-            """The "initialize" request as received from the client, to propagate to the
-            server later."""
+                self._initialize_request = None
+                """The "initialize" request as received from the client, to propagate to the
+                server later."""
 
-            self._deferred_events = []
-            """Deferred events from the launcher and the server that must be propagated
-            only if and when the "launch" or "attach" response is sent.
-            """
+                self._deferred_events = []
+                """Deferred events from the launcher and the server that must be propagated
+                only if and when the "launch" or "attach" response is sent.
+                """
 
-            self._forward_terminate_request = False
+                self._forward_terminate_request = False
 
-            self.known_subprocesses = set()
+                self.known_subprocesses = set()
 
-            session.bind_client(self)
-            session.register()
+                session.bind_client(self)
+                session.register()
 
-        # For the transition period, send the telemetry events with both old and new
-        # name. The old one should be removed once the new one lights up.
-        self.channel.send_event(
-            "output",
-            {
-                "category": "telemetry",
-                "output": "ptvsd",
-                "data": {"packageVersion": debugpy.__version__},
-            },
-        )
-        self.channel.send_event(
-            "output",
-            {
-                "category": "telemetry",
-                "output": "debugpy",
-                "data": {"packageVersion": debugpy.__version__},
-            },
-        )
-        # Startup belongs to this client, even while an older session is registered.
-        self.report_sockets()
+            # For the transition period, send the telemetry events with both old and new
+            # name. The old one should be removed once the new one lights up.
+            try:
+                for name in ("ptvsd", "debugpy"):
+                    self.channel.send_event(
+                        "output",
+                        {
+                            "category": "telemetry",
+                            "output": name,
+                            "data": {"packageVersion": debugpy.__version__},
+                        },
+                    )
+            except messaging.JsonIOError:
+                log.swallow_exception(
+                    "Failed to send startup telemetry to {0}.",
+                    self,
+                    level="warning",
+                )
+                self.channel.close()
+                return
+
+            # Startup belongs to this client, even while an older session is registered.
+            self.report_sockets()
+        except Exception:
+            if channel_started:
+                self.channel.close()
+            raise
 
     def propagate_after_start(self, event):
         # The debug server starts sending events as soon as we connect, but the

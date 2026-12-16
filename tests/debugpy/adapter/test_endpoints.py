@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 import psutil
 import pytest
 
-from debugpy.common import messaging, sockets
+from debugpy.common import log, messaging, sockets
 from tests.debug import comms
 
 
@@ -320,7 +321,7 @@ def test_listen_adapter_outlives_clients_before_server_connects(tmp_path):
                 "--server-access-token",
                 secrets.token_hex(32),
                 "--log-dir",
-                str(tmp_path),
+                log.log_dir or str(tmp_path),
             ],
             env=env,
             stdin=subprocess.DEVNULL,
@@ -339,8 +340,16 @@ def test_listen_adapter_outlives_clients_before_server_connects(tmp_path):
         tracker.check()
         (adapter,) = tracker.processes
 
-        # A port-readiness check connects and closes without speaking DAP.
+        # Port-readiness checks (graceful close or TCP reset) leave without DAP.
         socket.create_connection(address, timeout=10).close()
+        abortive_probe = socket.create_connection(address, timeout=10)
+        try:
+            abortive_probe.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+        except OSError:
+            pass
+        abortive_probe.close()
 
         for disconnect in (True, False):
             sock = socket.create_connection(address, timeout=10)

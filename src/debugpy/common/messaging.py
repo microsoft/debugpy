@@ -30,8 +30,12 @@ if os.name == "nt":
     import _winapi
     import msvcrt
 
-from debugpy.common import json, log, util
-from debugpy.common._real_threading import RealCondition, RealThread
+from debugpy.common import json, log, sockets, util
+from debugpy.common._real_threading import (
+    RealCondition,
+    RealThread,
+    _real_allocate_lock,
+)
 from debugpy.common.typing import override
 from debugpy.common.util import hide_thread_from_debugger
 
@@ -503,11 +507,7 @@ class JsonIOStream(object):
 
         # _SocketIO.close() doesn't close the underlying socket.
         def cleanup():
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except Exception:  # pragma: no cover
-                pass
-            sock.close()
+            sockets.close_socket(sock)
 
         def shutdown_write():
             sock.shutdown(socket.SHUT_WR)
@@ -563,20 +563,22 @@ class JsonIOStream(object):
         self._cached_decoder = None
         self._cached_encoder_factory = None
         self._cached_encoder = None
+        self._close_lock = _real_allocate_lock()
         self._closed = False
         self._write_closed = False
 
     def close_write(self):
         """Finishes outgoing messages while leaving incoming messages readable."""
 
-        if self._closed or self._write_closed:
-            return
-        if self._shutdown_write is None and self._shared_reader_writer:
-            raise JsonIOError(
-                "Stream does not support write-side shutdown", stream=self
-            )
+        with self._close_lock:
+            if self._closed or self._write_closed:
+                return
+            if self._shutdown_write is None and self._shared_reader_writer:
+                raise JsonIOError(
+                    "Stream does not support write-side shutdown", stream=self
+                )
+            self._write_closed = True
 
-        self._write_closed = True
         log.info("Closing write side of {0} message stream", self.name)
         try:
             if self._shutdown_write is not None:
@@ -589,9 +591,10 @@ class JsonIOStream(object):
     def close(self):
         """Closes the stream, the reader, and the writer."""
 
-        if self._closed:
-            return
-        self._closed = True
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
 
         log.info("Closing {0} message stream", self.name)
         try:

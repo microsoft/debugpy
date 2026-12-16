@@ -1000,6 +1000,65 @@ def test_client_startup_reports_sockets_to_new_client(
         assert len(new_client.channel.events) == 3
 
 
+@pytest.mark.parametrize("fail_on_call", [1, 2])
+def test_client_startup_telemetry_disconnect_closes_channel_without_raising(
+    monkeypatch, start_client, fail_on_call
+):
+    monkeypatch.setattr(clients, "listener", _FakeListener("127.0.0.1", 5678))
+    warning = Mock()
+    monkeypatch.setattr(clients.log, "swallow_exception", warning)
+    created_channels = []
+    calls = 0
+
+    class DisconnectingChannel(_FakeClientChannel):
+        def __init__(self, stream, handlers):
+            super().__init__(stream, handlers)
+            created_channels.append(self)
+
+        def send_event(self, event, body):
+            nonlocal calls
+            calls += 1
+            if calls == fail_on_call:
+                raise messaging.JsonIOError(
+                    stream=self.stream, cause=ConnectionResetError("probe reset")
+                )
+            super().send_event(event, body)
+
+    monkeypatch.setattr(messaging, "JsonMessageChannel", DisconnectingChannel)
+
+    client = clients.Client(object())
+
+    assert created_channels == [client.channel]
+    assert client.channel.closed is True
+    assert calls == fail_on_call
+    assert len(client.channel.events) == fail_on_call - 1
+    warning.assert_called_once()
+
+
+def test_client_startup_unexpected_error_closes_started_channel(
+    monkeypatch, start_client
+):
+    created_channels = []
+
+    class TrackingChannel(_FakeClientChannel):
+        def __init__(self, stream, handlers):
+            super().__init__(stream, handlers)
+            created_channels.append(self)
+
+    monkeypatch.setattr(messaging, "JsonMessageChannel", TrackingChannel)
+    monkeypatch.setattr(
+        clients.Client,
+        "report_sockets",
+        Mock(side_effect=RuntimeError("unexpected startup error")),
+    )
+
+    with pytest.raises(RuntimeError, match="unexpected startup error"):
+        clients.Client(object())
+
+    assert len(created_channels) == 1
+    assert created_channels[0].closed is True
+
+
 @pytest.mark.parametrize("listener_module", [clients, servers])
 def test_listener_updates_report_only_to_oldest_session(
     monkeypatch, start_client, listener_module

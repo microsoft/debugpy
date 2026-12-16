@@ -7,8 +7,10 @@ import os
 import socket
 import sys
 import threading
+import weakref
 
 from debugpy.common import log
+from debugpy.common._real_threading import _real_allocate_lock
 from debugpy.common.util import hide_thread_from_debugger
 
 
@@ -218,18 +220,54 @@ def _new_sock(ipv6=False):
     return sock
 
 
+class _SocketCloseState:
+    __slots__ = ("lock", "closed")
+
+    def __init__(self):
+        self.lock = _real_allocate_lock()
+        self.closed = False
+
+
+_close_states = weakref.WeakKeyDictionary()
+_close_states_lock = _real_allocate_lock()
+
+
+def _get_close_state(sock):
+    with _close_states_lock:
+        try:
+            state = _close_states.get(sock)
+            if state is None:
+                state = _SocketCloseState()
+                _close_states[sock] = state
+            return state
+        except TypeError:
+            state = getattr(sock, "_debugpy_close_state", None)
+            if state is None:
+                state = _SocketCloseState()
+                sock._debugpy_close_state = state
+            return state
+
+
 def shut_down(sock, how=socket.SHUT_RDWR):
     """Shut down the given socket."""
     sock.shutdown(how)
 
 
 def close_socket(sock):
-    """Shutdown and close the socket."""
-    try:
-        shut_down(sock)
-    except Exception:  # pragma: no cover
-        pass
-    sock.close()
+    """Shutdown and close the socket at most once."""
+    state = _get_close_state(sock)
+    with state.lock:
+        if state.closed:
+            return
+        state.closed = True
+        try:
+            shut_down(sock)
+        except Exception:  # pragma: no cover
+            pass
+        try:
+            sock.close()
+        except Exception:  # pragma: no cover
+            pass
 
 
 def serve(name, handler, host, port=0, backlog=socket.SOMAXCONN, timeout=None):

@@ -9,7 +9,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from debugpy.common import sockets
+from debugpy.common import messaging, sockets
 
 
 @pytest.fixture
@@ -107,3 +107,40 @@ def test_serve_keeps_accepting_after_handler_error(monkeypatch):
     finally:
         sockets.close_socket(server)
     error.assert_called_once()
+
+
+@pytest.mark.parametrize("close_raises", [False, True])
+def test_close_socket_and_stream_close_underlying_socket_at_most_once(close_raises):
+    sock = Mock(
+        spec=socket.socket,
+        family=socket.AF_INET,
+        type=socket.SOCK_STREAM,
+        proto=0,
+    )
+    if close_raises:
+        sock.close.side_effect = OSError("already closed")
+
+    stream = messaging.JsonIOStream.from_socket(sock, "test-sock")
+    barrier = threading.Barrier(8)
+    errors = []
+
+    def worker(index):
+        try:
+            barrier.wait(timeout=5)
+            if index % 2 == 0:
+                stream.close()
+            else:
+                sockets.close_socket(sock)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+    assert errors == []
+    sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    sock.close.assert_called_once_with()
