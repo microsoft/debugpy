@@ -17,7 +17,7 @@ import pytest
 
 import debugpy
 from debugpy.common import log
-from debugpy.server import parent_process, process_name
+from debugpy.server import parent_process
 from debugpy.server.adapters import Adapter
 from debugpy.server.adapters import _core as adapter_core
 
@@ -109,15 +109,12 @@ def test_process_info_preparation_precedes_message_handler(
     monkeypatch, platform, override, lookup_before_start, expected_parent
 ):
     lookup = Mock(return_value=456)
-    prepare = Mock()
     monkeypatch.setattr(parent_process, "get_parent_pid", lookup)
-    monkeypatch.setattr(process_name, "prepare", prepare, raising=False)
     monkeypatch.setattr(Adapter, "parent_session_pid", override)
     monkeypatch.setattr(adapter_core, "sys", SimpleNamespace(platform=platform))
     channel = Mock()
 
     def make_channel(*args):
-        prepare.assert_called_once_with()
         return channel
 
     def start():

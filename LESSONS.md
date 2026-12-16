@@ -41,6 +41,15 @@ local observations or unverified hypotheses as such.
   Publish the configuration response and `process` event before releasing
   `wait_for_client()`. Readiness checks use the same channel lock; failed startup
   publication must not signal readiness. Disconnect clears current readiness.
+- Readiness publication locks `channel._lock` before `_readiness_condition` and
+  `_subprocess_startup_done._cond`. User-thread readiness helpers
+  (`wait_for_client()`, `cancel_wait_for_client()`,
+  `wait_for_subprocess_startup()`, and `is_client_connected()`) must suspend
+  current-thread tracing directly via `suspend_current_thread_tracing()` /
+  `resume_current_thread_tracing()` before acquiring those locks so stdlib
+  `threading.py` frames cannot re-enter tracing callbacks, announce threads on
+  `adapter.channel`, and trigger an ABBA deadlock (especially under free-threaded
+  `sys.settrace` or globally armed `sys.monitoring` `LINE` events).
 - Automatic subprocess startup needs a separate, connection-owned latch for the
   first completed configuration. A broker can configure a child and immediately
   disconnect it before an IDE attaches; waiting on current readiness would hang.
@@ -51,8 +60,9 @@ local observations or unverified hypotheses as such.
   than enabling every caller indiscriminately.
 - Evidence: [API waits](src/debugpy/server/api.py),
   [startup/reset](src/debugpy/server/adapters/_core.py),
-  [readiness regressions](tests/debugpy/test_api.py), and
-  [real generator-return attach regression](tests/debugpy/test_attach_startup.py)
+  [readiness regressions](tests/debugpy/test_api.py),
+  [readiness tracing-suspension regressions](tests/tests/test_tracing_callbacks.py),
+  and [real generator-return attach regression](tests/debugpy/test_attach_startup.py)
   (`test_existing_module_after_generator_return`).
 
 ## PID injection success, configuration, and debuggee release are different milestones (2026-11-10)

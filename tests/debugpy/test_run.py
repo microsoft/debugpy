@@ -6,6 +6,7 @@
 import os
 import pytest
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -13,9 +14,9 @@ import zipfile
 
 import coverage
 import debugpy
-from debugpy.common import messaging
+from debugpy.common import log, messaging
 from tests import debug, test_data, timeline
-from tests.debug import runners, targets
+from tests.debug import runners, session as debug_session, targets
 from tests.patterns import some
 
 
@@ -709,6 +710,58 @@ def test_custom_python(
         assert backchannel.receive() == expected
 
 
+@pytest.fixture(scope="module")
+def _warm_optimized_bytecode():
+    # Cold `-O` launches under `-X frozen_modules=off` compile ~160 stdlib and
+    # debugpy `.opt-1.pyc` files, which can exceed PROCESS_SPAWN_TIMEOUT on
+    # I/O-contended Windows CI runners (#549). Warm them once outside that budget.
+    env = os.environ.copy()
+    for key in list(env):
+        if key.upper() in {
+            "PYTHONOPTIMIZE",
+            "PYTHONDONTWRITEBYTECODE",
+            "DEBUGPY_TEST_BACKCHANNEL_PORT",
+        }:
+            env.pop(key, None)
+    env["DEBUGPY_TEST_SESSION_ID"] = "0"
+    pythonpath_key = debug_session._find_pythonpath_key(env) or "PYTHONPATH"
+    existing = env.get(pythonpath_key, "")
+    pythonpath = (
+        debug_session.DEBUGGEE_PYTHONPATH.strpath + os.path.pathsep + existing
+        if existing
+        else debug_session.DEBUGGEE_PYTHONPATH.strpath
+    )
+    env[pythonpath_key] = debug_session._append_pythonpath_entry(
+        pythonpath, debug_session._debugpy_source_pythonpath()
+    )
+
+    cmd = [sys.executable, "-O"]
+    if sys.version_info[:2] >= (3, 11):
+        cmd += ["-X", "frozen_modules=off"]
+    cmd += [
+        "-c",
+        (
+            "import debugpy.__main__, debugpy.server.cli, debugpy.server.api, "
+            "debugpy.server.subprocess, debugpy.server.tracing.settrace_engine, "
+            "debuggee, debuggee.backchannel, runpy; "
+            "debugpy.server.subprocess.patch_exec_functions()"
+        ),
+    ]
+    try:
+        subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        log.swallow_exception("Failed to warm optimized bytecode:")
+
+
+@pytest.mark.usefixtures("_warm_optimized_bytecode")
 @pytest.mark.parametrize("run", runners.all_launch)
 @pytest.mark.parametrize("python_args", [None, "-B"])
 @pytest.mark.parametrize("python", [None, "custompy", "custompy,-O"])

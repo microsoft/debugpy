@@ -221,15 +221,28 @@ def _new_sock(ipv6=False):
 
 
 class _SocketCloseState:
-    __slots__ = ("lock", "closed")
+    __slots__ = ("lock", "closed", "generation")
 
-    def __init__(self):
+    def __init__(self, generation=0):
         self.lock = _real_allocate_lock()
         self.closed = False
+        self.generation = generation
 
 
 _close_states = weakref.WeakKeyDictionary()
 _close_states_lock = _real_allocate_lock()
+_close_states_generation = 0
+
+
+def _reset_close_states_after_fork():
+    global _close_states, _close_states_lock, _close_states_generation
+    _close_states = weakref.WeakKeyDictionary()
+    _close_states_lock = _real_allocate_lock()
+    _close_states_generation += 1
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_close_states_after_fork)
 
 
 def _get_close_state(sock):
@@ -237,13 +250,13 @@ def _get_close_state(sock):
         try:
             state = _close_states.get(sock)
             if state is None:
-                state = _SocketCloseState()
+                state = _SocketCloseState(_close_states_generation)
                 _close_states[sock] = state
             return state
         except TypeError:
             state = getattr(sock, "_debugpy_close_state", None)
-            if state is None:
-                state = _SocketCloseState()
+            if state is None or state.generation != _close_states_generation:
+                state = _SocketCloseState(_close_states_generation)
                 sock._debugpy_close_state = state
             return state
 
@@ -293,6 +306,14 @@ def serve(name, handler, host, port=0, backlog=socket.SOMAXCONN, timeout=None):
             try:
                 sock, address = listener.accept()
                 other_host, other_port = address[:2]
+            except (ConnectionAbortedError, ConnectionResetError):
+                if listener.fileno() == -1:
+                    break
+                log.info(
+                    "Incoming {0} connection aborted before accept completed.",
+                    name,
+                )
+                continue
             except (OSError, socket.error):
                 # Listener socket has been closed.
                 break

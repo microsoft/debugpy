@@ -818,12 +818,12 @@ def test_listening_prepares_process_names(pyfile, backend, dependency_state):
         start = messaging.JsonMessageChannel.start
 
         def checked_start(channel):
-            assert imports == ([] if state == "preloaded" else [False]), imports
+            assert imports == [], imports
             module = sys.modules.get("multiprocessing")
-            if state == "unavailable":
-                assert module is None
-            else:
+            if state == "preloaded":
                 assert module is not None and not module.__spec__._initializing
+            else:
+                assert module is None
             return start(channel)
 
         messaging.JsonMessageChannel.start = checked_start
@@ -845,19 +845,20 @@ def test_listening_prepares_process_names(pyfile, backend, dependency_state):
         assert value == 32
         assert handled.wait(10), "No real debugpyServerInfo request completed"
         assert not daemon_imports, daemon_imports
+        assert imports == [], imports
         assert (
             responses[0]["process"].get("processName")
             == {
                 "cold": "MainProcess",
                 "preloaded": "preloaded-worker",
-                "unavailable": None,
+                "unavailable": "MainProcess",
             }[state]
         )
 
         if unavailable:
             process_name.set_multiprocessing_name_hint("hint-worker")
             assert process_name.get_process_names() == ("hint-worker", "hint-worker")
-            assert imports == [False], imports
+            assert imports == [], imports
             unavailable = False
 
         import multiprocessing

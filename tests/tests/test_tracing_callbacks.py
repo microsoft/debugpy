@@ -3,18 +3,21 @@
 # for license information.
 
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import partial
+import _thread
 import importlib
 from pathlib import Path
 import socket
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from debugpy import server
-from debugpy.common import log, messaging
+from debugpy.common import log, messaging, util
 from debugpy.server import api, frameworks
 from debugpy.server.tracing import (
     Breakpoint,
@@ -700,3 +703,394 @@ def test_settrace_worker_listen_shutdown_has_no_unraisable_stderr():
     )
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
+
+
+def _make_readiness_fixture(monkeypatch, backend, write_json):
+    from debugpy.common._real_threading import RealCondition
+    from debugpy.server import filtering
+    from debugpy.server.adapters import Adapter
+    from debugpy.server.tracing.settrace_engine import SettraceEngine
+
+    if backend == "monitoring" and not hasattr(sys, "monitoring"):
+        pytest.skip("Requires sys.monitoring")
+
+    test_tracer = type(global_tracer)()
+    if backend == "settrace":
+        test_tracer._engine = SettraceEngine(test_tracer)
+        # Force stdlib frame tracing on GIL builds too, matching free-threaded
+        # Python and active-control settrace sessions.
+        monkeypatch.setattr(pycompat, "is_gil_enabled", lambda: False)
+    else:
+        from debugpy.server.tracing.monitoring_engine import MonitoringEngine
+
+        test_tracer._engine = MonitoringEngine(test_tracer)
+    test_tracer._started = True
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.channel = messaging.JsonMessageChannel(
+        SimpleNamespace(name="test", write_json=write_json)
+    )
+    adapter._tracer = adapter._execution = test_tracer
+    adapter._start_request = messaging.Request(
+        adapter.channel, 1, "attach", messaging.MessageDict(None, {})
+    )
+    adapter._auto_reload_settings = None
+    adapter._redirect_output = False
+    adapter._send_telemetry = False
+    adapter._subprocess_startup_done = None
+    adapter._subprocess_configured = False
+
+    monkeypatch.setattr(test_tracer, "start", lambda: None)
+    monkeypatch.setattr(api, "_config", dict(api._config))
+    monkeypatch.setattr(Adapter, "instance", adapter)
+    monkeypatch.setattr(Adapter, "connected_event", threading.Event())
+    monkeypatch.setattr(Adapter, "_readiness_condition", RealCondition())
+    monkeypatch.setattr(Adapter, "_readiness_generation", 0)
+    monkeypatch.setattr(Adapter, "_cancel_client_wait", None)
+    monkeypatch.setattr(Thread, "_all", {})
+    monkeypatch.setattr(Thread, "_current", threading.local())
+    monkeypatch.setattr(filtering, "_files_filtering", filtering.FilesFiltering())
+    monkeypatch.setattr(frameworks, "activate", lambda *args: None)
+    monkeypatch.setattr(
+        threading.current_thread(), "is_debugpy_thread", True, raising=False
+    )
+    return Adapter, adapter, test_tracer
+
+
+@contextmanager
+def _monitoring_line_events(backend, test_tracer, code_objects):
+    if backend != "monitoring":
+        yield
+        return
+
+    monitoring = sys.monitoring
+    tool = monitoring.PROFILER_ID
+    monitoring.use_tool_id(tool, "debugpy-readiness-test")
+    try:
+        monitoring.register_callback(
+            tool, monitoring.events.LINE, test_tracer._trace_line
+        )
+        for code in code_objects:
+            monitoring.set_local_events(tool, code, monitoring.events.LINE)
+        yield
+    finally:
+        for code in code_objects:
+            monitoring.set_local_events(tool, code, 0)
+        monitoring.register_callback(tool, monitoring.events.LINE, None)
+        monitoring.free_tool_id(tool)
+
+
+def _call_with_backend_tracing(backend, test_tracer, fn, after_fn=None):
+    if backend == "settrace":
+        sys.settrace(test_tracer._engine._trace_callback)
+    try:
+        value = fn()
+        suspended_after = test_tracer._engine.is_current_thread_tracing_suspended()
+        after_value = after_fn() if after_fn is not None else None
+        return value, suspended_after, after_value
+    finally:
+        if backend == "settrace":
+            sys.settrace(None)
+
+
+def _wait_until_condition_entered(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond._waiters:
+            return True
+        if not cond._lock.acquire(blocking=False):
+            return True
+        cond._lock.release()
+        time.sleep(0.001)
+    return False
+
+
+@pytest.mark.parametrize("backend", ["settrace", "monitoring"])
+def test_wait_for_client_does_not_deadlock_with_finish_configuration(
+    monkeypatch, backend
+):
+    channel_locked = _thread.allocate_lock()
+    channel_locked.acquire()
+    messages = []
+    cond_ref = []
+
+    def write_json(message):
+        messages.append(message)
+        if message.get("event") == "process":
+            channel_locked.release()
+            _wait_until_condition_entered(cond_ref[0])
+
+    Adapter, adapter, test_tracer = _make_readiness_fixture(
+        monkeypatch, backend, write_json
+    )
+    cond_ref.append(Adapter._readiness_condition)
+
+    traced_after_wait = []
+
+    def after_wait():
+        value = 1
+        return value + 1
+
+    orig_this_thread = test_tracer._this_thread
+    announced_during_wait = []
+
+    def observe_this_thread():
+        if not Adapter.connected_event.is_set():
+            announced_during_wait.append(True)
+        else:
+            traced_after_wait.append(True)
+        return orig_this_thread()
+
+    monkeypatch.setattr(test_tracer, "_this_thread", observe_this_thread)
+
+    result = {}
+
+    def run_waiter():
+        channel_locked.acquire()
+        result["returned"] = _call_with_backend_tracing(
+            backend, test_tracer, Adapter.wait_for_client, after_wait
+        )
+
+    def run_handler():
+        request = messaging.Request(
+            adapter.channel, 2, "configurationDone", messaging.MessageDict(None, {})
+        )
+        adapter._finish_configuration(request)
+
+    waiter = threading.Thread(target=run_waiter, name="readiness-waiter", daemon=True)
+    handler = threading.Thread(
+        target=run_handler, name="readiness-handler", daemon=True
+    )
+    util.hide_thread_from_debugger(handler)
+
+    with _monitoring_line_events(
+        backend,
+        test_tracer,
+        (
+            threading.Condition.wait_for.__code__,
+            threading.Event.is_set.__code__,
+            after_wait.__code__,
+        ),
+    ):
+        waiter.start()
+        handler.start()
+        waiter.join(2)
+        handler.join(2)
+
+    assert not waiter.is_alive(), (
+        "wait_for_client() deadlocked with _finish_configuration()"
+    )
+    assert not handler.is_alive(), (
+        "_finish_configuration() deadlocked with wait_for_client()"
+    )
+    assert result["returned"] == (True, False, 2)
+    assert announced_during_wait == []
+    assert traced_after_wait
+    assert any(m.get("event") == "process" for m in messages)
+
+
+@pytest.mark.parametrize("backend", ["settrace", "monitoring"])
+def test_wait_for_subprocess_startup_does_not_deadlock_with_finish_configuration(
+    monkeypatch, backend
+):
+    from debugpy.common._real_threading import RealCondition
+
+    channel_locked = _thread.allocate_lock()
+    channel_locked.acquire()
+    cond_ref = []
+
+    def write_json(message):
+        if message.get("event") == "process":
+            channel_locked.release()
+            _wait_until_condition_entered(cond_ref[0])
+
+    _, adapter, test_tracer = _make_readiness_fixture(monkeypatch, backend, write_json)
+    startup_done = threading.Event()
+    startup_done._cond = RealCondition()
+    adapter._subprocess_startup_done = startup_done
+    cond_ref.append(startup_done._cond)
+
+    def after_wait():
+        value = 2
+        return value + 1
+
+    traced_after_wait = []
+    orig_this_thread = test_tracer._this_thread
+
+    def observe_this_thread():
+        if startup_done.is_set():
+            traced_after_wait.append(True)
+        return orig_this_thread()
+
+    monkeypatch.setattr(test_tracer, "_this_thread", observe_this_thread)
+
+    result = {}
+
+    def run_waiter():
+        channel_locked.acquire()
+        result["returned"] = _call_with_backend_tracing(
+            backend, test_tracer, adapter.wait_for_subprocess_startup, after_wait
+        )
+
+    def run_handler():
+        request = messaging.Request(
+            adapter.channel, 2, "configurationDone", messaging.MessageDict(None, {})
+        )
+        adapter._finish_configuration(request)
+
+    waiter = threading.Thread(
+        target=run_waiter, name="subprocess-startup-waiter", daemon=True
+    )
+    handler = threading.Thread(
+        target=run_handler, name="subprocess-startup-handler", daemon=True
+    )
+    util.hide_thread_from_debugger(handler)
+
+    with _monitoring_line_events(
+        backend,
+        test_tracer,
+        (threading.Event.wait.__code__, after_wait.__code__),
+    ):
+        waiter.start()
+        handler.start()
+        waiter.join(2)
+        handler.join(2)
+
+    assert not waiter.is_alive(), (
+        "wait_for_subprocess_startup() deadlocked with _finish_configuration()"
+    )
+    assert not handler.is_alive(), (
+        "_finish_configuration() deadlocked with wait_for_subprocess_startup()"
+    )
+    assert result["returned"] == (True, False, 3)
+    assert traced_after_wait
+
+
+@pytest.mark.parametrize("backend", ["settrace", "monitoring"])
+def test_cancel_wait_for_client_and_is_client_connected_suspend_tracing(
+    monkeypatch, backend
+):
+    Adapter, adapter, test_tracer = _make_readiness_fixture(
+        monkeypatch, backend, lambda message: None
+    )
+
+    # 1. cancel_wait_for_client() must not re-enter tracing (or channel lock)
+    # while holding _readiness_condition, and must restore tracing on errors.
+    channel_locked = _thread.allocate_lock()
+    channel_locked.acquire()
+    cancel_done = threading.Event()
+    cancelled = []
+    Adapter._cancel_client_wait = lambda: cancelled.append(True)
+
+    def hold_channel():
+        with adapter.channel:
+            channel_locked.release()
+            cancel_done.wait(5)
+
+    cancel_result = {}
+
+    def run_cancel():
+        channel_locked.acquire()
+        try:
+            cancel_result["state"] = _call_with_backend_tracing(
+                backend, test_tracer, Adapter.cancel_wait_for_client
+            )
+        finally:
+            cancel_done.set()
+
+    holder = threading.Thread(target=hold_channel, name="channel-holder", daemon=True)
+    util.hide_thread_from_debugger(holder)
+    canceller = threading.Thread(target=run_cancel, name="wait-canceller", daemon=True)
+    with _monitoring_line_events(
+        backend, test_tracer, (threading.Condition.notify_all.__code__,)
+    ):
+        holder.start()
+        canceller.start()
+        canceller.join(2)
+        canceller_alive = canceller.is_alive()
+        cancel_done.set()
+        holder.join(2)
+    assert not canceller_alive, "cancel_wait_for_client() deadlocked on channel"
+    assert not holder.is_alive()
+    assert cancelled == [True]
+    assert cancel_result["state"] == (None, False, None)
+
+    # Raising from cancel_wait_for_client() still restores tracing state.
+    Adapter._cancel_client_wait = None
+    with pytest.raises(
+        RuntimeError, match=r"wait_for_client\(\) must be called first"
+    ):
+        Adapter.cancel_wait_for_client()
+    assert not test_tracer._engine.is_current_thread_tracing_suspended()
+
+    # 2. is_client_connected() must not invoke tracing callbacks while holding
+    # adapter.channel, and must resume tracing afterward (preserving nested
+    # suspension when already suspended).
+    Adapter.connected_event.set()
+    callbacks_during_check = []
+    callbacks_after_check = []
+    checking = False
+    orig_this_thread = test_tracer._this_thread
+
+    def observe_this_thread():
+        if checking:
+            callbacks_during_check.append(True)
+        else:
+            callbacks_after_check.append(True)
+        return orig_this_thread()
+
+    monkeypatch.setattr(test_tracer, "_this_thread", observe_this_thread)
+
+    def after_check():
+        value = 3
+        return value + 1
+
+    connected_result = {}
+
+    def run_is_connected():
+        nonlocal checking
+        if backend == "settrace":
+            sys.settrace(test_tracer._engine._trace_callback)
+        try:
+            checking = True
+            connected = api.is_client_connected()
+            checking = False
+            suspended_after = test_tracer._engine.is_current_thread_tracing_suspended()
+            after_value = after_check()
+
+            previous = test_tracer._engine.suspend_current_thread_tracing()
+            try:
+                nested_connected = api.is_client_connected()
+                still_suspended = (
+                    test_tracer._engine.is_current_thread_tracing_suspended()
+                )
+            finally:
+                test_tracer._engine.resume_current_thread_tracing(previous)
+            connected_result["values"] = (
+                connected,
+                suspended_after,
+                after_value,
+                nested_connected,
+                still_suspended,
+            )
+        finally:
+            if backend == "settrace":
+                sys.settrace(None)
+
+    checker = threading.Thread(
+        target=run_is_connected, name="connected-checker", daemon=True
+    )
+    with _monitoring_line_events(
+        backend,
+        test_tracer,
+        (threading.Event.is_set.__code__, after_check.__code__),
+    ):
+        checker.start()
+        checker.join(2)
+    assert not checker.is_alive()
+    assert connected_result["values"] == (True, False, 4, True, True)
+    assert callbacks_during_check == []
+    assert callbacks_after_check
+
+    monkeypatch.setattr(Adapter, "instance", None)
+    assert not api.is_client_connected()

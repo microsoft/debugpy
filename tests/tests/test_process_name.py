@@ -2,8 +2,9 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
-import os
 import multiprocessing
+import os
+import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -138,3 +139,55 @@ def test_missing_target_and_executable_uses_python(monkeypatch):
     )
 
     assert process_name.get_process_name() == "Python"
+
+
+def test_unloaded_multiprocessing_is_not_imported(monkeypatch):
+    imported = []
+
+    class RejectMultiprocessingImport:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "multiprocessing":
+                imported.append(fullname)
+                raise AssertionError("multiprocessing must not be imported")
+            return None
+
+    monkeypatch.delitem(sys.modules, "multiprocessing", raising=False)
+    monkeypatch.setattr(
+        sys, "meta_path", [RejectMultiprocessingImport(), *sys.meta_path]
+    )
+    process_name.set_execution_target("file", "script.py")
+
+    assert process_name.get_process_names() == ("script.py", "MainProcess")
+    assert "multiprocessing" not in sys.modules
+    assert imported == []
+
+
+def test_unloaded_multiprocessing_uses_hint_without_importing(monkeypatch):
+    monkeypatch.delitem(sys.modules, "multiprocessing", raising=False)
+    process_name.set_multiprocessing_name_hint("worker-1")
+
+    assert process_name.get_process_names() == ("worker-1", "worker-1")
+    assert "multiprocessing" not in sys.modules
+
+
+def test_unloaded_multiprocessing_picks_up_module_when_loaded_later(monkeypatch):
+    monkeypatch.delitem(sys.modules, "multiprocessing", raising=False)
+    process_name.set_execution_target("file", "script.py")
+    assert process_name.get_process_names() == ("script.py", "MainProcess")
+
+    loaded = SimpleNamespace(
+        current_process=lambda: SimpleNamespace(name="later-worker")
+    )
+    monkeypatch.setitem(sys.modules, "multiprocessing", loaded)
+
+    assert process_name.get_process_names() == ("later-worker", "later-worker")
+
+
+def test_partially_initialized_multiprocessing_falls_back_cleanly(monkeypatch):
+    monkeypatch.setitem(sys.modules, "multiprocessing", ModuleType("multiprocessing"))
+    process_name.set_execution_target("file", "script.py")
+
+    assert process_name.get_process_names() == ("script.py", "MainProcess")
+
+    process_name.set_multiprocessing_name_hint("worker-hint")
+    assert process_name.get_process_names() == ("worker-hint", "worker-hint")

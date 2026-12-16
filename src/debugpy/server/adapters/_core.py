@@ -270,7 +270,6 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._original_stdout = None
         self._original_stderr = None
 
-        process_name.prepare()
         self.channel = messaging.JsonMessageChannel(stream, self)
         self._template_locations = TemplateLocations(self.channel)
         self.channel._on_request_handled = self._on_request_handled
@@ -323,11 +322,23 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self.instance = adapter
         return adapter
 
+    @classmethod
+    def _tracing_engine(cls, adapter: "Adapter | None" = None):
+        current = adapter if adapter is not None else cls.instance
+        current_tracer = getattr(current, "_tracer", None)
+        engine = getattr(current_tracer, "_engine", None)
+        return engine if engine is not None else tracer._engine
+
     def wait_for_subprocess_startup(self) -> bool:
         startup_done = self._subprocess_startup_done
         assert startup_done is not None
-        startup_done.wait()
-        return self._subprocess_configured
+        engine = self._tracing_engine(self)
+        previous = engine.suspend_current_thread_tracing()
+        try:
+            startup_done.wait()
+            return self._subprocess_configured
+        finally:
+            engine.resume_current_thread_tracing(previous)
 
     @classmethod
     def wait_for_client(cls) -> bool:
@@ -338,26 +349,49 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
             nonlocal cancelled
             cancelled = True
 
-        with cls._readiness_condition:
-            generation = cls._readiness_generation
-            cls._cancel_client_wait = cancel
-            cls._readiness_condition.wait_for(
-                lambda: (
-                    cancelled
-                    or cls.connected_event.is_set()
-                    or cls._readiness_generation != generation
+        engine = cls._tracing_engine()
+        previous = engine.suspend_current_thread_tracing()
+        try:
+            with cls._readiness_condition:
+                generation = cls._readiness_generation
+                cls._cancel_client_wait = cancel
+                cls._readiness_condition.wait_for(
+                    lambda: (
+                        cancelled
+                        or cls.connected_event.is_set()
+                        or cls._readiness_generation != generation
+                    )
                 )
-            )
-            return not cancelled
+                return not cancelled
+        finally:
+            engine.resume_current_thread_tracing(previous)
 
     @classmethod
     def cancel_wait_for_client(cls):
-        with cls._readiness_condition:
-            cancel = cls._cancel_client_wait
-            if cancel is None:
-                raise RuntimeError("wait_for_client() must be called first")
-            cancel()
-            cls._readiness_condition.notify_all()
+        engine = cls._tracing_engine()
+        previous = engine.suspend_current_thread_tracing()
+        try:
+            with cls._readiness_condition:
+                cancel = cls._cancel_client_wait
+                if cancel is None:
+                    raise RuntimeError("wait_for_client() must be called first")
+                cancel()
+                cls._readiness_condition.notify_all()
+        finally:
+            engine.resume_current_thread_tracing(previous)
+
+    @classmethod
+    def is_client_connected(cls) -> bool:
+        adapter = cls.instance
+        if adapter is None:
+            return False
+        engine = cls._tracing_engine(adapter)
+        previous = engine.suspend_current_thread_tracing()
+        try:
+            with adapter.channel:
+                return cls.connected_event.is_set()
+        finally:
+            engine.resume_current_thread_tracing(previous)
 
     @classmethod
     def reset_readiness_after_fork(cls):

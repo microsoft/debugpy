@@ -926,11 +926,7 @@ wait_for_client = wait_for_client()
 
 
 def is_client_connected():
-    adapter = Adapter.instance
-    if adapter is None:
-        return False
-    with adapter.channel:
-        return Adapter.connected_event.is_set()
+    return Adapter.is_client_connected()
 
 
 def breakpoint():

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import __main__
 import base64
-import functools
 import os
 import sys
 from types import ModuleType
@@ -74,21 +73,12 @@ def set_multiprocessing_name_from_argv(argv: list[str]) -> None:
         return
 
 
-@functools.cache
-def prepare() -> ModuleType | None:
-    """Complete optional imports once, without retrying failures on a daemon."""
+def _multiprocessing_process_name() -> str:
+    # Inspect sys.modules without importing multiprocessing so server startup
+    # stays lightweight and daemon-thread metadata requests never trigger
+    # imports during interpreter shutdown (#271, #549).
     try:
-        import multiprocessing
-    except Exception:
-        return None
-    return multiprocessing
-
-
-def _multiprocessing_process_name() -> str | None:
-    try:
-        multiprocessing = prepare()
-        if multiprocessing is None:
-            multiprocessing = sys.modules.get("multiprocessing")
+        multiprocessing = sys.modules.get("multiprocessing")
         name = (
             multiprocessing.current_process().name
             if multiprocessing is not None
@@ -100,7 +90,7 @@ def _multiprocessing_process_name() -> str | None:
         return name
     if _multiprocessing_name_hint is not None:
         return _multiprocessing_name_hint
-    return name if isinstance(name, str) and name else None
+    return name if isinstance(name, str) and name else "MainProcess"
 
 
 def _from_main_module(main_module: ModuleType) -> str | None:
