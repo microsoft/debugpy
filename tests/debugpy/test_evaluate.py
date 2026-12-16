@@ -2228,6 +2228,50 @@ def test_variable_paging(pyfile, target, run):
         session.request_continue()
 
 
+def test_indexed_paging_registers_only_requested_children(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+        xs = [[i] for i in range(1001)]
+        print(xs[-1])  # @bp
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        parent = session.request(
+            "evaluate", {"expression": "xs", "frameId": stop.frame_id}
+        )
+
+        def handle_count():
+            expr = "len(sys.modules['debugpy.server.eval'].VariableContainer._all)"
+            result = session.request("evaluate", {"expression": expr})
+            return int(result["result"])
+
+        before = handle_count()
+        children = session.request(
+            "variables",
+            {
+                "variablesReference": parent["variablesReference"],
+                "filter": "indexed",
+                "start": 1000,
+                "count": 1,
+            },
+        )["variables"]
+        added = handle_count() - before
+        session.request_continue()
+
+        assert children == [
+            some.dict.containing(
+                {"name": "[1000]", "value": "[1000]", "variablesReference": some.dap.id}
+            )
+        ]
+        assert added == 1
+
+
 def test_set_variable_respects_scope(pyfile, target, run):
     """setVariable must change the variable in the requested scope.
 
@@ -3665,4 +3709,3 @@ def test_debug_console_breakpoints_invalid_option(pyfile, target, run):
         with pytest.raises(MessageHandlingError, match="debugConsoleBreakpoints"):
             with run(session, target(code_to_debug)):
                 pass
-

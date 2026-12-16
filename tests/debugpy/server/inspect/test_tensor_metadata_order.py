@@ -288,3 +288,72 @@ def test_numpy_ndarray_prioritized_and_paged(monkeypatch):
             )
         )
     assert paged == prioritized_names
+
+
+@pytest.mark.parametrize("prioritize_tensor", [False, True])
+def test_numpy_ndarray_grouped_filter_consistency(monkeypatch, prioritize_tensor):
+    numpy = pytest.importorskip("numpy", reason="numpy is not installed")
+    monkeypatch.setattr(VariableContainer, "_all", {})
+    monkeypatch.setitem(
+        api._config,
+        "variablePresentation",
+        {"special": "group", "function": "group"},
+    )
+    fmt = ValueFormat()
+    arr = numpy.arange(6, dtype=numpy.float32).reshape(2, 3)
+
+    val = Value(
+        None,
+        arr,
+        fmt,
+        evaluate_name="arr",
+        prioritize_tensor_metadata=prioritize_tensor,
+    )
+    unfiltered_names = [v.name for v in val.variables({"indexed", "named"}, fmt, fmt)]
+    named_names = [v.name for v in val.variables({"named"}, fmt, fmt)]
+    indexed_names = [v.name for v in val.variables({"indexed"}, fmt, fmt)]
+
+    assert indexed_names == ["[0:2] "]
+    assert list(val.variables({"indexed"}, fmt, fmt, start=1, count=1)) == []
+    assert "special variables" in named_names
+    assert "function variables" in named_names
+    assert [n for n in unfiltered_names if n != "[0:2] "] == named_names
+
+    if prioritize_tensor:
+        expected_prefix = [
+            "shape",
+            "dtype",
+            *(["device"] if hasattr(arr, "device") else []),
+            "ndim",
+            "size",
+            "strides",
+            "special variables",
+            "function variables",
+            "[0:2] ",
+        ]
+        assert unfiltered_names[: len(expected_prefix)] == expected_prefix
+    else:
+        assert unfiltered_names[:3] == [
+            "special variables",
+            "function variables",
+            "[0:2] ",
+        ]
+
+    paged: list[str] = []
+    for start in range(0, len(unfiltered_names), 3):
+        paged.extend(
+            v.name
+            for v in val.variables({"indexed", "named"}, fmt, fmt, start=start, count=3)
+        )
+    assert paged == unfiltered_names
+
+    monkeypatch.setitem(
+        api._config,
+        "variablePresentation",
+        {"special": "hide", "function": "group"},
+    )
+    unfiltered_hidden = [v.name for v in val.variables({"indexed", "named"}, fmt, fmt)]
+    named_hidden = [v.name for v in val.variables({"named"}, fmt, fmt)]
+    assert "special variables" not in unfiltered_hidden
+    assert "function variables" in unfiltered_hidden
+    assert [n for n in unfiltered_hidden if n != "[0:2] "] == named_hidden

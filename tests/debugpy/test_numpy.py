@@ -255,6 +255,8 @@ def test_prioritize_tensor_metadata_dap(pyfile, target, run):
             "ndim",
             "size",
             "strides",
+            "special variables",
+            "function variables",
             "[0:2] ",
         ]
         assert arr_names[: len(expected_arr_prefix)] == expected_arr_prefix
@@ -307,3 +309,85 @@ def test_prioritize_tensor_metadata_invalid_config(pyfile, target, run):
             session.config["prioritizeTensorMetadata"] = "yes"
             with run(session, target(code_to_debug)):
                 pass
+
+
+@pytest.mark.parametrize("prioritize_tensor", [False, True])
+def test_ndarray_filter_named_matches_unfiltered_grouped(
+    pyfile, target, run, prioritize_tensor
+):
+    @pyfile
+    def code_to_debug():
+        import numpy
+        import debuggee
+
+        debuggee.setup()
+        arr = numpy.arange(6, dtype=numpy.int32).reshape(2, 3)
+        empty = numpy.array([], dtype=numpy.int32)
+        print(arr.shape, empty.shape)  # @bp
+
+    with debug.Session() as session:
+        session.config["prioritizeTensorMetadata"] = prioritize_tensor
+        session.config["variablePresentation"] = {
+            "special": "group",
+            "function": "group",
+        }
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        scopes = session.request("scopes", {"frameId": stop.frame_id})["scopes"]
+        locals_ref = scopes[0]["variablesReference"]
+        local_vars = {
+            v["name"]: v
+            for v in session.request("variables", {"variablesReference": locals_ref})[
+                "variables"
+            ]
+        }
+
+        arr_ref = local_vars["arr"]["variablesReference"]
+        unfiltered = session.request("variables", {"variablesReference": arr_ref})[
+            "variables"
+        ]
+        named_only = session.request(
+            "variables", {"variablesReference": arr_ref, "filter": "named"}
+        )["variables"]
+        indexed_only = session.request(
+            "variables", {"variablesReference": arr_ref, "filter": "indexed"}
+        )["variables"]
+
+        unfiltered_names = [v["name"] for v in unfiltered]
+        named_names = [v["name"] for v in named_only]
+        assert [v["name"] for v in indexed_only] == ["[0:2] "]
+        assert "special variables" in named_names
+        assert "function variables" in named_names
+        assert [n for n in unfiltered_names if n != "[0:2] "] == named_names
+
+        paged: list[str] = []
+        for start in range(0, len(unfiltered_names), 4):
+            page = session.request(
+                "variables",
+                {"variablesReference": arr_ref, "start": start, "count": 4},
+            )["variables"]
+            paged.extend(v["name"] for v in page)
+        assert paged == unfiltered_names
+
+        empty_ref = local_vars["empty"]["variablesReference"]
+        empty_unfiltered = [
+            v["name"]
+            for v in session.request("variables", {"variablesReference": empty_ref})[
+                "variables"
+            ]
+        ]
+        empty_named = [
+            v["name"]
+            for v in session.request(
+                "variables", {"variablesReference": empty_ref, "filter": "named"}
+            )["variables"]
+        ]
+        empty_indexed = session.request(
+            "variables", {"variablesReference": empty_ref, "filter": "indexed"}
+        )["variables"]
+        assert empty_indexed == []
+        assert empty_unfiltered == empty_named
+
+        session.request_continue()

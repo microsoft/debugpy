@@ -27,6 +27,7 @@ from debugpy.common.typing import override
 from debugpy.server.inspect import ValueFormat
 from debugpy.server.errors import DebugpyServerError
 from debugpy.server.inspect.children import (
+    ChildObject,
     CustomInspector,
     MappingInspector,
     NumpyInspector,
@@ -345,7 +346,16 @@ class Value(VariableContainer):
             dict_key_order=dict_key_order, ordered_keys=cached_keys
         )
 
-        def make_variable(child) -> Variable:
+        def make_variable(child: ChildObject | range) -> Variable:
+            if isinstance(child, range):
+                return IndexedVariablesGroup(
+                    self.frame,
+                    self.value,
+                    child.start,
+                    child.stop,
+                    value_format,
+                    evaluate_name=self.evaluate_name,
+                )
             display_name = child.display_name(name_format)
             if self.evaluate_name is not None:
                 evaluate_name = child.expr(self.evaluate_name)
@@ -377,53 +387,14 @@ class Value(VariableContainer):
             and is_tensor_like(self.value)
         )
 
-        # Numpy arrays get indexed variable grouping (ranges like [0:N])
-        if isinstance(inspector, NumpyInspector) and "indexed" in filter:
-            array_len = inspector.indexed_children_count()
-            if prioritize_tensor:
-                prioritized_named: list[Variable] = []
-                remaining_named: list[Variable] = []
-                if "named" in filter:
-                    prioritized_children, remaining_children = (
-                        split_prioritized_tensor_children(inspector.named_children())
-                    )
-                    prioritized_named = [
-                        make_variable(child) for child in prioritized_children
-                    ]
-                    remaining_named = [
-                        make_variable(child) for child in remaining_children
-                    ]
-                indexed_group: list[Variable] = []
+        def indexed_children() -> Iterable[ChildObject | range]:
+            if isinstance(inspector, NumpyInspector):
+                # The whole NumPy range occupies one slot in the variables page.
+                array_len = inspector.indexed_children_count()
                 if array_len > 0:
-                    indexed_group.append(
-                        IndexedVariablesGroup(
-                            self.frame,
-                            self.value,
-                            0,
-                            array_len,
-                            value_format,
-                            evaluate_name=self.evaluate_name,
-                        )
-                    )
-                combined = itertools.chain(
-                    prioritized_named, indexed_group, remaining_named
-                )
-                yield from itertools.islice(combined, start, stop)
-                return
-            if array_len > 0:
-                yield IndexedVariablesGroup(
-                    self.frame,
-                    self.value,
-                    0,
-                    array_len,
-                    value_format,
-                    evaluate_name=self.evaluate_name,
-                )
-            # Also yield named children (dtype, shape, etc.)
-            if "named" in filter:
-                for child in inspector.named_children():
-                    yield make_variable(child)
-            return
+                    yield range(array_len)
+            else:
+                yield from inspector.indexed_children()
 
         # Check if variable presentation grouping is enabled
         var_presentation = api._config.get("variablePresentation", {})
@@ -438,6 +409,7 @@ class Value(VariableContainer):
         ):
             # Simple path: no grouping, just return children as-is
             # Indexed children first (the actual data), then named children (like len())
+            children: Iterable[ChildObject | range]
             if isinstance(inspector, MappingInspector):
                 if (
                     "indexed" in filter
@@ -451,27 +423,31 @@ class Value(VariableContainer):
                 children = inspector.children_page(
                     "indexed" in filter, "named" in filter, start, stop
                 )
-            elif isinstance(inspector, PandasInspector):
+                for child in children:
+                    yield make_variable(child)
+                return
+            if isinstance(inspector, PandasInspector):
                 children = inspector.children_page(
                     "indexed" in filter, "named" in filter, start, stop
                 )
-            elif prioritize_tensor and "named" in filter:
+                for child in children:
+                    yield make_variable(child)
+                return
+            if prioritize_tensor and "named" in filter:
                 prioritized_children, remaining_children = (
                     split_prioritized_tensor_children(inspector.named_children())
                 )
                 children = itertools.chain(
                     prioritized_children,
-                    inspector.indexed_children() if "indexed" in filter else (),
+                    indexed_children() if "indexed" in filter else (),
                     remaining_children,
                 )
-                children = itertools.islice(children, start, stop)
             else:
                 children = itertools.chain(
-                    inspector.indexed_children() if "indexed" in filter else (),
+                    indexed_children() if "indexed" in filter else (),
                     inspector.named_children() if "named" in filter else (),
                 )
-                children = itertools.islice(children, start, stop)
-            for child in children:
+            for child in itertools.islice(children, start, stop):
                 yield make_variable(child)
             return
 
@@ -556,11 +532,9 @@ class Value(VariableContainer):
                     None if page_stop is None else max(0, page_stop - indexed_count)
                 )
             else:
-                remaining = itertools.chain(
-                    (make_variable(child) for child in inspector.indexed_children()),
-                    regular_named,
-                )
-                yield from itertools.islice(remaining, page_start, page_stop)
+                remaining = itertools.chain(indexed_children(), regular_named)
+                for entry in itertools.islice(remaining, page_start, page_stop):
+                    yield entry if isinstance(entry, Variable) else make_variable(entry)
                 return
 
         if page_stop is not None and page_stop <= page_start:
