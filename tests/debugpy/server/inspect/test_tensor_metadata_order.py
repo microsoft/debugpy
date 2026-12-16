@@ -105,6 +105,31 @@ def test_is_tensor_like_detection_and_safety():
             assert mod not in sys.modules
 
 
+def test_is_tensor_like_does_not_invoke_dynamic_getattr(monkeypatch):
+    monkeypatch.setattr(VariableContainer, "_all", {})
+    monkeypatch.setitem(api._config, "variablePresentation", {})
+    fmt = ValueFormat()
+
+    class DynamicAttrObject:
+        def __init__(self):
+            self.calls: list[str] = []
+            self.value = 1
+
+        def __getattr__(self, name: str):
+            self.calls.append(name)
+            return (1, 2) if name == "shape" else "float32"
+
+    obj = DynamicAttrObject()
+    assert is_tensor_like(obj) is False
+    assert obj.calls == []
+
+    val = Value(None, obj, fmt, evaluate_name="obj", prioritize_tensor_metadata=True)
+    _ = val.__getstate__()
+    names = [v.name for v in val.variables({"indexed", "named"}, fmt, fmt)]
+    assert "value" in names
+    assert obj.calls == []
+
+
 def test_tensor_ordering_default_vs_prioritized_non_grouping(monkeypatch):
     monkeypatch.setattr(VariableContainer, "_all", {})
     monkeypatch.setitem(api._config, "variablePresentation", {})

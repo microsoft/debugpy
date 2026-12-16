@@ -14,7 +14,7 @@ from types import CodeType, FrameType, FunctionType
 from typing import TYPE_CHECKING, Any, Literal
 
 from debugpy.common._real_threading import RealThread
-from debugpy.common.util import hide_thread_from_debugger
+from debugpy.common.util import hide_thread_from_debugger, is_debugpy_thread
 
 if TYPE_CHECKING:
     import asyncio
@@ -76,7 +76,7 @@ def _hide_evaluation_thread():
 
     thread = threading.current_thread()
     hide_thread_from_debugger(thread)
-    if getattr(thread, "is_debugpy_thread", False):
+    if is_debugpy_thread(thread):
         tracer._engine.suspend_current_thread_tracing()
 
 
@@ -92,7 +92,7 @@ class _AwaitEvaluation(RealThread):
 
     def _bootstrap(self):
         # Suppress callbacks before registration, and through threading teardown.
-        if getattr(self, "is_debugpy_thread", False):
+        if is_debugpy_thread(self):
             from debugpy.server.tracing import tracer
 
             tracer._engine.suspend_current_thread_tracing()

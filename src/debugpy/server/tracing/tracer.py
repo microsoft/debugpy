@@ -22,6 +22,7 @@ from weakref import ReferenceType, ref
 
 from debugpy import server
 from debugpy.common.messaging import NoMoreMessages
+from debugpy.common.util import is_debugpy_thread
 from debugpy.common._real_threading import (
     RealCondition,
     RealSimpleQueue,
@@ -3814,7 +3815,7 @@ class Tracer:
             return False
         # None is an eligible foreign thread, not a skipped event.
         python_thread = _registered_python_thread(threading.get_ident())
-        if getattr(python_thread, "is_debugpy_thread", False):
+        if is_debugpy_thread(python_thread):
             return False
         return python_thread
 

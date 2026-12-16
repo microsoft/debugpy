@@ -28,6 +28,7 @@ from weakref import WeakValueDictionary
 
 from debugpy.common import log
 from debugpy.common.typing import override
+from debugpy.common.util import is_debugpy_thread
 from debugpy.server import frameworks
 from debugpy.server.tracing import pycompat
 from debugpy.server.tracing._state import _cvar, _monitoring_lock, defer_until_unlocked
@@ -745,7 +746,7 @@ class MonitoringEngine(TracingEngine):
             if ident in suspended_idents:
                 continue
             python_thread = active.get(ident)
-            if getattr(python_thread, "is_debugpy_thread", False):
+            if is_debugpy_thread(python_thread):
                 continue
             return True
         if isinstance(active_sample, _PeerSample):

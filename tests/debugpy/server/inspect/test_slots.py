@@ -13,7 +13,11 @@ import pytest
 
 from debugpy.server import api, eval as server_eval
 from debugpy.server.inspect import ValueFormat
-from debugpy.server.inspect.children import inspect_children
+from debugpy.server.inspect.children import (
+    ObjectInspector,
+    inspect_children,
+    is_tensor_like,
+)
 
 DEFAULT_FMT = ValueFormat()
 
@@ -283,3 +287,436 @@ def test_value_container_counts_and_presentation_modes(monkeypatch, grouped):
         assert non_group_vars == [("a", 1)]
     finally:
         server_eval.VariableContainer.invalidate(frame)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_dynamic_getattr_not_invoked_during_inspection(monkeypatch, grouped):
+    import threading
+    import types
+
+    from debugpy.common.util import is_debugpy_thread
+
+    monkeypatch.setitem(
+        api._config,
+        "variablePresentation",
+        {
+            "all": "inline",
+            "special": "group" if grouped else "inline",
+            "protected": "inline",
+            "class": "inline",
+            "function": "group" if grouped else "inline",
+        },
+    )
+
+    class DynamicThread(threading.Thread):
+        def __init__(self):
+            super().__init__()
+            self._calls = []
+            self.label = "worker"
+
+        def __getattr__(self, name):
+            self._calls.append(name)
+            raise AttributeError(name)
+
+    class Holder:
+        def __init__(self, worker):
+            self.worker = worker
+
+    class SlottedDynamic:
+        __slots__ = ("_calls", "ready", "unset")
+
+        def __init__(self):
+            self._calls = []
+            self.ready = 1
+
+        def __getattr__(self, name):
+            self._calls.append(name)
+            raise AttributeError(name)
+
+    class CustomDirDynamic:
+        def __init__(self):
+            self._calls = []
+            self.concrete = 7
+
+        def __dir__(self):
+            return ["concrete", "virtual_attr"]
+
+        def __getattr__(self, name):
+            self._calls.append(name)
+            raise AttributeError(name)
+
+    dyn_mod = types.ModuleType("dyn_mod")
+    dyn_mod.__file__ = "dyn_mod.py"
+    mod_calls: list[str] = []
+    dyn_mod.concrete = 123
+
+    def _mod_getattr(name):
+        mod_calls.append(name)
+        raise AttributeError(name)
+
+    dyn_mod.__getattr__ = _mod_getattr  # type: ignore[attr-defined]
+    dyn_mod.__dir__ = lambda: ["concrete", "lazy_symbol"]  # type: ignore[attr-defined]
+
+    frame = _FakeFrame()
+    try:
+        worker = DynamicThread()
+        holder = Holder(worker)
+        holder_val = server_eval.Value(frame, holder, DEFAULT_FMT, evaluate_name="h")
+        _ = holder_val.__getstate__()
+        for child in holder_val.variables({"named", "indexed"}, DEFAULT_FMT, DEFAULT_FMT):
+            _ = child.__getstate__()
+        assert worker._calls == []
+        assert is_debugpy_thread(worker) is False
+        assert worker._calls == []
+
+        slotted = SlottedDynamic()
+        slotted_val = server_eval.Value(frame, slotted, DEFAULT_FMT, evaluate_name="s")
+        _ = slotted_val.__getstate__()
+        slotted_names = [
+            v.name
+            for v in slotted_val.variables({"named"}, DEFAULT_FMT, DEFAULT_FMT)
+            if not isinstance(v, server_eval.SpecialVariablesContainer)
+        ]
+        assert "ready" in slotted_names
+        assert "unset" not in slotted_names
+        assert slotted._calls == []
+
+        custom_dir = CustomDirDynamic()
+        custom_val = server_eval.Value(
+            frame, custom_dir, DEFAULT_FMT, evaluate_name="c"
+        )
+        _ = custom_val.__getstate__()
+        custom_names = [
+            v.name
+            for v in custom_val.variables({"named"}, DEFAULT_FMT, DEFAULT_FMT)
+            if not isinstance(v, server_eval.SpecialVariablesContainer)
+        ]
+        assert "concrete" in custom_names
+        assert "virtual_attr" not in custom_names
+        assert custom_dir._calls == []
+
+        mod_val = server_eval.Value(frame, dyn_mod, DEFAULT_FMT, evaluate_name="m")
+        _ = mod_val.__getstate__()
+        mod_names = [
+            v.name
+            for v in mod_val.variables({"named"}, DEFAULT_FMT, DEFAULT_FMT)
+            if not isinstance(v, server_eval.SpecialVariablesContainer)
+        ]
+        assert "concrete" in mod_names
+        assert "lazy_symbol" not in mod_names
+        assert mod_calls == []
+    finally:
+        server_eval.VariableContainer.invalidate(frame)
+
+
+def test_dynamic_getattr_edge_cases():
+    import types
+
+    # 1. Hostile __class__ property must not escape child inspection.
+    class HostileClassAttr:
+        @property
+        def __class__(self):
+            raise RuntimeError("boom")
+
+        @property
+        def missing(self):
+            raise AttributeError("missing")
+
+        def __init__(self):
+            self.ok = 1
+
+        def __dir__(self):
+            return ["missing", "ok"]
+
+    hostile = HostileClassAttr()
+    hostile_named = {c.name: c.value for c in inspect_children(hostile).named_children()}
+    assert hostile_named["ok"] == 1
+
+    # 2. ModuleType subclass whose __getattribute__ calls super() must not reach
+    #    PEP 562 __getattr__ for dynamic-only names or tensor-metadata probing.
+    sub_mod_calls: list[str] = []
+
+    class SubModule(types.ModuleType):
+        def __getattribute__(self, name):
+            return super().__getattribute__(name)
+
+    sub_mod = SubModule("sub_mod")
+    sub_mod.__file__ = "sub_mod.py"
+    sub_mod.concrete = 99
+    sub_mod.__getattr__ = lambda name: (sub_mod_calls.append(name), f"dyn:{name}")[1]  # type: ignore[attr-defined]
+    sub_mod.__dir__ = lambda: ["concrete", "lazy_attr"]  # type: ignore[attr-defined]
+
+    sub_named = {c.name: c.value for c in inspect_children(sub_mod).named_children()}
+    assert isinstance(sub_named["concrete"], AttributeError)
+    assert "unavailable" in str(sub_named["concrete"])
+    assert "lazy_attr" not in sub_named
+    assert is_tensor_like(sub_mod) is False
+    assert sub_mod_calls == []
+
+    # 3. staticmethod / classmethod __getattribute__ descriptors bind properly.
+    class StaticGetAttr:
+        @staticmethod
+        def __getattribute__(name):
+            if name == "answer":
+                return 42
+            raise AttributeError(name)
+
+        def __dir__(self):
+            return ["answer"]
+
+    static_named = {
+        c.name: c.value for c in inspect_children(StaticGetAttr()).named_children()
+    }
+    assert static_named["answer"] == 42
+
+    class ClassGetAttr:
+        token = "cls-ok"
+
+        @classmethod
+        def __getattribute__(cls, name):
+            if name == "token":
+                return cls.__dict__["token"]
+            raise AttributeError(name)
+
+        def __dir__(self):
+            return ["token"]
+
+    cls_named = {
+        c.name: c.value for c in inspect_children(ClassGetAttr()).named_children()
+    }
+    assert cls_named["token"] == "cls-ok"
+
+    # 4. Proxy with custom __getattribute__ forwarding __dict__ preserves wrapped fields
+    #    while still not triggering __getattr__.
+    proxy_calls: list[str] = []
+
+    class Target:
+        def __init__(self):
+            self.wrapped_field = "hello"
+
+    class Proxy:
+        __slots__ = ("_target",)
+
+        def __init__(self, target):
+            object.__setattr__(self, "_target", target)
+
+        def __getattribute__(self, name):
+            target = object.__getattribute__(self, "_target")
+            if name == "__dict__":
+                return object.__getattribute__(target, "__dict__")
+            target_dict = object.__getattribute__(target, "__dict__")
+            if name in target_dict:
+                return target_dict[name]
+            return object.__getattribute__(self, name)
+
+        def __getattr__(self, name):
+            proxy_calls.append(name)
+            raise AttributeError(name)
+
+    proxy = Proxy(Target())
+    proxy_named = {c.name: c.value for c in inspect_children(proxy).named_children()}
+    assert proxy_named["wrapped_field"] == "hello"
+    assert proxy_calls == []
+
+
+def test_inspection_does_not_compare_metaclasses():
+    class Meta(type):
+        def __eq__(self, other):
+            pytest.fail("inspection compared two classes")
+
+        __hash__ = type.__hash__
+
+    class Tensor(metaclass=Meta):
+        shape = (2,)
+        dtype = "float32"
+
+        def __getattr__(self, name):
+            pytest.fail(f"inspection ran __getattr__ for {name}")
+
+    tensor = Tensor()
+    inspector = ObjectInspector(tensor)
+    assert {c.name: c.value for c in inspector.named_children()}["shape"] == (2,)
+    assert {c.name: c.value for c, _ in inspector.all_named_children()}["dtype"] == (
+        "float32"
+    )
+    assert is_tensor_like(tensor)
+
+
+@pytest.mark.parametrize("use_override", [False, True])
+def test_module_descriptor_error_does_not_call_module_getattr(use_override):
+    from types import ModuleType
+
+    class Module(ModuleType):
+        @property
+        def shape(self):
+            raise AttributeError("shape not ready")
+
+    class DelegatingModule(Module):
+        def __getattribute__(self, name):
+            return super().__getattribute__(name)
+
+    calls = []
+
+    def module_getattr(name):
+        calls.append(name)
+        return (2,)
+
+    module = (DelegatingModule if use_override else Module)("test_module")
+    module.__getattr__ = module_getattr  # type: ignore[attr-defined]
+    module.__dir__ = lambda: ["dtype", "shape"]  # type: ignore[attr-defined]
+    module.dtype = "float32"  # type: ignore[attr-defined]
+
+    inspector = ObjectInspector(module)
+    for children in (
+        inspector.named_children(),
+        (c for c, _ in inspector.all_named_children()),
+    ):
+        attrs = {c.name: c.value for c in children}
+        assert isinstance(attrs["shape"], AttributeError)
+        if use_override:
+            assert isinstance(attrs["dtype"], AttributeError)
+            assert "unavailable" in str(attrs["shape"])
+        else:
+            assert attrs["dtype"] == "float32"
+            assert str(attrs["shape"]) == "shape not ready"
+    assert not is_tensor_like(module)
+    assert calls == []
+    assert module.shape == (2,)
+    assert calls == ["shape"]
+
+
+@pytest.mark.parametrize("custom_dir", [False, True])
+def test_module_override_does_not_display_backing_value(custom_dir):
+    from types import ModuleType
+
+    override_calls = []
+    fallback_calls = []
+
+    class Module(ModuleType):
+        def __getattribute__(self, name):
+            override_calls.append(name)
+            if name == "answer":
+                return 42
+            return super().__getattribute__(name)
+
+    def module_getattr(name):
+        fallback_calls.append(name)
+        raise AttributeError(name)
+
+    module = Module("test_module")
+    module.answer = 1  # type: ignore[attr-defined]
+    module.hidden = 2  # type: ignore[attr-defined]
+    module.__getattr__ = module_getattr  # type: ignore[attr-defined]
+    if custom_dir:
+        module.__dir__ = lambda: ["answer", "lazy"]  # type: ignore[attr-defined]
+
+    inspector = ObjectInspector(module)
+    for children in (
+        inspector.named_children(),
+        (c for c, _ in inspector.all_named_children()),
+    ):
+        attrs = {c.name: c.value for c in children}
+        assert isinstance(attrs["answer"], AttributeError)
+        assert "unavailable" in str(attrs["answer"])
+        assert "lazy" not in attrs
+        assert ("hidden" in attrs) is not custom_dir
+    assert override_calls == fallback_calls == []
+
+    assert module.answer == 42
+    del module.__getattr__
+    assert {c.name: c.value for c in inspector.named_children()}["answer"] == 42
+
+
+def test_delegating_dir_on_slotted_object_does_not_call_getattr():
+    calls = []
+
+    class Slotted:
+        __slots__ = ("ready", "unset")
+
+        def __init__(self):
+            self.ready = 7
+
+        def __dir__(self):
+            return super().__dir__()
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    obj = Slotted()
+    inspector = ObjectInspector(obj)
+    assert not list(inspector.named_children())
+    assert not list(inspector.all_named_children())
+    assert obj.ready == 7
+    assert calls == []
+
+
+def test_skipped_custom_directory_does_not_expose_hidden_getter():
+    calls = []
+
+    class Slotted:
+        __slots__ = ()
+
+        def __dir__(self):
+            return ["visible"]
+
+        def __getattribute__(self, name):
+            if name == "visible":
+                return 7
+            return object.__getattribute__(self, name)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+        @property
+        def hidden(self):
+            calls.append("hidden getter")
+            return 9
+
+    obj = Slotted()
+    assert dir(obj) == ["visible"]
+    assert obj.visible == 7  # type: ignore[attr-defined]
+    inspector = ObjectInspector(obj)
+    assert not list(inspector.named_children())
+    assert not list(inspector.all_named_children())
+    assert calls == []
+
+
+def test_inspection_lists_proxy_and_forwarded_class_attributes():
+    calls = []
+
+    class Target:
+        def __init__(self):
+            self.field = 4
+
+        @property
+        def property_value(self):
+            return 6
+
+    class Proxy:
+        __slots__ = ("_target",)
+        label = "own"
+
+        def __init__(self):
+            self._target = Target()
+
+        def __getattribute__(self, name):
+            if name in {"__class__", "__dict__", "field", "property_value"}:
+                return getattr(object.__getattribute__(self, "_target"), name)
+            return object.__getattribute__(self, name)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    inspector = ObjectInspector(Proxy())
+    for children in (
+        inspector.named_children(),
+        (c for c, _ in inspector.all_named_children()),
+    ):
+        attrs = {c.name: c.value for c in children}
+        assert attrs["field"] == 4
+        assert attrs["property_value"] == 6
+        assert attrs["label"] == "own"
+    assert calls == []

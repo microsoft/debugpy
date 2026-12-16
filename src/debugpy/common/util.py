@@ -9,9 +9,14 @@ import inspect
 import itertools
 import os
 import sys
+from threading import _MainThread
 from types import CodeType
 
 from debugpy.common.typing import override
+
+
+# Keep the original stdlib base even if gevent replaced threading.Thread.
+_STDLIB_THREAD = _MainThread.__base__
 
 
 def tokens_equal(expected, actual):
@@ -205,6 +210,28 @@ def hide_thread_from_debugger(thread):
     """
     if hide_debugpy_internals():
         thread.is_debugpy_thread = True
+
+
+def is_debugpy_thread(thread) -> bool:
+    """Check the debugger's thread marker without invoking ``__getattr__``."""
+    if thread is None:
+        return False
+    try:
+        thread_type = type(thread)
+        if (
+            thread_type is _STDLIB_THREAD
+            or (
+                thread_type is _MainThread
+                and "is_debugpy_thread" not in thread_type.__dict__
+            )
+        ) and "is_debugpy_thread" not in _STDLIB_THREAD.__dict__:
+            # A missing marker is normal on these hot paths, not an exception.
+            return bool(
+                object.__getattribute__(thread, "__dict__").get("is_debugpy_thread")
+            )
+        return bool(object.__getattribute__(thread, "is_debugpy_thread"))
+    except BaseException:
+        return False
 
 
 class IDMap(object):

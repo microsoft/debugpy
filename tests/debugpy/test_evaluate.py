@@ -2150,6 +2150,126 @@ def test_evaluate_thread_locks_after_unblock_timeout(
         session.request_continue()
 
 
+def test_dynamic_getattr_not_invoked_during_variable_inspection(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import threading
+        import debuggee
+
+        debuggee.setup()
+
+        class Holder:
+            def __init__(self, worker):
+                self.worker = worker
+
+        class DynamicThread(threading.Thread):
+            def __init__(self):
+                super().__init__()
+                self._ready = False
+                self.label = "init-label"
+                self.getattr_calls = []
+                self.started_event = threading.Event()
+                self.release_event = threading.Event()
+                holder = Holder(self)
+                assert holder.worker is self  # @bp_init
+                self.start()
+
+            def run(self):
+                self.started_event.set()
+                self.release_event.wait(5.0)
+
+            def __getattr__(self, name):
+                self.getattr_calls.append(name)
+                if not self._ready:
+                    raise AttributeError(name)
+                return f"dyn:{name}"
+
+        worker = DynamicThread()
+        worker.started_event.wait(5.0)
+        assert worker.is_alive()  # @bp_running
+        worker.release_event.set()
+        worker.join(5.0)
+
+    with debug.Session() as session:
+        session.config["prioritizeTensorMetadata"] = True
+
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+
+        before = session.request(
+            "evaluate",
+            {"expression": "list(self.getattr_calls)", "frameId": stop.frame_id},
+        )
+        assert before == some.dict.containing({"result": "[]"})
+
+        scopes = session.request("scopes", {"frameId": stop.frame_id})["scopes"]
+        locals_ref = scopes[0]["variablesReference"]
+        local_vars = {
+            v["name"]: v
+            for v in session.request("variables", {"variablesReference": locals_ref})[
+                "variables"
+            ]
+        }
+        assert "self" in local_vars
+        assert "holder" in local_vars
+
+        self_vars = {
+            v["name"]: v
+            for v in session.request(
+                "variables", {"variablesReference": local_vars["self"]["variablesReference"]}
+            )["variables"]
+        }
+        assert self_vars["label"]["value"] == "'init-label'"
+        assert self_vars["_ready"]["value"] == "False"
+
+        holder_vars = {
+            v["name"]: v
+            for v in session.request(
+                "variables",
+                {"variablesReference": local_vars["holder"]["variablesReference"]},
+            )["variables"]
+        }
+        assert "worker" in holder_vars
+
+        after_expand = session.request(
+            "evaluate",
+            {"expression": "list(self.getattr_calls)", "frameId": stop.frame_id},
+        )
+        assert after_expand == some.dict.containing({"result": "[]"})
+
+        # Explicit evaluation of a dynamic attribute still invokes __getattr__.
+        session.request(
+            "evaluate",
+            {"expression": "setattr(self, '_ready', True)", "frameId": stop.frame_id},
+        )
+        explicit = session.request(
+            "evaluate",
+            {"expression": "self.dynamic_value", "frameId": stop.frame_id},
+        )
+        assert explicit == some.dict.containing({"result": "'dyn:dynamic_value'"})
+
+        after_explicit = session.request(
+            "evaluate",
+            {"expression": "list(self.getattr_calls)", "frameId": stop.frame_id},
+        )
+        assert after_explicit == some.dict.containing({"result": "['dynamic_value']"})
+
+        session.request_continue()
+        stop2 = session.wait_for_stop()
+
+        # Thread enumeration while DynamicThread is alive must not invoke __getattr__.
+        session.request("threads")
+        after_threads = session.request(
+            "evaluate",
+            {"expression": "list(worker.getattr_calls)", "frameId": stop2.frame_id},
+        )
+        assert after_threads == some.dict.containing({"result": "['dynamic_value']"})
+
+        session.request_continue()
+
+
 def test_variable_paging(pyfile, target, run):
     @pyfile
     def code_to_debug():

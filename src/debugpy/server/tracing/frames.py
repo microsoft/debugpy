@@ -32,6 +32,7 @@ from debugpy.common.messaging import (
     NoMoreMessages,
 )
 from debugpy.common.typing import override
+from debugpy.common.util import is_debugpy_thread
 from debugpy.server import evaluation, new_dap_id
 from debugpy.server.eval import Scope, VariableContainer
 from debugpy.server.tracing._state import _cvar
@@ -366,7 +367,7 @@ def _registered_python_thread(ident: int) -> threading.Thread | None:
     if threading.get_ident is not _real_get_ident:
         # A monkey-patched get_ident() can hide native debugger threads.
         real_thread = active.get(_real_get_ident())
-        if getattr(real_thread, "is_debugpy_thread", False):
+        if is_debugpy_thread(real_thread):
             return real_thread
     return active.get(ident)
 
@@ -709,7 +710,7 @@ class Thread:
             python_thread = _current_python_thread()
         if python_thread.ident is None:
             return None
-        if getattr(python_thread, "is_debugpy_thread", False):
+        if is_debugpy_thread(python_thread):
             return None
         if current:
             cached = self._cached_current(python_thread)
@@ -768,7 +769,7 @@ class Thread:
         adapter = server.adapter()
         channel = None if adapter is None else adapter.channel
         for python_thread in python_threads:
-            if getattr(python_thread, "is_debugpy_thread", False):
+            if is_debugpy_thread(python_thread):
                 continue
             if python_thread.ident is None:
                 has_starting = True
@@ -901,7 +902,7 @@ class Thread:
             ph_by_ident = cls._placeholder_by_ident
             all_threads = cls._all
             for python_thread in python_threads:
-                if getattr(python_thread, "is_debugpy_thread", False):
+                if is_debugpy_thread(python_thread):
                     continue
                 ident = python_thread.ident
                 if ident is None:
@@ -954,7 +955,7 @@ class Thread:
         internal_idents = {
             thread.ident
             for thread in python_threads
-            if getattr(thread, "is_debugpy_thread", False)
+            if is_debugpy_thread(thread)
         }
         log_creation = "info" in log._levels or log.info is not _default_log_info
         dead_placeholders: list[
@@ -1088,7 +1089,7 @@ class Thread:
         internal_idents = {
             thread.ident
             for thread in python_threads
-            if getattr(thread, "is_debugpy_thread", False)
+            if is_debugpy_thread(thread)
         }
         dead = [
             (thread_id, thread, python_thread)

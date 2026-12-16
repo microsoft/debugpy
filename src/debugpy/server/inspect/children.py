@@ -266,31 +266,159 @@ def _child_category(name: str, value: object) -> str:
         return "private"
     if name.startswith("_"):
         return "protected"
-    try:
-        if hasattr(value, "__call__"):
-            return "function"
-    except BaseException:
-        pass
+    if _is_callable_safe(value):
+        return "function"
     return "regular"
 
 
 _TYPE_MRO = type.__dict__["__mro__"].__get__
 _TYPE_DICT = type.__dict__["__dict__"].__get__
 _MEMBER_DESCRIPTOR_GET = types.MemberDescriptorType.__get__
+_MODULE_GETATTRIBUTE = types.ModuleType.__getattribute__
+_MODULE_DICT = types.ModuleType.__dict__["__dict__"].__get__
+
+
+def _mro_lookup(obj_type: type, name: str) -> tuple[bool, object]:
+    for owner in _TYPE_MRO(obj_type):
+        namespace = _TYPE_DICT(owner)
+        if name in namespace:
+            return True, namespace[name]
+    return False, None
+
+
+def _has_module_getattr(obj: object, obj_type: type) -> bool:
+    return issubclass(obj_type, types.ModuleType) and "__getattr__" in (
+        _MODULE_DICT(obj) or ()
+    )
+
+
+def _has_dynamic_getattr(obj: object) -> bool:
+    obj_type = type(obj)
+    try:
+        found, _ = _mro_lookup(obj_type, "__getattr__")
+        return found or _has_module_getattr(obj, obj_type)
+    except BaseException:
+        return False
+
+
+class _UnsafeModuleLookup(AttributeError):
+    """A module override cannot be called without risking PEP 562 fallback."""
+
+
+def _getattr_no_dynamic(obj: object, name: str) -> object:
+    """Read ``name`` from ``obj`` without invoking ``__getattr__`` fallback."""
+    obj_type = type(obj)
+    try:
+        found, getattribute = _mro_lookup(obj_type, "__getattribute__")
+    except BaseException:
+        found, getattribute = False, None
+    if getattribute is _MODULE_GETATTRIBUTE:
+        return object.__getattribute__(obj, name)
+    if getattribute is not object.__getattribute__ and _has_module_getattr(
+        obj, obj_type
+    ):
+        # DECISION: An override can delegate to the module getter, which can run
+        # the hook even for a descriptor that raises. Don't display its backing value.
+        raise _UnsafeModuleLookup(
+            f"{name!r} is unavailable without risking module __getattr__"
+        )
+    if (
+        found
+        and getattribute is not object.__getattribute__
+        and getattribute is not type.__getattribute__
+    ):
+        try:
+            getter_found, desc_get = _mro_lookup(type(getattribute), "__get__")
+        except BaseException:
+            getter_found, desc_get = False, None
+        bound = (
+            desc_get(getattribute, obj, obj_type)
+            if getter_found and _is_callable_safe(desc_get)
+            else getattribute
+        )
+        if _is_callable_safe(bound):
+            return bound(name)
+    if issubclass(obj_type, type):
+        return type.__getattribute__(obj, name)
+    return object.__getattribute__(obj, name)
+
+
+def _safe_dir(obj: object) -> Iterable[str]:
+    """Return attribute names without triggering ``__getattr__`` via ``object.__dir__``."""
+    if not _has_dynamic_getattr(obj):
+        return dir(obj)
+
+    obj_type = type(obj)
+    _, dir_fn = _mro_lookup(obj_type, "__dir__")
+    try:
+        inst_dict = _getattr_no_dynamic(obj, "__dict__")
+    except _UnsafeModuleLookup:
+        # ModuleType.__dir__ itself reads __dict__ through the unsafe override.
+        # Its default directory can be obtained from the real module namespace.
+        if dir_fn is not types.ModuleType.__dir__:
+            return ()
+        namespace = _MODULE_DICT(obj) or {}
+        if "__dir__" in namespace:
+            return sorted(namespace["__dir__"]())
+        return sorted(namespace)
+    except BaseException:
+        inst_dict = None
+    if dir_fn is not object.__dir__:
+        # DECISION: A custom directory can delegate to object.__dir__, which
+        # looks up __dict__ dynamically. If we can't call it, don't guess names:
+        # reading those attributes might execute getters the directory excludes.
+        if inst_dict is None:
+            return ()
+        return dir(obj)
+
+    names: set[str] = set()
+    if issubclass(type(inst_dict), dict):
+        names.update(k for k in dict.__iter__(inst_dict) if isinstance(k, str))
+
+    owners = _TYPE_MRO(obj_type)
+    try:
+        apparent_type = _getattr_no_dynamic(obj, "__class__")
+    except BaseException:
+        apparent_type = obj_type
+    if apparent_type is not obj_type and issubclass(type(apparent_type), type):
+        # Proxies can forward __class__ as well as __dict__.
+        owners += _TYPE_MRO(apparent_type)
+    for owner in owners:
+        names.update(k for k in _TYPE_DICT(owner) if isinstance(k, str))
+    return sorted(names)
+
+
+def _is_dynamic_only_attr(obj: object, name: str) -> bool:
+    """Return True when ``name`` has no concrete dict/MRO entry and ``obj`` uses ``__getattr__``."""
+    if not _has_dynamic_getattr(obj):
+        return False
+    obj_type = type(obj)
+    try:
+        inst_dict = (
+            _MODULE_DICT(obj)
+            if issubclass(obj_type, types.ModuleType)
+            else object.__getattribute__(obj, "__dict__")
+        )
+        if isinstance(inst_dict, dict) and name in inst_dict:
+            return False
+    except BaseException:
+        pass
+    try:
+        found, _ = _mro_lookup(obj_type, name)
+        if found:
+            return False
+    except BaseException:
+        return False
+    return True
 
 
 def _is_uninitialized_slot(obj: object, name: str) -> bool:
     obj_type = type(obj)
-    descriptor = None
     try:
-        for owner in _TYPE_MRO(obj_type):
-            namespace = _TYPE_DICT(owner)
-            if name in namespace:
-                descriptor = namespace[name]
-                break
+        found, descriptor = _mro_lookup(obj_type, name)
     except BaseException:
         return False
-    if not isinstance(descriptor, types.MemberDescriptorType):
+    if not found or not isinstance(descriptor, types.MemberDescriptorType):
         return False
     try:
         _MEMBER_DESCRIPTOR_GET(descriptor, obj, obj_type)
@@ -338,15 +466,17 @@ class ObjectInspector:
         - "regular": normal attributes
         """
         try:
-            names = dir(self.value)
+            names = _safe_dir(self.value)
         except BaseException:
             return
-        
+
         for name in names:
             try:
-                value = getattr(self.value, name)
+                value = _getattr_no_dynamic(self.value, name)
             except AttributeError as exc:
-                if _is_uninitialized_slot(self.value, name):
+                if _is_uninitialized_slot(self.value, name) or _is_dynamic_only_attr(
+                    self.value, name
+                ):
                     continue
                 value = exc
             except BaseException as exc:
@@ -357,7 +487,7 @@ class ObjectInspector:
     def named_children(self) -> Iterable[NamedChildObject]:
         def attrs():
             try:
-                names = dir(self.value)
+                names = _safe_dir(self.value)
             except BaseException:
                 names = ()
 
@@ -367,18 +497,17 @@ class ObjectInspector:
                 if name.startswith("__"):
                     continue
                 try:
-                    value = getattr(self.value, name)
+                    value = _getattr_no_dynamic(self.value, name)
                 except AttributeError as exc:
-                    if _is_uninitialized_slot(self.value, name):
+                    if _is_uninitialized_slot(
+                        self.value, name
+                    ) or _is_dynamic_only_attr(self.value, name):
                         continue
                     value = exc
                 except BaseException as exc:
                     value = exc
-                try:
-                    if hasattr(value, "__call__"):
-                        continue
-                except BaseException:
-                    pass
+                if _is_callable_safe(value):
+                    continue
                 yield NamedChildObject(name, value)
 
             # Synthetic len() child for sized containers
@@ -579,7 +708,7 @@ PRIMITIVE_TYPES = (int, float, bool, type(None), complex, str, bytes)
 
 def _is_callable_safe(value: object) -> bool:
     try:
-        return hasattr(value, "__call__")
+        return callable(value)
     except BaseException:
         return False
 
@@ -596,9 +725,7 @@ def is_tensor_like(value: object) -> bool:
         mro = _TYPE_MRO(obj_type)
     except BaseException:
         return False
-    if type in mro:
-        return False
-    if obj_type in PRIMITIVE_TYPES or any(base in PRIMITIVE_TYPES for base in mro):
+    if issubclass(obj_type, type) or issubclass(obj_type, PRIMITIVE_TYPES):
         return False
     try:
         if isinstance(value, Mapping):
@@ -621,8 +748,8 @@ def is_tensor_like(value: object) -> bool:
                 return True
 
     try:
-        shape = getattr(value, "shape")
-        dtype = getattr(value, "dtype")
+        shape = _getattr_no_dynamic(value, "shape")
+        dtype = _getattr_no_dynamic(value, "dtype")
     except BaseException:
         return False
     if _is_callable_safe(shape) or _is_callable_safe(dtype):

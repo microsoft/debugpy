@@ -29,6 +29,7 @@ from debugpy.common._real_threading import (
     is_hidden_thread_event,
 )
 from debugpy.common.typing import override
+from debugpy.common.util import is_debugpy_thread
 from debugpy.server import frameworks
 from debugpy.server.tracing.engine import TracingEngine
 from debugpy.server.tracing.breakpoints import ConditionError
@@ -66,7 +67,7 @@ def _is_hidden_thread(ident: int | None = None) -> bool:
     if active is None:
         return False
     python_thread = active.get(ident)
-    return bool(getattr(python_thread, "is_debugpy_thread", False))
+    return is_debugpy_thread(python_thread)
 
 
 _MAX_DETACHED_GENERATOR_RETRIES = 8
@@ -92,9 +93,7 @@ def _other_thread_frames() -> list[FrameType]:
     last: FrameType | None = None
     try:
         for ident, frame in sys._current_frames().items():
-            if ident == current_ident or getattr(
-                active.get(ident), "is_debugpy_thread", False
-            ):
+            if ident == current_ident or is_debugpy_thread(active.get(ident)):
                 continue
             last = None
             while frame is not None:
