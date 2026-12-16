@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import functools
 import io
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from debugpy.common.inspection import VariableFormat, VariableFormatter
 from debugpy.server.inspect import ValueFormat
 from debugpy.server.inspect.registry import formatters as custom_formatters
@@ -70,6 +70,7 @@ class ReprBuilder:
 
         self.path.append(value)
         try:
+
             def invoke(formatter: VariableFormatter) -> str:
                 options = VariableFormat(
                     hex=self.format.hex,
@@ -92,7 +93,56 @@ class ReprBuilder:
             self.path.pop()
 
 
+# Use type's descriptors directly rather than looking them up on the metaclass.
+_TYPE_MRO = type.__dict__["__mro__"].__get__
+_TYPE_DICT = type.__dict__["__dict__"].__get__
+_TYPE_MODULE = type.__dict__["__module__"].__get__
+_TYPE_QUALNAME = type.__dict__["__qualname__"].__get__
+
+
+def _type_attribute(value_type: type, name: str):
+    for base in _TYPE_MRO(value_type):
+        namespace = _TYPE_DICT(base)
+        if name in namespace:
+            return namespace[name]
+    return None
+
+
+def _format_default_object_without_address(value: object) -> str:
+    value_type = type(value)
+    module = _TYPE_MODULE(value_type)
+    qualname = str.__str__(_TYPE_QUALNAME(value_type))
+    # isinstance() can consult the module value's user-defined __class__.
+    if not issubclass(type(module), str):
+        return f"<{qualname} object>"
+    module = str.__str__(module)
+    if module == "builtins":
+        return f"<{qualname} object>"
+    return f"<{module}.{qualname} object>"
+
+
+def _try_append_default_object_without_address(
+    value: object, builder: ReprBuilder, *, use_str: bool = False
+) -> bool:
+    if builder.format.show_object_address:
+        return False
+    try:
+        value_type = type(value)
+        if _type_attribute(value_type, "__repr__") is not object.__repr__:
+            return False
+        if use_str and _type_attribute(value_type, "__str__") is not object.__str__:
+            return False
+        builder.append_text(_format_default_object_without_address(value))
+    except ReprTooLongError:
+        raise
+    except BaseException:
+        return False
+    return True
+
+
 def format_object(value: object, builder: ReprBuilder):
+    if _try_append_default_object_without_address(value, builder):
+        return
     try:
         result = repr(value)
     except BaseException as exc:
@@ -108,6 +158,15 @@ def format_numpy_scalar(value: object, builder: ReprBuilder):
     if builder.format.hex and hasattr(value, "__int__"):
         text = hex(int(value))
     else:
+        # An unmasked 0-d object array delegates str() to its item. A masked
+        # array needs str() to preserve the mask, which item() would bypass.
+        if (
+            not builder.format.show_object_address
+            and getattr(getattr(value, "dtype", None), "kind", None) == "O"
+            and not getattr(value, "mask", False)
+            and _try_append_numpy_cell_without_address(value.item(), builder)
+        ):
+            return
         text = str(value)
     builder.append_text(text)
 
@@ -127,6 +186,8 @@ def format_numpy_array(value: object, builder: ReprBuilder):
 
 
 def _append_numpy_nd(value: object, builder: ReprBuilder):
+    if _try_append_numpy_cell_without_address(value, builder):
+        return
     # A numpy scalar (0-d) renders as its value; an array renders as bracketed rows.
     if getattr(value, "ndim", 0) == 0:
         builder.append_text(str(value))
@@ -146,8 +207,15 @@ def format_int(value: int, builder: ReprBuilder):
 
 
 def format_iterable(
-    value: Iterable, builder: ReprBuilder, *, prefix: str = None, suffix: str = None
+    value: Iterable,
+    builder: ReprBuilder,
+    *,
+    prefix: str = None,
+    suffix: str = None,
+    append_item: Callable[[object], None] | None = None,
 ):
+    if append_item is None:
+        append_item = builder.append_object
     if prefix is None:
         prefix = type(value).__name__ + "(("
     builder.append_text(prefix)
@@ -155,7 +223,7 @@ def format_iterable(
     for i, item in enumerate(value):
         if i > 0:
             builder.append_text(", ")
-        builder.append_object(item)
+        append_item(item)
 
     if suffix is None:
         suffix = "))"
@@ -163,8 +231,15 @@ def format_iterable(
 
 
 def format_mapping(
-    value: Mapping, builder: ReprBuilder, *, prefix: str = None, suffix: str = None
+    value: Mapping,
+    builder: ReprBuilder,
+    *,
+    prefix: str = None,
+    suffix: str = None,
+    append_item: Callable[[object], None] | None = None,
 ):
+    if append_item is None:
+        append_item = builder.append_object
     if prefix is None:
         prefix = type(value).__name__ + "(("
     builder.append_text(prefix)
@@ -172,9 +247,9 @@ def format_mapping(
     for i, (key, value) in enumerate(value.items()):
         if i > 0:
             builder.append_text(", ")
-        builder.append_object(key)
+        append_item(key)
         builder.append_text(": ")
-        builder.append_object(value)
+        append_item(value)
 
     if suffix is None:
         suffix = "))"
@@ -198,9 +273,14 @@ def format_strlike(
     builder.append_text(suffix)
 
 
-def format_tuple(value: tuple, builder: ReprBuilder):
+def format_tuple(
+    value: tuple,
+    builder: ReprBuilder,
+    *,
+    append_item: Callable[[object], None] | None = None,
+):
     suffix = ",)" if len(value) == 1 else ")"
-    format_iterable(value, builder, prefix="(", suffix=suffix)
+    format_iterable(value, builder, prefix="(", suffix=suffix, append_item=append_item)
 
 
 format_str = functools.partial(format_strlike, prefix="'", suffix="'")
@@ -216,6 +296,50 @@ format_set = functools.partial(format_iterable, prefix="{", suffix="}")
 format_frozenset = functools.partial(format_iterable, prefix="frozenset({", suffix="})")
 
 format_dict = functools.partial(format_mapping, prefix="{", suffix="}")
+
+
+_numpy_cell_containers = {
+    list: format_list,
+    tuple: format_tuple,
+    set: format_set,
+    frozenset: format_frozenset,
+    dict: format_dict,
+}
+
+
+def _try_append_numpy_cell_without_address(value: object, builder: ReprBuilder) -> bool:
+    if builder.format.show_object_address:
+        return False
+    return _try_append_default_object_without_address(
+        value, builder, use_str=True
+    ) or _try_append_numpy_cell_container(value, builder)
+
+
+def _try_append_numpy_cell_container(value: object, builder: ReprBuilder) -> bool:
+    # Descend only into exact built-in containers. A subclass may provide its
+    # own str/repr, and hashing its type could invoke the metaclass.
+    value_type = type(value)
+    formatter = (
+        _numpy_cell_containers.get(value_type) if type(value_type) is type else None
+    )
+    if formatter is None or not value:
+        return False
+    if any(item is value for item in builder.path):
+        marker = builder.format.circular_ref_marker
+        builder.append_text("..." if marker is None else marker)
+        return True
+
+    def append_item(item: object):
+        # A built-in container uses repr(), not the str() used for a NumPy cell.
+        if not _try_append_numpy_cell_container(item, builder):
+            format_object(item, builder)
+
+    builder.path.append(value)
+    try:
+        formatter(value, builder, append_item=append_item)
+    finally:
+        builder.path.pop()
+    return True
 
 
 Formatter = "Callable[[object, ReprBuilder], None]"

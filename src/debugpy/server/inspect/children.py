@@ -436,18 +436,16 @@ class ObjectInspector:
 
     value: object
 
-    def __init__(self, value: object):
+    def __init__(self, value: object, *, show_length: bool = True):
         self.value = value
+        self._show_length = show_length
 
     def children(self) -> Iterable[ChildObject]:
         yield from self.named_children()
         yield from self.indexed_children()
 
     def indexed_children_count(self) -> int:
-        try:
-            return len(self.value)
-        except BaseException:
-            return 0
+        return 0
 
     def indexed_children(self) -> Iterable[IndexedChildObject]:
         return ()
@@ -510,11 +508,12 @@ class ObjectInspector:
                     continue
                 yield NamedChildObject(name, value)
 
-            # Synthetic len() child for sized containers
-            try:
-                yield LenChildObject(self.value)
-            except BaseException:
-                pass
+            if self._show_length:
+                # Synthetic len() child for sized containers
+                try:
+                    yield LenChildObject(self.value)
+                except BaseException:
+                    pass
 
         return sorted(attrs(), key=lambda var: var.name)
 
@@ -542,7 +541,18 @@ class CustomInspector(ObjectInspector):
             yield child, _child_category(child.name, child.value)
 
 
-class IterableInspector(ObjectInspector):
+class _LengthIndexedInspector(ObjectInspector):
+    """Counts indexed children for inspectors that enumerate a sized container."""
+
+    @override
+    def indexed_children_count(self) -> int:
+        try:
+            return len(self.value)
+        except BaseException:
+            return 0
+
+
+class IterableInspector(_LengthIndexedInspector):
     value: Iterable
 
     @override
@@ -563,7 +573,7 @@ class IterableInspector(ObjectInspector):
             yield IndexedChildObject(i, item)
 
 
-class MappingInspector(ObjectInspector):
+class MappingInspector(_LengthIndexedInspector):
     value: Mapping
 
     def __init__(
@@ -572,8 +582,9 @@ class MappingInspector(ObjectInspector):
         *,
         key_order: DictKeyOrder = "insertion",
         ordered_keys: tuple[object, ...] | None = None,
+        show_length: bool = True,
     ):
-        super().__init__(value)
+        super().__init__(value, show_length=show_length)
         self._key_order: DictKeyOrder = key_order
         self._ordered_keys = ordered_keys
 
@@ -781,6 +792,7 @@ def inspect_children(
     *,
     dict_key_order: DictKeyOrder = "insertion",
     ordered_keys: tuple[object, ...] | None = None,
+    show_length: bool = True,
 ) -> ObjectInspector:
     def invoke(inspector: VariableInspector) -> tuple[tuple[str, object], ...]:
         contents = inspector(value)
@@ -800,14 +812,14 @@ def inspect_children(
 
     kind = pandas_kind(value)
     if kind is not None:
-        return PandasInspector(value, kind)
+        return PandasInspector(value, kind, show_length=show_length)
 
     # Check for numpy ndarray before generic Iterable match
     try:
         module = type(value).__module__
         type_name = type(value).__name__
         if module is not None and module.startswith("numpy") and type_name == "ndarray":
-            return NumpyInspector(value)
+            return NumpyInspector(value, show_length=show_length)
     except BaseException:
         pass
 
@@ -819,13 +831,16 @@ def inspect_children(
         if isinstance(value, PRIMITIVE_TYPES):
             return PrimitiveInspector(value)
         elif isinstance(value, str):
-            return StrInspector(value)
+            return StrInspector(value, show_length=show_length)
         elif isinstance(value, Mapping):
             return MappingInspector(
-                value, key_order=dict_key_order, ordered_keys=ordered_keys
+                value,
+                key_order=dict_key_order,
+                ordered_keys=ordered_keys,
+                show_length=show_length,
             )
         elif isinstance(value, Iterable):
-            return IterableInspector(value)
+            return IterableInspector(value, show_length=show_length)
     except BaseException:
         pass
-    return ObjectInspector(value)
+    return ObjectInspector(value, show_length=show_length)

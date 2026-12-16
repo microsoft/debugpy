@@ -15,7 +15,7 @@ from __future__ import annotations
 import itertools
 from itertools import islice
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from types import CodeType
 from typing import ClassVar, Optional
 from weakref import WeakKeyDictionary
@@ -187,6 +187,7 @@ class Value(VariableContainer):
         presentation_hint: dict[str, object] | None = None,
         dict_key_order: DictKeyOrder | None = None,
         prioritize_tensor_metadata: bool | None = None,
+        show_length: bool | None = None,
     ):
         is_exact_leaf = (
             type(self) in _EXACT_LEAF_VALUE_CLASSES
@@ -202,6 +203,7 @@ class Value(VariableContainer):
         self._prioritize_tensor_metadata_override: bool | None = (
             prioritize_tensor_metadata
         )
+        self._show_length_override: bool | None = show_length
         self._mapping_keys_cache: tuple[DictKeyOrder, tuple[object, ...]] | None = None
 
     def _dict_key_order(self) -> DictKeyOrder:
@@ -220,6 +222,31 @@ class Value(VariableContainer):
             return bool(getattr(adapter, "_prioritize_tensor_metadata", False))
         return False
 
+    def _show_length(self) -> bool:
+        if self._show_length_override is not None:
+            return self._show_length_override
+        from debugpy.server import api
+
+        return bool(api.variable_presentation().get("showLength", True))
+
+    @staticmethod
+    def _uses_member_grouping(
+        inspector: ObjectInspector, presentation: Mapping[str, object]
+    ) -> bool:
+        return not isinstance(inspector, (PandasInspector, PrimitiveInspector)) and (
+            presentation.get("special") == "group"
+            or presentation.get("function") == "group"
+        )
+
+    @staticmethod
+    def _visible_named_members(
+        inspector: ObjectInspector, presentation: Mapping[str, object]
+    ) -> Iterable[tuple[ChildObject, str, bool]]:
+        for child, category in inspector.all_named_children():
+            mode = presentation.get(category, "inline")
+            if mode != "hide":
+                yield child, category, mode == "group"
+
     def _inspector(
         self,
         *,
@@ -230,6 +257,7 @@ class Value(VariableContainer):
             self.value,
             dict_key_order=dict_key_order,
             ordered_keys=ordered_keys,
+            show_length=self._show_length(),
         )
 
     @override
@@ -253,8 +281,26 @@ class Value(VariableContainer):
             if hint is not None:
                 state["presentationHint"] = hint
         else:
+            from debugpy.server import api
+
             inspector = self._inspector()
-            named_count = inspector.named_children_count()
+            presentation = api.variable_presentation()
+            if not self._show_length() and self._uses_member_grouping(
+                inspector, presentation
+            ):
+                # Count the named page slots: inline members and one per visible group.
+                named_count = 0
+                grouped = set()
+                for _, category, group in self._visible_named_members(
+                    inspector, presentation
+                ):
+                    if group and category in ("special", "function"):
+                        grouped.add(category)
+                    else:
+                        named_count += 1
+                named_count += len(grouped)
+            else:
+                named_count = inspector.named_children_count()
             indexed_count = inspector.indexed_children_count()
 
             # If there are no children, don't return a variablesReference - the value
@@ -355,6 +401,7 @@ class Value(VariableContainer):
                     child.stop,
                     value_format,
                     evaluate_name=self.evaluate_name,
+                    show_length=self._show_length_override,
                 )
             display_name = child.display_name(name_format)
             if self.evaluate_name is not None:
@@ -370,6 +417,7 @@ class Value(VariableContainer):
                 presentation_hint=child.presentation_hint(),
                 dict_key_order=self._dict_key_order_override,
                 prioritize_tensor_metadata=self._prioritize_tensor_metadata_override,
+                show_length=self._show_length_override,
             )
 
         prioritize_tensor = (
@@ -397,15 +445,10 @@ class Value(VariableContainer):
                 yield from inspector.indexed_children()
 
         # Check if variable presentation grouping is enabled
-        var_presentation = api._config.get("variablePresentation", {})
-        special_mode = var_presentation.get("special", "inline")
-        function_mode = var_presentation.get("function", "inline")
-        needs_grouping = (special_mode == "group") or (function_mode == "group")
+        var_presentation = api.variable_presentation()
 
-        if (
-            not needs_grouping
-            or "named" not in filter
-            or isinstance(inspector, PandasInspector)
+        if "named" not in filter or not self._uses_member_grouping(
+            inspector, var_presentation
         ):
             # Simple path: no grouping, just return children as-is
             # Indexed children first (the actual data), then named children (like len())
@@ -457,19 +500,16 @@ class Value(VariableContainer):
         function_vars = []  # callable attributes
         regular_named = []  # normal attributes and synthetic len()
 
-        for child, category in inspector.all_named_children():
-            # Get presentation mode for this category before constructing Variable
-            mode = var_presentation.get(category, "inline")
-            if mode == "hide":
-                continue
-
+        for child, category, group in self._visible_named_members(
+            inspector, var_presentation
+        ):
             var = make_variable(child)
             if prioritize_tensor and category == "regular":
                 priority = tensor_metadata_priority_index(child.name)
                 if priority is not None:
                     prioritized_vars.append((priority, var))
                     continue
-            if mode == "group":
+            if group:
                 if category == "special":
                     special_vars.append(var)
                 elif category == "function":
@@ -479,7 +519,7 @@ class Value(VariableContainer):
             else:  # inline
                 regular_named.append(var)
 
-        if not isinstance(inspector, CustomInspector):
+        if self._show_length() and not isinstance(inspector, CustomInspector):
             # Add synthetic len() child
             try:
                 from debugpy.server.inspect.children import LenChildObject
@@ -566,6 +606,7 @@ class Value(VariableContainer):
             format,
             dict_key_order=self._dict_key_order_override,
             prioritize_tensor_metadata=self._prioritize_tensor_metadata_override,
+            show_length=self._show_length_override,
         )
 
 
@@ -593,6 +634,7 @@ class Variable(Value):
         presentation_hint: dict[str, object] | None = None,
         dict_key_order: DictKeyOrder | None = None,
         prioritize_tensor_metadata: bool | None = None,
+        show_length: bool | None = None,
     ):
         super().__init__(
             frame,
@@ -602,6 +644,7 @@ class Variable(Value):
             presentation_hint=presentation_hint,
             dict_key_order=dict_key_order,
             prioritize_tensor_metadata=prioritize_tensor_metadata,
+            show_length=show_length,
         )
         self.name = name
 
@@ -698,7 +741,7 @@ class Scope(Variable):
     def _visible_variable_count(self) -> int:
         from debugpy.server import api
 
-        var_pres = api._config.get("variablePresentation", {})
+        var_pres = api.variable_presentation()
         if not var_pres:
             return len(self._storage) + len(self._return_values)
 
@@ -799,7 +842,7 @@ class Scope(Variable):
         if var_pres is None:
             from debugpy.server import api
 
-            var_pres = api._config.get("variablePresentation", {})
+            var_pres = api.variable_presentation()
         if not var_pres:
             return "inline"
 
@@ -826,7 +869,7 @@ class Scope(Variable):
         """Override to get variables directly from storage and implement presentation."""
         from debugpy.server import api
 
-        var_pres = api._config.get("variablePresentation", {})
+        var_pres = api.variable_presentation()
         # Build list of all variables directly from storage (not through ObjectInspector)
         # This ensures we get ALL variable names, including dunder ones like __a_test
         all_vars = []
@@ -945,12 +988,20 @@ class IndexedVariablesGroup(Variable):
         stop_idx: int,
         format: ValueFormat,
         evaluate_name: str | None = None,
+        show_length: bool | None = None,
     ):
         self.parent_value = parent_value
         self.start_idx = start_idx
         self.stop_idx = stop_idx
         name = f"[{start_idx}:{stop_idx}] "
-        super().__init__(frame, name, None, format, evaluate_name=evaluate_name)
+        super().__init__(
+            frame,
+            name,
+            None,
+            format,
+            evaluate_name=evaluate_name,
+            show_length=show_length,
+        )
 
     def _item_indices(self) -> range | None:
         try:
@@ -967,7 +1018,10 @@ class IndexedVariablesGroup(Variable):
     @override
     def __getstate__(self) -> dict[str, object]:
         indices = self._item_indices()
-        indexed_count = 0 if indices is None else len(indices) + 1  # +1 for len()
+        if indices is None:
+            indexed_count = 0
+        else:
+            indexed_count = len(indices) + (1 if self._show_length() else 0)
         return {
             "name": self.name,
             "variablesReference": self.id,
@@ -1008,8 +1062,11 @@ class IndexedVariablesGroup(Variable):
                 item_value,
                 value_format,
                 evaluate_name=eval_name,
+                show_length=self._show_length_override,
             )
 
+        if not self._show_length():
+            return
         length_index = len(indices)
         if start <= length_index and (stop is None or length_index < stop):
             from debugpy.server.inspect.children import LenChildObject
@@ -1029,4 +1086,5 @@ class IndexedVariablesGroup(Variable):
                 len_child.value,
                 value_format,
                 presentation_hint=len_child.presentation_hint(),
+                show_length=self._show_length_override,
             )

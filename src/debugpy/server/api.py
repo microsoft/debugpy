@@ -17,7 +17,11 @@ from debugpy import common
 from debugpy.common import json, log, messaging, sockets, util
 from debugpy.common import _pid_attach_gate
 from debugpy.common._real_threading import RealThread
-from debugpy.common.configuration import GUI_OPTIONS, validate_gui_option
+from debugpy.common.configuration import (
+    GUI_OPTIONS,
+    validate_gui_option,
+    validate_variable_presentation,
+)
 from debugpy.common.inspection import (
     VariableFormatter,
     VariableInspector,
@@ -92,6 +96,18 @@ def _ensure_tracing_on_this_thread():
         tracer._engine.enable_breakpointed_code_tracing(sys._getframe(1))
 
 
+def default_variable_presentation() -> dict[str, object]:
+    return {
+        "all": "inline",  # Default for unspecified categories
+        "special": "inline",
+        "protected": "inline",
+        "class": "inline",
+        "function": "inline",
+        "showLength": True,
+        "showObjectAddress": True,
+    }
+
+
 _config = {
     "qt": "none",
     "guiEventLoop": "none",
@@ -106,14 +122,32 @@ _config = {
     "redirectOutput": False,
     "rules": [],
     "maxExceptionStackFrames": 0,
-    "variablePresentation": {
-        "all": "inline",  # Default for unspecified categories
-        "special": "inline",  # Changed by variablePresentation in launch config
-        "protected": "inline",
-        "class": "inline",
-        "function": "inline",
-    },
+    "variablePresentation": default_variable_presentation(),
 }
+
+
+def session_variable_presentation(overrides):
+    """Combine startup configuration and per-session overrides without mutating either."""
+    presentation = default_variable_presentation()
+    categories = ("all", "special", "protected", "class", "function")
+    for settings in (_config["variablePresentation"], overrides):
+        if "all" in settings:
+            for key in categories:
+                presentation[key] = settings["all"]
+        for key in presentation:
+            if key in settings:
+                presentation[key] = settings[key]
+        if "special" in settings and "function" not in settings:
+            presentation["function"] = settings["special"]
+    return presentation
+
+
+def variable_presentation():
+    presentation = getattr(Adapter.instance, "_variable_presentation", None)
+    if presentation is not None:
+        return presentation
+    return _config["variablePresentation"]
+
 
 def _parse_config_rules(rules):
     result = []
@@ -171,6 +205,8 @@ def parse_config_value(name, value, coerce_from_str=False):
         raise ValueError("{0!r} must be a {1}".format(name, expected_type.__name__))
     if name == "rules":
         return _parse_config_rules(value)
+    if name == "variablePresentation":
+        return dict(validate_variable_presentation(value))
     return value
 
 # This must be a global to prevent it from being garbage collected and triggering

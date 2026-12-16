@@ -633,6 +633,9 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._prioritize_tensor_metadata = validate_prioritize_tensor_metadata(
             request.arguments.get("prioritizeTensorMetadata", False)
         )
+        self._variable_presentation = api.session_variable_presentation(
+            request.arguments.get("variablePresentation", {})
+        )
         self._adjust_breakpoint_lines = validate_adjust_breakpoint_lines(
             request.arguments.get("adjustBreakpointLines", True)
         )
@@ -733,27 +736,6 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         from debugpy.server.frameworks import activate
 
         activate(api._config, self)
-
-        # Extract variablePresentation if present
-        var_presentation = self._start_request(
-            "variablePresentation", json.object(), optional=True
-        )
-        if var_presentation != ():
-            # var_presentation is a dict, merge with defaults
-            defaults = api._config["variablePresentation"]
-            # Support "all" as a base setting for all categories
-            if "all" in var_presentation:
-                all_value = var_presentation["all"]
-                for key in defaults:
-                    defaults[key] = all_value
-            # Override specific categories
-            for key in ["special", "protected", "class", "function"]:
-                if key in var_presentation:
-                    defaults[key] = var_presentation[key]
-            # If special is set to "group" but function is not specified,
-            # make function match special (common expectation)
-            if "special" in var_presentation and "function" not in var_presentation:
-                defaults["function"] = var_presentation["special"]
 
         rules = api._config["rules"]
         if "rules" in self._start_request.arguments:
@@ -903,6 +885,7 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._debug_console_breakpoints = False
         self._dict_key_order = "insertion"
         self._prioritize_tensor_metadata = False
+        self._variable_presentation = None
         self._adjust_breakpoint_lines = True
         self._path_mapper = None
         self._source_paths = None

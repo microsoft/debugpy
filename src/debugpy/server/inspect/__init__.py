@@ -43,3 +43,6 @@ class ValueFormat:
 
     context: Optional[str] = None
     """DAP evaluate context, or None for a variables request."""
+
+    show_object_address: bool = True
+    """Whether default object.__repr__ values include hexadecimal memory addresses."""

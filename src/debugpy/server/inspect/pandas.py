@@ -86,8 +86,8 @@ class PandasMetadataChild(NamedChildObject):
 
 
 class PandasInspector(ObjectInspector):
-    def __init__(self, value: object, kind: PandasKind):
-        super().__init__(value)
+    def __init__(self, value: object, kind: PandasKind, *, show_length: bool = True):
+        super().__init__(value, show_length=show_length)
         self.kind = kind
         if kind == "DataFrame":
             self._attributes = ("columns", "dtypes", "index", "ndim", "shape", "size")
@@ -97,7 +97,7 @@ class PandasInspector(ObjectInspector):
             self._attributes = ("dtype", "name", "names", "ndim", "shape", "size")
         else:
             self._attributes = ("kind", "name", "na_value")
-        if kind != "ExtensionDtype":
+        if kind != "ExtensionDtype" and show_length:
             self._attributes += ("len()",)
 
     @override

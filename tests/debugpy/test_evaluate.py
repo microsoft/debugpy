@@ -3,6 +3,7 @@
 # for license information.
 
 import pytest
+import re
 import sys
 import sysconfig
 
@@ -130,6 +131,43 @@ def test_rich_debug_console_results(pyfile, target, run, tracing_backend):
         session.request_continue()
 
     assert session.output("stdout") == "explicit stdout\n"
+
+
+@pytest.mark.parametrize("run", [runners.launch])
+def test_rich_debug_console_with_hidden_object_addresses(
+    pyfile, target, run, tracing_backend
+):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+        import rich
+
+        debuggee.setup()
+        plain = object()
+        bundle = {"plain": [plain]}
+        plain, bundle, rich  # @bp
+
+    with debug.Session() as session:
+        session.config["debugConsoleFormatter"] = "rich"
+        session.config["variablePresentation"] = {"showObjectAddress": False}
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        for expression, expected in (
+            ("plain", "<object object>"),
+            ("bundle", "{'plain': [<object object>]}"),
+        ):
+            result = session.request(
+                "evaluate",
+                {"expression": expression, "frameId": stop.frame_id, "context": "repl"},
+            )
+            assert result["result"] == expected
+        result = session.request(
+            "evaluate", {"expression": "[object()]", "context": "repl"}
+        )
+        assert result["result"] == "[<object object>]"
+        session.request_continue()
 
 
 def test_evaluate_private_attributes(pyfile, target, run, tracing_backend):
@@ -3827,5 +3865,301 @@ def test_debug_console_breakpoints_invalid_option(pyfile, target, run):
         session.expected_exit_code = None
         session.config["debugConsoleBreakpoints"] = "yes"
         with pytest.raises(MessageHandlingError, match="debugConsoleBreakpoints"):
+            with run(session, target(code_to_debug)):
+                pass
+
+
+@pytest.mark.parametrize(
+    "var_presentation,expect_len,expect_address",
+    [
+        (None, True, True),
+        ({"showLength": False}, False, True),
+        ({"showObjectAddress": False}, True, False),
+        (
+            {
+                "all": "hide",
+                "protected": "inline",
+                "showLength": False,
+                "showObjectAddress": False,
+            },
+            False,
+            False,
+        ),
+        (
+            {
+                "special": "group",
+                "function": "group",
+                "showLength": False,
+                "showObjectAddress": False,
+            },
+            False,
+            False,
+        ),
+        (
+            {"special": "hide", "function": "group", "showLength": False},
+            False,
+            True,
+        ),
+    ],
+)
+def test_variable_presentation_length_and_address(
+    pyfile, target, run, var_presentation, expect_len, expect_address
+):
+    @pyfile
+    def code_to_debug():
+        from enum import IntEnum
+
+        import debuggee
+
+        debuggee.setup()
+
+        class Plain:
+            def __init__(self):
+                self.value = 1
+
+        class CustomRepr:
+            def __repr__(self):
+                return "<CustomRepr object at 0x12345678>"
+
+        class SizedBox:
+            def __init__(self):
+                self.label = "box"
+
+            def __len__(self):
+                return 2
+
+            def describe(self):
+                return self.label
+
+        class EmptyBox:
+            def __len__(self):
+                return 0
+
+            def label(self):
+                return "empty"
+
+        class SizedOnly:
+            def __len__(self):
+                return 2
+
+        class Number(IntEnum):
+            ONE = 1
+
+        items = [10, 20]
+        empty = []
+        zero = EmptyBox()
+        mapping = {"one": 1, 2: "two"}
+        plain = Plain()
+        custom = CustomRepr()
+        box = SizedBox()
+        sized = SizedOnly()
+        bundle = [plain, custom]
+        one = Number.ONE
+        print(items, empty, zero, mapping, plain, custom, box, bundle, one)  # @bp
+        print(sized)
+
+    address_re = re.compile(r" at 0x[0-9a-fA-F]+>")
+
+    with debug.Session() as session:
+        if var_presentation is not None:
+            session.config["variablePresentation"] = var_presentation
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop("breakpoint")
+        scopes = session.request("scopes", {"frameId": stop.frame_id})["scopes"]
+        locals_ref = scopes[0]["variablesReference"]
+        variables = {
+            v["name"]: v
+            for v in session.request("variables", {"variablesReference": locals_ref})[
+                "variables"
+            ]
+        }
+
+        def child_names(var):
+            return [
+                c["name"]
+                for c in session.request(
+                    "variables", {"variablesReference": var["variablesReference"]}
+                )["variables"]
+            ]
+
+        # Synthetic len() visibility on list, dict, and custom sized object
+        # without losing indexed elements, mapping entries, or attributes.
+        items_children = child_names(variables["items"])
+        assert "[0]" in items_children and "[1]" in items_children
+        assert ("len()" in items_children) is expect_len
+        assert variables["items"]["indexedVariables"] == 2
+
+        if expect_len:
+            assert child_names(variables["sized"]) == ["len()"]
+        else:
+            empty = variables["empty"]
+            groups = [
+                f"{kind} variables"
+                for kind in ("special", "function")
+                if var_presentation.get(kind) == "group"
+            ]
+            if groups:
+                assert empty["variablesReference"] > 0
+                assert empty["indexedVariables"] == 0
+                assert empty["namedVariables"] == len(groups)
+                assert child_names(empty) == groups
+
+                box = variables["box"]
+                named_page = session.request(
+                    "variables",
+                    {
+                        "variablesReference": box["variablesReference"],
+                        "filter": "named",
+                        "start": 0,
+                        "count": box["namedVariables"],
+                    },
+                )["variables"]
+                assert box["namedVariables"] == len(groups) + 1
+                assert [child["name"] for child in named_page] == [*groups, "label"]
+            else:
+                assert empty["variablesReference"] == 0
+                assert variables["sized"]["variablesReference"] == 0
+
+            if var_presentation.get("function") == "group":
+                zero = variables["zero"]
+                assert zero["variablesReference"] > 0
+                assert zero["indexedVariables"] == 0
+                assert zero["namedVariables"] == len(groups)
+                assert child_names(zero) == groups
+
+        assert variables["one"]["variablesReference"] == 0
+
+        mapping_children = child_names(variables["mapping"])
+        assert "'one'" in mapping_children and "2" in mapping_children
+        assert ("len()" in mapping_children) is expect_len
+        assert variables["mapping"]["indexedVariables"] == 2
+
+        box_children = child_names(variables["box"])
+        assert "label" in box_children
+        assert ("len()" in box_children) is expect_len
+        assert variables["box"]["indexedVariables"] == 0
+
+        # Default object address visibility in variables, nested containers, and evaluate.
+        plain_value = variables["plain"]["value"]
+        assert bool(address_re.search(plain_value)) is expect_address
+        if not expect_address:
+            assert plain_value.endswith(".Plain object>")
+
+        eval_plain = session.request(
+            "evaluate", {"expression": "plain", "frameId": stop.frame_id}
+        )["result"]
+        assert bool(address_re.search(eval_plain)) is expect_address
+
+        # User-defined __repr__ must never be rewritten.
+        assert variables["custom"]["value"] == "<CustomRepr object at 0x12345678>"
+        eval_custom = session.request(
+            "evaluate", {"expression": "custom", "frameId": stop.frame_id}
+        )["result"]
+        assert eval_custom == "<CustomRepr object at 0x12345678>"
+
+        bundle_value = variables["bundle"]["value"]
+        assert "<CustomRepr object at 0x12345678>" in bundle_value
+        if not expect_address:
+            assert plain_value in bundle_value
+
+        session.request_continue()
+
+
+@pytest.mark.parametrize("run", [runners.attach_connect["api"]])
+def test_reattach_preserves_configured_variable_presentation(
+    pyfile, target, run, tracing_backend
+):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+        from debuggee import backchannel
+
+        def inspect_data(data):
+            print(data)  # @inspect
+
+        debuggee.setup()
+        data = [object()]
+        for phase in ("first", "second"):
+            assert backchannel.receive() == phase
+            inspect_data(data)
+
+    def check_presentation(session, *, show_length):
+        stop = session.wait_for_stop(
+            "breakpoint", expected_frames=[some.dap.frame(code_to_debug, "inspect")]
+        )
+        value = session.request(
+            "evaluate", {"expression": "data", "frameId": stop.frame_id}
+        )
+        assert value["result"] == "[<object object>]"
+        children = session.request(
+            "variables", {"variablesReference": value["variablesReference"]}
+        )["variables"]
+        names = {child["name"] for child in children}
+        assert {"[0]", "special variables", "function variables"} <= names
+        assert ("len()" in names) is show_length
+
+    startup_config = {
+        "variablePresentation": {
+            "special": "group",
+            "showLength": False,
+            "showObjectAddress": False,
+        }
+    }
+
+    with debug.Session() as first, debug.Session() as second:
+        first.captured_output = set()
+        first.expected_exit_code = None
+        first.config["variablePresentation"] = {"showLength": True}
+        # Release each fresh call only after its DAP source breakpoint is set
+        # and the attach is configured, without relying on an API breakpoint.
+        backchannel = first.open_backchannel()
+        with run(
+            first, target(code_to_debug), wait=False, startup_config=startup_config
+        ):
+            expected_adapter_sockets = first.expected_adapter_sockets.copy()
+            first.set_breakpoints(code_to_debug, ["inspect"])
+        backchannel.send("first")
+        check_presentation(first, show_length=True)
+        first.disconnect()
+
+        second.exit_code_unavailable = first.exit_code_unavailable
+        second.config.update(first.config)
+        del second.config["variablePresentation"]
+        second.expected_adapter_sockets = expected_adapter_sockets
+        connect = second.config["connect"]
+        second.connect_to_adapter((connect["host"], connect["port"]))
+        with second.request_attach():
+            second.set_breakpoints(code_to_debug, ["inspect"])
+        backchannel.send("second")
+        check_presentation(second, show_length=False)
+        second.request_continue()
+
+        first.wait_for_exit()
+
+
+@pytest.mark.parametrize("run", [runners.launch])
+@pytest.mark.parametrize(
+    "bad_presentation,expected_match",
+    [
+        ("hide", "variablePresentation"),
+        ({"showLength": "false"}, "variablePresentation.showLength"),
+        ({"showObjectAddress": 0}, "variablePresentation.showObjectAddress"),
+    ],
+)
+def test_variable_presentation_invalid_option(
+    pyfile, target, run, bad_presentation, expected_match
+):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+
+    with debug.Session() as session:
+        session.expected_exit_code = None
+        session.config["variablePresentation"] = bad_presentation
+        with pytest.raises(MessageHandlingError, match=expected_match):
             with run(session, target(code_to_debug)):
                 pass

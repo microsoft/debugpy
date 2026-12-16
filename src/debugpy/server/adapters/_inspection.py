@@ -226,6 +226,7 @@ class _InspectionHandlers:
     _memory: memory.BytesRegistry
     _capabilities: Mapping[str, object] | None
     _rich_repl_formatter: ReplFormatter | None = None
+    _variable_presentation: dict[str, object] | None = None
     _tracer: Tracer
 
     def memory_reference(self, frame: StackFrame | None, value: object) -> str | None:
@@ -549,11 +550,13 @@ class _InspectionHandlers:
     def _parse_value_format(
         self, request: Request, property: str = "format", max_length: int = 1024
     ) -> eval.ValueFormat:
+        presentation = self._variable_presentation or {}
         result = eval.ValueFormat(
             hex=False,
             max_length=max_length,  # VSCode limit for tooltips
             truncation_suffix="⌇⋯",
             circular_ref_marker="↻",
+            show_object_address=bool(presentation.get("showObjectAddress", True)),
         )
 
         format = request(property, json.object())
@@ -679,9 +682,10 @@ class _InspectionHandlers:
         expr = request("expression", str)
         assert isinstance(expr, str)
         mode: evaluation.EvaluationMode = "repl" if context == "repl" else "eval"
-        formatter = (
-            self._rich_repl_formatter if mode == "repl" and not format.hex else None
-        )
+        # Rich renders its own representations, including those of nested objects.
+        formatter = None
+        if mode == "repl" and not format.hex and format.show_object_address:
+            formatter = self._rich_repl_formatter
 
         def evaluate(
             get_value: Callable[[], object], frame: StackFrame | None = None

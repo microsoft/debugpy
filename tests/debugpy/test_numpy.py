@@ -10,6 +10,91 @@ from tests.patterns import some
 numpy = pytest.importorskip("numpy", reason="numpy is not installed")
 
 
+def test_object_array_preview_hides_only_default_object_addresses():
+    from debugpy.server.inspect import ValueFormat
+    from debugpy.server.inspect.repr import formatted_repr
+
+    class Plain:
+        pass
+
+    class CustomRepr:
+        def __repr__(self):
+            return "<custom repr at 0x1234>"
+
+    class CustomStr(Plain):
+        def __str__(self):
+            return "<custom str at 0x5678>"
+
+    plain, custom_repr, custom_str = Plain(), CustomRepr(), CustomStr()
+    hidden_plain = f"<{Plain.__module__}.{Plain.__qualname__} object>"
+    array = numpy.array([[plain, custom_repr, custom_str]], dtype=object)
+    hide = ValueFormat(show_object_address=False)
+
+    assert formatted_repr(array, ValueFormat()) == (
+        f"array([[{plain!r}, {custom_repr!r}, {custom_str!s}]])"
+    )
+    assert formatted_repr(array, hide) == (
+        f"array([[{hidden_plain}, {custom_repr!r}, {custom_str!s}]])"
+    )
+
+    for item, expected in (
+        (plain, hidden_plain),
+        (custom_repr, repr(custom_repr)),
+        (custom_str, str(custom_str)),
+    ):
+        scalar = numpy.array(item, dtype=object)
+        assert formatted_repr(scalar, ValueFormat()) == str(item)
+        assert formatted_repr(scalar, hide) == expected
+
+
+@pytest.mark.parametrize(
+    "cell", [pytest.param({"value": 1}, id="dict"), pytest.param([1], id="list")]
+)
+def test_masked_object_scalar_preview_preserves_mask(cell):
+    from debugpy.server.inspect import ValueFormat
+    from debugpy.server.inspect.repr import formatted_repr
+
+    data = numpy.empty((), dtype=object)
+    data[()] = cell
+    masked = numpy.ma.array(data, mask=True)
+
+    assert formatted_repr(masked, ValueFormat()) == "--"
+    assert formatted_repr(masked, ValueFormat(show_object_address=False)) == "--"
+
+
+@pytest.mark.parametrize("shape,index", [((), ()), ((1, 1), (0, 0))])
+def test_object_array_preview_hides_addresses_inside_builtin_container_cells(
+    shape, index
+):
+    from debugpy.server.inspect import ValueFormat
+    from debugpy.server.inspect.repr import formatted_repr
+
+    class Plain:
+        pass
+
+    class CustomList(list):
+        def __repr__(self):
+            return "<custom list repr at 0x1234>"
+
+    plain = Plain()
+    custom = CustomList([plain])
+    cell = {"items": [plain, (plain,), custom]}
+    array = numpy.empty(shape, dtype=object)
+    array[index] = cell
+
+    def preview(value):
+        return f"array([[{value}]])" if shape else value
+
+    hidden = f"<{Plain.__module__}.{Plain.__qualname__} object>"
+    hide = ValueFormat(show_object_address=False, circular_ref_marker="<cycle>")
+    assert formatted_repr(array, ValueFormat()) == preview(repr(cell))
+    expected = f"{{'items': [{hidden}, ({hidden},), {custom!r}]}}"
+    assert formatted_repr(array, hide) == preview(expected)
+
+    cell["self"] = cell
+    assert formatted_repr(array, hide) == preview(expected[:-1] + ", 'self': <cycle>}")
+
+
 @pytest.mark.parametrize(
     ("start", "count", "indices", "include_length"),
     [

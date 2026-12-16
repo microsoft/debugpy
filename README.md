@@ -206,7 +206,7 @@ frames. See [configuration, supported edits, and reload limits](docs/auto-reload
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Local and global variables | ✅ | |
-| Structured/nested variables | ✅ | Dicts, lists, objects expanded lazily; optional sorted dict keys (`dictKeyOrder`) and tensor metadata ordering (`prioritizeTensorMetadata`) |
+| Structured/nested variables | ✅ | Dicts, lists, objects expanded lazily; optional sorted dict keys (`dictKeyOrder`), tensor metadata ordering (`prioritizeTensorMetadata`), and `variablePresentation` (`showLength`, `showObjectAddress`) |
 | Indexed variables (paging) | ✅ | Large collections paged for performance |
 | Variable modification | ✅ | `setVariable` and `setExpression` |
 | Watch expressions | ✅ | |
@@ -254,6 +254,31 @@ values, and remaining attributes. Indexed-only `variables` requests
 variable inspectors and pandas objects keep their dedicated layouts. Disconnect
 resets the option to `false` so reattaching uses the new session's
 configuration.
+
+#### Variable presentation (`showLength` and `showObjectAddress`)
+
+Launch and attach configurations accept `"variablePresentation"` as an object.
+In addition to member grouping categories (`all`, `special`, `protected`,
+`class`, `function`), it supports two opt-in boolean controls (both default to
+`true`; non-boolean values are rejected):
+
+- `"showLength": false` omits synthetic `len()` children when expanding sized
+  containers (lists, dicts, tuples, sets, NumPy arrays, pandas objects, and
+  custom sized objects) without losing indexed items, mapping entries, or
+  attributes.
+- `"showObjectAddress": false` omits the `at 0x...` hexadecimal memory address
+  from values whose type inherits Python's default `object.__repr__`, formatting
+  them as `<module.QualName object>` (or `<QualName object>` for built-ins) in
+  `variables`, `evaluate`, `setVariable`, and `setExpression` responses.
+  User-defined `__repr__` implementations (even if their output contains
+  `at 0x...`) and registered custom variable formatters are never rewritten.
+  The Debug Console uses the default renderer instead of Rich when this
+  option is `false`, so it can also hide addresses inside containers.
+
+Both controls work independently and are not affected by `"all"`. An attach
+session can override `variablePresentation` defaults supplied before startup
+through `debugpy.configure()`. Disconnect discards the session overrides, not
+the startup defaults.
 
 #### Read-only bytes memory
 

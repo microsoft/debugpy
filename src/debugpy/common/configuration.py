@@ -45,6 +45,17 @@ def validate_prioritize_tensor_metadata(value: object) -> bool:
     return value
 
 
+def validate_variable_presentation(value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"'variablePresentation' must be an object (got {value!r})")
+    for key in ("showLength", "showObjectAddress"):
+        if key in value and not isinstance(value[key], bool):
+            raise ValueError(
+                f"'variablePresentation.{key}' must be a boolean (got {value[key]!r})"
+            )
+    return value
+
+
 def validate_integration_options(options: Mapping[str, object]) -> None:
     for name in GUI_OPTIONS:
         if name in options:
@@ -55,6 +66,8 @@ def validate_integration_options(options: Mapping[str, object]) -> None:
         validate_adjust_breakpoint_lines(options["adjustBreakpointLines"])
     if "prioritizeTensorMetadata" in options:
         validate_prioritize_tensor_metadata(options["prioritizeTensorMetadata"])
+    if "variablePresentation" in options:
+        validate_variable_presentation(options["variablePresentation"])
     formatter = options.get("debugConsoleFormatter", "default")
     if not isinstance(formatter, str) or formatter not in ("default", "rich"):
         raise ValueError(
