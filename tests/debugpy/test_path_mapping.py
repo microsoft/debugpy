@@ -211,7 +211,7 @@ def test_attach_without_server_or_client_path_mappings(pyfile, long_tmpdir):
 
 
 @pytest.mark.parametrize("method", ["api", "cli"])
-@pytest.mark.parametrize("setting", ["pathMappings", "remoteRoot", "override"])
+@pytest.mark.parametrize("setting", ["pathMappings", "remoteRoot", "override", "empty"])
 def test_server_path_defaults_reach_automatic_subprocess(
     pyfile, long_tmpdir, method, setting, tracing_backend
 ):
@@ -244,6 +244,7 @@ def test_server_path_defaults_reach_automatic_subprocess(
     code_to_debug.copy(project_file)
     code_to_debug.copy(sandbox_file)
     line = code_to_debug.lines["bp"]
+    expected_path = sandbox_file if setting == "empty" else project_file
     if setting == "remoteRoot":
         startup = {"remoteRoot": str(sandbox)}
     else:
@@ -260,32 +261,39 @@ def test_server_path_defaults_reach_automatic_subprocess(
             parent.config["pathMappings"] = [
                 {"localRoot": str(project), "remoteRoot": str(sandbox)}
             ]
+        elif setting == "empty":
+            parent.config["pathMappings"] = []
         backchannel = parent.open_backchannel()
         with runners.attach_connect[method](
             parent, targets.Program(sandbox_file), startup_config=startup
         ):
-            (bp,) = parent.set_breakpoints(project_file, [line])
+            (bp,) = parent.set_breakpoints(expected_path, [line])
             assert bp["verified"]
 
         parent_stop = parent.wait_for_stop("breakpoint")
-        assert some.path(parent_stop.frames[0]["source"]["path"]) == project_file
-        assert parent_stop.frames[0]["source"]["sourceReference"] == 0
+        assert some.path(parent_stop.frames[0]["source"]["path"]) == expected_path
+        if setting != "empty":
+            assert parent_stop.frames[0]["source"]["sourceReference"] == 0
         parent.request_continue()
 
         child_config = parent.wait_for_next_event("debugpyAttach")
-        assert ("pathMappings" in child_config) == (setting != "pathMappings")
+        if setting == "pathMappings":
+            assert "pathMappings" not in child_config
+        else:
+            assert child_config["pathMappings"] == parent.config["pathMappings"]
         parent.proceed()
         with debug.Session(child_config) as child:
             with child.start():
-                (bp,) = child.set_breakpoints(project_file, [line])
+                (bp,) = child.set_breakpoints(expected_path, [line])
                 assert bp["verified"]
-                assert some.path(bp["source"]["path"]) == project_file
+                assert some.path(bp["source"]["path"]) == expected_path
 
             assert backchannel.receive() == child_config["subProcessId"]
             child_stop = child.wait_for_stop("breakpoint")
             assert child_stop.frames[0]["line"] == line
-            assert some.path(child_stop.frames[0]["source"]["path"]) == project_file
-            assert child_stop.frames[0]["source"]["sourceReference"] == 0
+            assert some.path(child_stop.frames[0]["source"]["path"]) == expected_path
+            if setting != "empty":
+                assert child_stop.frames[0]["source"]["sourceReference"] == 0
             child.request_continue()
 
 
