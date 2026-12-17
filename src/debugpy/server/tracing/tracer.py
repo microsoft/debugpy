@@ -2437,11 +2437,11 @@ class Tracer:
             with _cvar:
                 _cvar.notify_all()
 
-    def check_main_thread_interrupt_support(self):
-        self._engine.check_main_thread_interrupt_support()
+    def check_main_thread_interrupt_support(self, policy: str):
+        self._engine.check_main_thread_interrupt_support(policy)
 
-    def interrupt_main_thread(self, acknowledge: Callable[[], None]):
-        interrupt = self._engine.prepare_main_thread_interrupt()
+    def interrupt_main_thread(self, acknowledge: Callable[[], None], signum: int):
+        interrupt = self._engine.prepare_main_thread_interrupt(signum)
         try:
             # Acknowledgement can let the client create a new stop immediately.
             with _cvar:

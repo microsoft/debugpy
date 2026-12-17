@@ -63,21 +63,21 @@ class TracingEngine(ABC):
         finally:
             self.resume_current_thread_tracing(previous)
 
-    def check_main_thread_interrupt_support(self) -> None:
+    def check_main_thread_interrupt_support(self, policy: str) -> None:
         try:
             from debugpy.server.tracing import _interrupt  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
-                'onTerminate: "KeyboardInterrupt" requires the native interruption '
+                f'onTerminate: "{policy}" requires the native interruption '
                 "helper. Rebuild or reinstall debugpy for this Python interpreter."
             ) from exc
 
-    def prepare_main_thread_interrupt(self) -> MainThreadInterrupt:
+    def prepare_main_thread_interrupt(self, signum: int) -> MainThreadInterrupt:
         from debugpy.server.tracing import _interrupt
         from debugpy.server.tracing.interrupts import MainThreadInterrupt
 
         self.cancel_main_thread_interrupt()
-        request = MainThreadInterrupt(self)
+        request = MainThreadInterrupt(self, signum)
         _interrupt.queue(request)
         self._main_thread_interrupt = request
         return request

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from debugpy.common import log
 from debugpy.common._real_threading import (
@@ -20,8 +20,9 @@ if TYPE_CHECKING:
 class MainThreadInterrupt:
     """Keep preparation, acknowledgement, delivery, and cancellation distinct."""
 
-    def __init__(self, engine: TracingEngine):
+    def __init__(self, engine: TracingEngine, signum: int):
         self._engine = engine
+        self._signum = signum
         self._lock = RealCondition()
         self._dispatch_lock = _real_rlock()
         self._cancelled = False
@@ -71,14 +72,14 @@ class MainThreadInterrupt:
         if tracer is not None:
             tracer.wake_thread_reaper()
 
-    def _claim(self) -> bool | None:
+    def _claim(self) -> int | Literal[False] | None:
         with self._lock:
             if self._cancelled:
                 return None
             if not self._armed or self._engine.is_current_thread_tracing_suspended():
                 return False
             self._cancelled = True
-            return True
+            return self._signum
 
     def _failed(self, error: BaseException) -> None:
         self.cancel()

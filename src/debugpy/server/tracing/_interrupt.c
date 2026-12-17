@@ -4,6 +4,10 @@
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <signal.h>
+#ifndef MS_WINDOWS
+#include <unistd.h>
+#endif
 
 static int deliver_interrupt(void *arg);
 
@@ -77,7 +81,7 @@ deliver_interrupt(void *arg)
 {
     PyObject *request = (PyObject *)arg;
     PyObject *ready, *released;
-    int interrupt = 0;
+    long signum = 0;
     if (PyThreadState_Get()->tracing != 0) {
 #if defined(Py_GIL_DISABLED) || PY_VERSION_HEX >= 0x030E0000
         /* Free-threaded and CPython 3.14+ pending-call delivery can safely
@@ -119,7 +123,7 @@ deliver_interrupt(void *arg)
     /* A Python pending-call callback cannot raise without losing its exception
      * at the ctypes boundary. A trace callback cannot raise without losing the
      * trace hook. Keep this boundary native, and wait for both engines to leave
-     * their runtime callback before asking Python to process SIGINT.
+     * their runtime callback before delivering the signal.
      */
     ready = call_request(request, "_claim", NULL);
     if (ready == NULL) {
@@ -131,13 +135,20 @@ deliver_interrupt(void *arg)
         defer_interrupt(request);
         goto done;
     }
-    if (ready != Py_True && ready != Py_None) {
-        Py_DECREF(ready);
-        PyErr_SetString(PyExc_TypeError, "Interruption readiness must be bool or None");
-        report_failure(request);
-        goto done;
+    if (ready != Py_None) {
+        signum = PyLong_AsLong(ready);
+        if (signum != SIGINT
+#ifndef MS_WINDOWS
+            && signum != SIGTERM
+#endif
+        ) {
+            signum = 0;
+            if (!PyErr_Occurred()) {
+                PyErr_SetString(PyExc_ValueError, "Unsupported interruption signal");
+            }
+            report_failure(request);
+        }
     }
-    interrupt = ready == Py_True;
     Py_DECREF(ready);
 
 done:
@@ -145,16 +156,22 @@ done:
     released = call_request(lock, "release", NULL);
     if (released == NULL) {
         report_failure(request);
-        interrupt = 0;
+        signum = 0;
     }
     Py_XDECREF(released);
     Py_DECREF(lock);
-    Py_DECREF(request);
-    if (interrupt) {
+    if (signum == SIGINT) {
         PyErr_SetInterrupt();
-        return PyErr_CheckSignals();
     }
-    return 0;
+#ifndef MS_WINDOWS
+    else if (signum == SIGTERM && kill(getpid(), SIGTERM) < 0) {
+        PyErr_SetFromErrno(PyExc_OSError);
+        report_failure(request);
+        signum = 0;
+    }
+#endif
+    Py_DECREF(request);
+    return signum != 0 ? PyErr_CheckSignals() : 0;
 }
 
 static PyObject *
@@ -193,7 +210,7 @@ static PyModuleDef_Slot slots[] = {
 static struct PyModuleDef module = {
     PyModuleDef_HEAD_INIT,
     "_interrupt",
-    "Deliver SIGINT outside debugger tracing callbacks.",
+    "Deliver a termination signal outside debugger tracing callbacks.",
     0,
     methods,
     slots,

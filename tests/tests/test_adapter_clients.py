@@ -28,7 +28,7 @@ import pytest
 import debugpy
 from debugpy import common
 from debugpy.adapter import clients, components, launchers, servers, sessions
-from debugpy.common import json, messaging
+from debugpy.common import configuration, json, messaging
 from debugpy.common import pid_attach
 
 
@@ -858,7 +858,7 @@ def test_launcher_preserves_application_gevent_environment(
 
 @pytest.mark.parametrize("command", ["launch", "attach"])
 @pytest.mark.parametrize(
-    "value", [True, False, None, 1, [], {}, "", "keyboardinterrupt"]
+    "value", [True, False, None, 1, [], {}, "", "keyboardinterrupt", "SIGKILL"]
 )
 def test_invalid_termination_policy_is_rejected(monkeypatch, command, value):
     spawn = Mock()
@@ -876,6 +876,40 @@ def test_invalid_termination_policy_is_rejected(monkeypatch, command, value):
     with pytest.raises(messaging.InvalidMessageError, match="onTerminate"):
         getattr(client, command + "_request")(request)
     spawn.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "command,platform,extra,diagnostic",
+    [
+        ("launch", "nt", {}, "only supported on POSIX"),
+        ("attach", "posix", {"processId": 123}, "only supported for debug launches"),
+        ("launch", "posix", {"noDebug": True}, "only supported for debug launches"),
+    ],
+)
+def test_sigterm_policy_rejects_unsupported_sessions(
+    monkeypatch, command, platform, extra, diagnostic
+):
+    monkeypatch.setattr(configuration, "os", SimpleNamespace(name=platform))
+    spawn = Mock()
+    monkeypatch.setattr(launchers, "spawn_debuggee", spawn)
+    channel = messaging.JsonMessageChannel(
+        SimpleNamespace(name="test", write_json=Mock())
+    )
+    client = _make_client()
+    client._initialize_request = object()
+    client.session.launcher = None
+    request = messaging.Request(
+        channel,
+        1,
+        command,
+        messaging.MessageDict(None, {"onTerminate": "SIGTERM", **extra}),
+    )
+    request.arguments.message = request
+
+    with pytest.raises(messaging.InvalidMessageError, match=diagnostic):
+        getattr(client, command + "_request")(request)
+    spawn.assert_not_called()
+    assert client.start_request is None
 
 
 @pytest.mark.parametrize("command", ["launch", "attach"])
@@ -2224,6 +2258,10 @@ def test_pid_attach_connection_disconnect_during_acceptance_cleans_up_and_unbloc
 
 
 @pytest.mark.parametrize(
+    "on_terminate,expected",
+    [("SIGTERM", {}), ("KeyboardInterrupt", {"onTerminate": "KeyboardInterrupt"})],
+)
+@pytest.mark.parametrize(
     "connection_ppid,parent_pids",
     [
         pytest.param(100, {}, id="direct-child"),
@@ -2241,6 +2279,8 @@ def test_configuration_done_notifies_queued_descendant_once(
     monkeypatch,
     connection_ppid,
     parent_pids,
+    on_terminate,
+    expected,
 ):
     parent_pid = 100
     child_pid = 400
@@ -2254,6 +2294,7 @@ def test_configuration_done_notifies_queued_descendant_once(
             "name": "Parent",
             "type": "python",
             "request": "launch",
+            "onTerminate": on_terminate,
             "connect": {
                 "host": adapter_host,
                 "port": adapter_port,
@@ -2285,6 +2326,7 @@ def test_configuration_done_notifies_queued_descendant_once(
                 },
                 "subProcessId": child_pid,
                 "request": "attach",
+                **expected,
             },
         )
     ]

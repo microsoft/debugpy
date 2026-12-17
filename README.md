@@ -179,12 +179,19 @@ without exiting. A second `terminate` request forcefully stops the process;
 automatic timeout or escalation.
 
 Omitting `onTerminate`, or setting it to `"kill"`, preserves forceful Stop.
-Other values are rejected. The opt-in requires CPython and the native helper
-built for that interpreter; it does not apply to `noDebug` launches. Interruption
-is deferred until the interpreter can deliver it outside debugger callbacks,
-not necessarily at the stopped source line. Blocking native code can delay
-delivery indefinitely. Detaching cancels pending delivery, and reattachment
-starts with a fresh policy and escalation state.
+On POSIX debug launches, `onTerminate: "SIGTERM"` instead sends SIGTERM to
+the launched debuggee (not its process group). The application's SIGTERM
+handler can clean up and choose an exit status. If it handles or ignores the
+signal without exiting, a second Stop is forceful. Windows, attach requests,
+and `noDebug` launches reject `"SIGTERM"`; automatically attached subprocesses
+do not inherit it. Other values are rejected.
+
+Graceful Stop requires CPython and the native helper built for that interpreter.
+`"KeyboardInterrupt"` does not apply to `noDebug` launches. Signal delivery is
+deferred until the interpreter can deliver it outside debugger callbacks, not
+necessarily at the stopped source line. Blocking native code can delay delivery
+indefinitely. Detaching cancels pending delivery, and reattachment starts with a
+fresh policy and escalation state.
 
 `stepIn`, `next`, and `stepOut` accept `line`, `statement`, and `instruction`
 granularity. The default is `line`; `statement` deliberately has the same

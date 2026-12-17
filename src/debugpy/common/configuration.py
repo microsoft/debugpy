@@ -5,8 +5,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Literal
+import os
+from typing import TYPE_CHECKING, Literal
 
+from debugpy.common import json
+
+if TYPE_CHECKING:
+    from debugpy.common.messaging import Request
 
 GUI_OPTIONS = {
     "qt": ("none", "auto", "pyside6", "pyqt6"),
@@ -15,6 +20,22 @@ GUI_OPTIONS = {
 
 DictKeyOrder = Literal["insertion", "sorted"]
 DICT_KEY_ORDER_OPTIONS: tuple[DictKeyOrder, ...] = ("insertion", "sorted")
+
+
+def parse_on_terminate(request: Request) -> str:
+    policy = request(
+        "onTerminate", json.enum("kill", "KeyboardInterrupt", "SIGTERM", optional=True)
+    )
+    if policy == "SIGTERM":
+        if request.command != "launch" or request("noDebug", json.default(False)):
+            raise request.isnt_valid(
+                'onTerminate: "SIGTERM" is only supported for debug launches'
+            )
+        if os.name != "posix":
+            raise request.isnt_valid(
+                'onTerminate: "SIGTERM" is only supported on POSIX'
+            )
+    return policy
 
 
 def validate_gui_option(name: str, value: object) -> str:

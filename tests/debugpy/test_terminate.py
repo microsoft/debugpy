@@ -2,6 +2,8 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import os
+
 import psutil
 import pytest
 
@@ -15,6 +17,51 @@ _cli_sessions = [
     runners.attach_connect["cli"],
     runners.attach_listen["cli"],
 ]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGTERM Stop requires POSIX")
+@pytest.mark.parametrize("stopped", [False, True], ids=["running", "breakpoint"])
+def test_sigterm_stop_runs_handler_and_reports_exit_status(
+    pyfile, stopped, tracing_backend
+):
+    @pyfile
+    def code_to_debug():
+        import signal
+        import sys
+        import threading
+        import time
+
+        import debuggee
+        from debuggee import backchannel
+
+        def handle_sigterm(number, frame):
+            assert number == signal.SIGTERM
+            assert threading.current_thread() is threading.main_thread()
+            print("SIGTERM handler ran", flush=True)
+            sys.exit(23)
+
+        debuggee.setup()
+        signal.signal(signal.SIGTERM, handle_sigterm)
+        backchannel.send("ready")
+        while True:
+            time.sleep(0.01)  # @before
+
+    with debug.Session() as session:
+        session.expected_exit_code = some.int
+        session.config.update({"onTerminate": "SIGTERM", "subProcess": False})
+        backchannel = session.open_backchannel()
+        run = runners.launch["internalConsole"]
+        with run(session, targets.Program(code_to_debug)):
+            if stopped:
+                session.set_breakpoints(code_to_debug, ["before"])
+        assert backchannel.receive() == "ready"
+        if stopped:
+            session.wait_for_stop("breakpoint")
+
+        session.request("terminate")
+        session.wait_for_exit()
+        assert session.all_events("exited") == [{"exitCode": 23}]
+        assert session.output("stdout") == "SIGTERM handler ran\n"
 
 
 def _debuggee_process(session, spawned_process):

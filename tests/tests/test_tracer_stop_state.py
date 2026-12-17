@@ -3,6 +3,7 @@
 # for license information.
 
 import importlib
+import signal
 import sys
 import threading
 from types import SimpleNamespace
@@ -73,7 +74,7 @@ def test_armed_interrupt_blocks_only_main_thread_breakpoint_stops(monkeypatch, r
     main, peer = _make_thread(1), _make_thread(2)
     send = Mock()
     tracer = _notification_tracer(monkeypatch, [main, peer], send)
-    interrupt = MainThreadInterrupt(tracer._engine)
+    interrupt = MainThreadInterrupt(tracer._engine, signal.SIGINT)
     monkeypatch.setattr(tracer._engine, "_main_thread_interrupt", interrupt)
     monkeypatch.setattr(
         tracer._engine, "is_current_thread_tracing_suspended", lambda: False
@@ -100,7 +101,7 @@ def test_armed_interrupt_blocks_only_main_thread_breakpoint_stops(monkeypatch, r
     send.assert_called_once()
 
     if release == "claim":
-        assert interrupt._claim() is True
+        assert interrupt._claim() == signal.SIGINT
     else:
         interrupt.cancel()
     assert tracer._begin_stop(main, "breakpoint", all_threads=False) is not None

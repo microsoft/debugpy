@@ -4,6 +4,7 @@
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -46,7 +47,7 @@ def adapter(monkeypatch):
 
 def test_first_termination_preserves_session_state(adapter):
     message = request("terminate")
-    adapter._tracer.interrupt_main_thread.side_effect = lambda acknowledge: (
+    adapter._tracer.interrupt_main_thread.side_effect = lambda acknowledge, signum: (
         acknowledge()
     )
     adapter.terminate_request(message)
@@ -61,7 +62,7 @@ def test_first_termination_preserves_session_state(adapter):
 def test_failed_preparation_does_not_acknowledge_or_consume_attempt(adapter):
     message = request("terminate")
 
-    def fail_before_acknowledgement(acknowledge):
+    def fail_before_acknowledgement(acknowledge, signum):
         assert message.response is None
         raise RuntimeError("queue full")
 
@@ -127,19 +128,20 @@ def test_interruption_waits_for_acknowledgement_and_evaluation():
     engine = SimpleNamespace(
         is_current_thread_tracing_suspended=Mock(return_value=False)
     )
-    interrupt = MainThreadInterrupt(engine)
+    interrupt = MainThreadInterrupt(engine, signal.SIGINT)
     assert interrupt._claim() is False
     interrupt.arm()
     engine.is_current_thread_tracing_suspended.return_value = True
     assert interrupt._claim() is False
     engine.is_current_thread_tracing_suspended.return_value = False
-    assert interrupt._claim() is True
+    assert interrupt._claim() == signal.SIGINT
     assert interrupt._claim() is None
 
 
 def test_cancelled_interruption_cannot_be_rearmed():
     interrupt = MainThreadInterrupt(
-        SimpleNamespace(is_current_thread_tracing_suspended=lambda: False)
+        SimpleNamespace(is_current_thread_tracing_suspended=lambda: False),
+        signal.SIGINT,
     )
     interrupt.cancel()
     interrupt.arm()
@@ -149,7 +151,8 @@ def test_cancelled_interruption_cannot_be_rearmed():
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires fork")
 def test_fork_cancellation_preserves_owned_dispatch_lock():
     interrupt = MainThreadInterrupt(
-        SimpleNamespace(is_current_thread_tracing_suspended=lambda: False)
+        SimpleNamespace(is_current_thread_tracing_suspended=lambda: False),
+        signal.SIGINT,
     )
     with interrupt._dispatch_lock:
         interrupt.cancel_after_fork()
@@ -189,9 +192,9 @@ def test_interruption_does_not_resume_a_new_stop(monkeypatch, stopped, when):
 
     interrupt = Mock(arm=arm)
     monkeypatch.setattr(
-        coordinator._engine, "prepare_main_thread_interrupt", lambda: interrupt
+        coordinator._engine, "prepare_main_thread_interrupt", lambda signum: interrupt
     )
-    coordinator.interrupt_main_thread(acknowledge)
+    coordinator.interrupt_main_thread(acknowledge, signal.SIGINT)
     assert coordinator._active_stop_token is subsequent_stop
 
 
@@ -205,7 +208,7 @@ def test_queue_failure_precedes_acknowledgement(monkeypatch):
     )
     coordinator._end_stop = Mock()
     with pytest.raises(RuntimeError, match="queue full"):
-        coordinator.interrupt_main_thread(acknowledge)
+        coordinator.interrupt_main_thread(acknowledge, signal.SIGINT)
     acknowledge.assert_not_called()
     coordinator._end_stop.assert_not_called()
     assert coordinator._engine._main_thread_interrupt is None
@@ -219,7 +222,9 @@ def test_failed_acknowledgement_cancels_prepared_interruption(monkeypatch):
     coordinator = type(tracer)()
     coordinator._end_stop = Mock()
     with pytest.raises(RuntimeError, match="closed"):
-        coordinator.interrupt_main_thread(Mock(side_effect=RuntimeError("closed")))
+        coordinator.interrupt_main_thread(
+            Mock(side_effect=RuntimeError("closed")), signal.SIGINT
+        )
     assert len(queued) == 1
     assert queued[0]._claim() is None
     assert coordinator._engine._main_thread_interrupt is None
@@ -247,7 +252,7 @@ def test_cancelling_prepared_interruption_prevents_delivery(monkeypatch):
     queue = Mock()
     monkeypatch.setattr(_interrupt, "queue", queue)
     engine = SettraceEngine(None)
-    interrupt = engine.prepare_main_thread_interrupt()
+    interrupt = engine.prepare_main_thread_interrupt(signal.SIGINT)
     interrupt.arm()
     interrupt._defer()
     engine.cancel_main_thread_interrupt()
@@ -262,7 +267,8 @@ def test_arming_retries_a_deferred_interruption_once(monkeypatch):
     queue = Mock()
     monkeypatch.setattr(_interrupt, "queue", queue)
     interrupt = MainThreadInterrupt(
-        SimpleNamespace(is_current_thread_tracing_suspended=lambda: False)
+        SimpleNamespace(is_current_thread_tracing_suspended=lambda: False),
+        signal.SIGINT,
     )
     interrupt._defer()
     interrupt.arm()
@@ -276,7 +282,8 @@ def test_deferred_interruption_wakes_housekeeping():
         SimpleNamespace(
             _tracer=SimpleNamespace(wake_thread_reaper=wake),
             is_current_thread_tracing_suspended=lambda: False,
-        )
+        ),
+        signal.SIGINT,
     )
     interrupt._defer()
     wake.assert_called_once_with()
@@ -320,7 +327,8 @@ def test_retry_queue_failure_cancels_and_reports_error(monkeypatch):
     monkeypatch.setattr(_interrupt, "queue", queue)
     monkeypatch.setattr("debugpy.server.tracing.interrupts.log.error", report)
     interrupt = MainThreadInterrupt(
-        SimpleNamespace(is_current_thread_tracing_suspended=lambda: False)
+        SimpleNamespace(is_current_thread_tracing_suspended=lambda: False),
+        signal.SIGINT,
     )
     interrupt.arm()
     interrupt._defer()
@@ -339,7 +347,7 @@ def test_missing_native_helper_reports_rebuild_requirement(monkeypatch):
     monkeypatch.delattr(tracing, "_interrupt", raising=False)
     monkeypatch.setitem(sys.modules, "debugpy.server.tracing._interrupt", None)
     with pytest.raises(RuntimeError, match="Rebuild or reinstall"):
-        SettraceEngine(None).check_main_thread_interrupt_support()
+        SettraceEngine(None).check_main_thread_interrupt_support("KeyboardInterrupt")
 
 
 @pytest.mark.parametrize("hook", ["trace", "profile"])
@@ -409,7 +417,9 @@ def wait_for_outcome():
 
 set_hook = getattr(sys, "set" + sys.argv[2])
 get_hook = getattr(sys, "get" + sys.argv[2])
-request = Request(SimpleNamespace(is_current_thread_tracing_suspended=lambda: False))
+request = Request(
+    SimpleNamespace(is_current_thread_tracing_suspended=lambda: False), signal.SIGINT
+)
 request.arm()
 if sys.argv[3] == "handler":
     signal.signal(signal.SIGINT, handler)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import io
 import os
+import signal
 import sys
 import threading
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from debugpy.common import json, log, messaging, sockets
 from debugpy.common._real_threading import RealCondition
 from debugpy.common.configuration import (
     DictKeyOrder,
+    parse_on_terminate,
     validate_adjust_breakpoint_lines,
     validate_dict_key_order,
     validate_integration_options,
@@ -558,12 +560,10 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         except ValueError as exc:
             raise request.isnt_valid("{0}", str(exc))
 
-        on_terminate = request(
-            "onTerminate", json.enum("kill", "KeyboardInterrupt", optional=True)
-        )
-        if on_terminate == "KeyboardInterrupt":
+        on_terminate = parse_on_terminate(request)
+        if on_terminate != "kill":
             try:
-                self._tracer.check_main_thread_interrupt_support()
+                self._tracer.check_main_thread_interrupt_support(on_terminate)
             except RuntimeError as exc:
                 raise request.cant_handle("{0}", str(exc))
 
@@ -947,7 +947,7 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
             channel.close()
 
     def terminate_request(self, request: Request):
-        if self._on_terminate == "KeyboardInterrupt":
+        if self._on_terminate != "kill":
             if self._interrupt_requested:
                 self._terminate_process(request)
                 return
@@ -957,7 +957,10 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
                 self._interrupt_requested = True
 
             try:
-                self._tracer.interrupt_main_thread(acknowledge)
+                signum = (
+                    signal.SIGTERM if self._on_terminate == "SIGTERM" else signal.SIGINT
+                )
+                self._tracer.interrupt_main_thread(acknowledge, signum)
             except RuntimeError as exc:
                 if request.response is not None:
                     raise

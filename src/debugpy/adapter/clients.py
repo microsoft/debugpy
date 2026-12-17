@@ -13,7 +13,7 @@ import sys
 import debugpy
 from debugpy import adapter, common
 from debugpy.common import json, log, messaging, sockets
-from debugpy.common.configuration import validate_integration_options
+from debugpy.common.configuration import parse_on_terminate, validate_integration_options
 from debugpy.common.typing import override
 from debugpy.adapter import clients, components, launchers, servers, sessions
 
@@ -227,9 +227,7 @@ class Client(components.Component):
             except ValueError as exc:
                 raise request.isnt_valid("{0}", str(exc))
 
-            on_terminate = request(
-                "onTerminate", json.enum("kill", "KeyboardInterrupt", optional=True)
-            )
+            on_terminate = parse_on_terminate(request)
             no_debug = request("noDebug", json.default(False))
             if request.command == "attach" and no_debug:
                 raise request.isnt_valid('"noDebug" is not supported for "attach"')
@@ -245,7 +243,7 @@ class Client(components.Component):
             if self.session.profile is not None and self.session.profile is not profile:
                 raise request.isnt_valid("Session is already started")
             self._forward_terminate_request = (
-                on_terminate == "KeyboardInterrupt" and not no_debug
+                on_terminate != "kill" and not no_debug
             )
 
             self.session.debug_options = debug_options = set(
@@ -929,6 +927,8 @@ class Client(components.Component):
                 "pythonArgs",
             ):
                 body.pop(key, None)
+            if body.get("onTerminate") == "SIGTERM":
+                del body["onTerminate"]
 
             # Label the subprocess with its multiprocessing process name when
             # meaningful, e.g. "Process-1 [1234]". See microsoft/debugpy#1377.
