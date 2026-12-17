@@ -589,6 +589,12 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
 
         # Set up path mapping early — before setBreakpoints is called
         path_mappings = request("pathMappings", json.array(), optional=True)
+        client_mappings_supplied = "pathMappings" in request.arguments
+        if not client_mappings_supplied:
+            path_mappings = api._config["pathMappings"]
+        remote_root = api.session_remote_root()
+        if remote_root and not path_mappings and not client_mappings_supplied:
+            path_mappings = [{"localRoot": os.getcwd(), "remoteRoot": "."}]
         client_os = request("clientOS", str, optional=True)
         if client_os == ():
             client_os = self._debugger_properties.client_os
@@ -603,11 +609,13 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
             raise request.isnt_valid("{0}", str(exc))
         client_os = properties.client_os
         path_mapper = None
-        if path_mappings != () and path_mappings:
+        if path_mappings:
             from debugpy.server.path_mapping import PathMapper
 
             try:
-                path_mapper = PathMapper(path_mappings, client_os=client_os)
+                path_mapper = PathMapper(
+                    path_mappings, client_os=client_os, remote_root=remote_root
+                )
             except ValueError as exc:
                 raise request.isnt_valid("{0}", str(exc))
 

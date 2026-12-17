@@ -7,8 +7,10 @@ from pathlib import PurePosixPath, PureWindowsPath
 
 import pytest
 
+import debugpy
 import tests
 from tests import debug, test_data
+from debugpy.common import json
 from tests.debug import runners, targets
 from tests.patterns import some
 from tests.timeline import Event
@@ -58,6 +60,143 @@ def test_with_dot_remote_root(pyfile, long_tmpdir, target, run):
             expected_frames=[some.dap.frame(some.dap.source(path_local), line="bp")],
         )
 
+        session.request_continue()
+
+
+@pytest.mark.parametrize(
+    "method,client_mapping,server_setting",
+    [
+        (method, client_mapping, "pathMappings")
+        for method in ("api", "cli")
+        for client_mapping in ("omitted", "explicit", "empty")
+    ]
+    + [
+        ("api", "omitted", "remoteRoot"),
+        ("api", "dot", "remoteRoot"),
+        ("api", "explicit", "remoteRoot"),
+        ("api", "empty", "remoteRoot"),
+        ("cli", "dot", "remoteRoot"),
+        ("env", "dot", "DEBUGPY_REMOTE_ROOT"),
+        ("env", "dot", "PYDEVD_REMOTE_ROOT"),
+    ],
+)
+def test_server_path_mappings_with_separate_cwd(
+    pyfile, long_tmpdir, method, client_mapping, server_setting, tracing_backend
+):
+    @pyfile
+    def code_to_debug():
+        import os
+
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+        backchannel.send(os.getcwd())
+        backchannel.send(os.path.abspath(__file__))
+        print("sandbox")  # @bp
+
+    project = long_tmpdir.mkdir("project")
+    sandbox = long_tmpdir.mkdir("sandbox")
+    override = long_tmpdir.mkdir("override")
+    project_file = project / "code_to_debug.py"
+    sandbox_file = sandbox / "code_to_debug.py"
+    code_to_debug.copy(project_file)
+    code_to_debug.copy(sandbox_file)
+    if server_setting == "pathMappings":
+        startup = {
+            "pathMappings": [{"localRoot": str(project), "remoteRoot": str(sandbox)}]
+        }
+    elif server_setting == "remoteRoot":
+        startup = {"remoteRoot": str(sandbox)}
+    else:
+        startup = {}
+    line = code_to_debug.lines["bp"]
+
+    with debug.Session() as session:
+        session.exit_code_unavailable = "API attach does not own the entry point."
+        if client_mapping == "explicit":
+            session.config["pathMappings"] = [
+                {"localRoot": str(override), "remoteRoot": str(sandbox)}
+            ]
+        elif client_mapping == "dot":
+            session.config["pathMappings"] = [
+                {"localRoot": str(project), "remoteRoot": "."}
+            ]
+        elif client_mapping == "empty":
+            session.config["pathMappings"] = []
+        backchannel = session.open_backchannel()
+        if method == "env":
+            session.spawn_debuggee.env[server_setting] = str(sandbox)
+        if method != "cli":
+            setup = f"""
+import debugpy
+debugpy.configure({startup!r})
+debugpy.listen(("127.0.0.1", 0))
+debugpy.wait_for_client()
+"""
+            session.spawn_debuggee([sandbox_file], cwd=project, setup=setup)
+        else:
+            (name, value), = startup.items()
+            session.spawn_debuggee(
+                [
+                    os.path.dirname(debugpy.__file__),
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--wait-for-client",
+                    "--configure-" + name,
+                    json.dumps(value) if isinstance(value, list) else value,
+                    sandbox_file,
+                ],
+                cwd=project,
+            )
+        session.expect_server_socket()
+        host, port = session.wait_for_adapter_socket()
+        session.config["connect"] = {"host": host, "port": port}
+        session.connect_to_adapter((host, port))
+        with session.request_attach():
+            assert ("pathMappings" in session.config) == (client_mapping != "omitted")
+            if client_mapping == "explicit":
+                breakpoint_path = override / "code_to_debug.py"
+            elif client_mapping == "empty":
+                breakpoint_path = sandbox_file
+            else:
+                breakpoint_path = project_file
+            (bp,) = session.set_breakpoints(breakpoint_path, [line])
+            assert bp["verified"]
+            assert some.path(bp["source"]["path"]) == breakpoint_path
+
+        assert some.path(backchannel.receive()) == project
+        assert some.path(backchannel.receive()) == sandbox_file
+        stop = session.wait_for_stop("breakpoint")
+        assert stop.frames[0]["line"] == line
+        assert some.path(stop.frames[0]["source"]["path"]) == breakpoint_path
+        if client_mapping != "empty":
+            assert stop.frames[0]["source"]["sourceReference"] == 0
+        session.request_continue()
+
+
+def test_attach_without_server_or_client_path_mappings(pyfile, long_tmpdir):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+        backchannel.send("ready")
+        print("ordinary")  # @bp
+
+    project = long_tmpdir.mkdir("project")
+    source = project / "code_to_debug.py"
+    code_to_debug.copy(source)
+    with debug.Session() as session:
+        backchannel = session.open_backchannel()
+        with runners.attach_connect["api"](session, targets.Program(source)):
+            assert "pathMappings" not in session.config
+            (bp,) = session.set_breakpoints(source, [code_to_debug.lines["bp"]])
+            assert bp["verified"]
+        assert backchannel.receive() == "ready"
+        stop = session.wait_for_stop("breakpoint")
+        assert some.path(stop.frames[0]["source"]["path"]) == source
         session.request_continue()
 
 

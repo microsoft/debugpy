@@ -106,6 +106,35 @@ def test_remote_root_dot_resolves_to_cwd(tmp_path):
     assert mapper.remote_to_local(remote_file) == str(local_root / "mod.py")
 
 
+def test_server_remote_root_replaces_only_dot_and_preserves_mapping_order(tmp_path):
+    local_root = str(tmp_path / "project")
+    sandbox = tmp_path / "sandbox"
+    explicit = tmp_path / "explicit"
+    mapper = PathMapper(
+        [
+            {"localRoot": local_root, "remoteRoot": "."},
+            {"localRoot": str(tmp_path / "other"), "remoteRoot": str(explicit)},
+        ],
+        remote_root=str(sandbox),
+    )
+
+    assert mapper.local_to_remote(os.path.join(local_root, "app.py")) == str(
+        sandbox / "app.py"
+    )
+    assert mapper.remote_to_local(str(sandbox / "app.py")) == os.path.join(
+        local_root, "app.py"
+    )
+    assert mapper.local_to_remote(str(tmp_path / "other" / "app.py")) == str(
+        explicit / "app.py"
+    )
+    assert mapper.remote_to_local(str(explicit / "app.py")) == str(
+        tmp_path / "other" / "app.py"
+    )
+    assert mapper.local_to_remote(os.path.join(local_root, "app.py")) != str(
+        Path.cwd() / "app.py"
+    )
+
+
 def test_remote_root_relative_subdir_resolves_to_cwd(tmp_path):
     # Regression coverage for https://github.com/microsoft/debugpy/pull/1803:
     # a relative remoteRoot (not just the literal ".") must be resolved to an

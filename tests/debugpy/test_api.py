@@ -765,6 +765,43 @@ def test_configure_startup_options_copies_rules(configured_defaults):
     assert configured_defaults["rules"] == [{"module": "vendor", "include": False}]
 
 
+def test_configure_startup_options_copies_path_mappings(configured_defaults):
+    mappings = [{"localRoot": "project", "remoteRoot": "sandbox"}]
+    api.configure(pathMappings=mappings)
+    mappings[0]["remoteRoot"] = "other"
+    mappings.append({"localRoot": "second", "remoteRoot": "another"})
+
+    assert configured_defaults["pathMappings"] == [
+        {"localRoot": "project", "remoteRoot": "sandbox"}
+    ]
+    assert (
+        api.parse_config_value(
+            "pathMappings",
+            '[{"localRoot":"project","remoteRoot":"sandbox"}]',
+            coerce_from_str=True,
+        )
+        == configured_defaults["pathMappings"]
+    )
+
+
+def test_configure_remote_root_and_environment_precedence(
+    configured_defaults, monkeypatch
+):
+    monkeypatch.delenv("DEBUGPY_REMOTE_ROOT", raising=False)
+    monkeypatch.delenv("PYDEVD_REMOTE_ROOT", raising=False)
+    assert api.session_remote_root() is None
+    monkeypatch.setenv("PYDEVD_REMOTE_ROOT", "legacy")
+    assert api.session_remote_root() == "legacy"
+    monkeypatch.setenv("DEBUGPY_REMOTE_ROOT", "preferred")
+    assert api.session_remote_root() == "preferred"
+    api.configure(remoteRoot="explicit")
+    assert configured_defaults["remoteRoot"] == "explicit"
+    assert api.session_remote_root() == "explicit"
+    assert api.parse_config_value("remoteRoot", "cli", coerce_from_str=True) == "cli"
+    with pytest.raises(ValueError, match="remoteRoot"):
+        api.configure(remoteRoot=123)
+
+
 @pytest.mark.parametrize(
     "name, value",
     [
@@ -781,6 +818,15 @@ def test_configure_startup_options_copies_rules(configured_defaults):
         ("rules", [{"path": "", "include": False}]),
         ("rules", [{"module": 1, "include": False}]),
         ("rules", [{"module": "vendor", "include": False, "extra": []}]),
+        ("pathMappings", {}),
+        ("pathMappings", ["project"]),
+        ("pathMappings", [{"localRoot": "project"}]),
+        ("pathMappings", [{"localRoot": "project", "remoteRoot": ""}]),
+        ("pathMappings", [{"localRoot": 1, "remoteRoot": "sandbox"}]),
+        (
+            "pathMappings",
+            [{"localRoot": "project", "remoteRoot": "sandbox", "extra": 1}],
+        ),
     ],
 )
 def test_configure_rejects_invalid_startup_options(configured_defaults, name, value):
@@ -854,6 +900,40 @@ def _session_request(adapter, command, arguments=None):
     return messaging.Request(
         adapter.channel, 1, command, messaging.MessageDict(None, arguments or {})
     )
+
+
+@pytest.mark.parametrize("command", ["launch", "attach"])
+def test_startup_path_mappings_survive_session_overrides(
+    session_adapter, configured_defaults, tmp_path, command
+):
+    adapter = session_adapter
+    project = str(tmp_path / "project")
+    sandbox = str(tmp_path / "sandbox")
+    override = str(tmp_path / "override")
+    startup = [{"localRoot": project, "remoteRoot": sandbox}]
+    explicit = [{"localRoot": override, "remoteRoot": sandbox}]
+    api.configure(pathMappings=startup)
+
+    for arguments, expected in [
+        ({}, project),
+        ({"pathMappings": explicit}, override),
+        ({"pathMappings": []}, None),
+        ({}, project),
+    ]:
+        adapter.initialize_request(_session_request(adapter, "initialize"))
+        getattr(adapter, command + "_request")(
+            _session_request(adapter, command, arguments)
+        )
+        if expected is not None:
+            assert adapter._path_mapper is not None
+            assert adapter._path_mapper.remote_to_local(
+                os.path.join(sandbox, "app.py")
+            ) == os.path.join(expected, "app.py")
+        else:
+            assert adapter._path_mapper is None
+        adapter.disconnect_request(_session_request(adapter, "disconnect"))
+        assert adapter._path_mapper is None
+        assert configured_defaults["pathMappings"] == startup
 
 
 @pytest.mark.parametrize("command", ["launch", "attach"])

@@ -787,6 +787,8 @@ python -m debugpy --listen 5678 --configure-redirectOutput true --configure-maxE
 | `redirectOutput` | Boolean | `False` | Send stdout/stderr as DAP output events during the attached session. |
 | `rules` | List of rule objects | `[]` | Include or exclude files/modules from stepping, displayed stacks, and exception stops. |
 | `maxExceptionStackFrames` | Signed integer | `0` | Limit the formatted stack in `exceptionInfo.details.stackTrace`. |
+| `pathMappings` | List of `{localRoot, remoteRoot}` objects | `[]` | Map client source paths to debuggee paths, including when the executed file is outside the debuggee's working directory. |
+| `remoteRoot` | String | `""` | Declare the debuggee's source root for client mappings that use `"."`, or map the working directory when the client provides no mappings. |
 
 An explicit DAP launch/attach property overrides the configured startup default,
 which overrides the built-in default. Explicit `False`, `0`, and `[]` are
@@ -797,6 +799,35 @@ limits. A subsequent attach resolves its settings afresh, using startup defaults
 unless the new client overrides them. Server capture does not collect or replay
 output printed before activation. Launcher-owned capture remains separate and
 is not captured a second time by the server.
+
+`pathMappings` is available to the client without preconfiguring the paths in
+its attach request. For example, a runner can set
+`debugpy.configure(pathMappings=[{"localRoot": "/work/project", "remoteRoot": "/tmp/sandbox"}])`
+before `listen()` or `connect()`. The CLI equivalent is
+`--configure-pathMappings '[{"localRoot":"/work/project","remoteRoot":"/tmp/sandbox"}]'`.
+An explicit DAP list replaces the startup list; `[]` disables it for that
+session. Mappings are applied at launch/attach, before breakpoints are set;
+relative remote roots resolve against the debuggee's working directory at that
+time, and the first matching mapping wins. A mapped sandbox file can be
+breakpointed and presented using its project path. The mapping is copied and
+remains available for subsequent attaches unless explicitly overridden.
+
+When the runner knows only the sandbox path, it can set `remoteRoot` instead
+of providing a complete mapping:
+
+```python
+debugpy.configure(remoteRoot=sandbox_path)
+```
+
+The CLI equivalent is `--configure-remoteRoot /tmp/sandbox`. The server
+environment also accepts `DEBUGPY_REMOTE_ROOT` or the compatibility spelling
+`PYDEVD_REMOTE_ROOT`; an explicit non-empty API/CLI value takes precedence.
+With VS Code's usual `{"localRoot": "...", "remoteRoot": "."}` mapping, `"."`
+resolves to the configured sandbox rather than to the debuggee's working
+directory. If the client omits mappings, the server maps its working directory
+to the sandbox. Explicit client mappings to other roots, and an explicit empty
+list, still take precedence; a server root does not override those choices.
+Relative `remoteRoot` values resolve against the working directory at attach.
 
 Each startup rule requires a Boolean `include` and a non-empty string `path`
 or `module`; other keys are rejected. If both selectors are present, `path`

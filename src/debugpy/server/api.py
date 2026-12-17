@@ -121,6 +121,8 @@ _config = {
     "stopOnEntry": False,
     "redirectOutput": False,
     "rules": [],
+    "pathMappings": [],
+    "remoteRoot": "",
     "maxExceptionStackFrames": 0,
     "variablePresentation": default_variable_presentation(),
 }
@@ -175,6 +177,26 @@ def _parse_config_rules(rules):
     return result
 
 
+def _parse_config_path_mappings(mappings):
+    result = []
+    for index, mapping in enumerate(mappings):
+        prefix = "'pathMappings[{0}]'".format(index)
+        if not isinstance(mapping, dict):
+            raise ValueError("{0} must be a dict".format(prefix))
+        for key in ("localRoot", "remoteRoot"):
+            if type(mapping.get(key)) is not str or not mapping[key]:
+                raise ValueError("{0}.{1} must be a non-empty str".format(prefix, key))
+        if set(mapping) - {"localRoot", "remoteRoot"}:
+            raise ValueError(
+                "{0} has unknown properties: {1!r}".format(
+                    prefix,
+                    sorted(set(mapping) - {"localRoot", "remoteRoot"}, key=repr),
+                )
+            )
+        result.append(dict(mapping))
+    return result
+
+
 def parse_config_value(name, value, coerce_from_str=False):
     """Validate `name` and `value` against the canonical config schema.
 
@@ -195,7 +217,7 @@ def parse_config_value(name, value, coerce_from_str=False):
         try:
             if expected_type is bool:
                 value = {"true": True, "false": False}[value.lower()]
-            elif name == "rules":
+            elif name in ("rules", "pathMappings"):
                 value = json.loads(value)
             else:
                 value = expected_type(value)
@@ -205,9 +227,20 @@ def parse_config_value(name, value, coerce_from_str=False):
         raise ValueError("{0!r} must be a {1}".format(name, expected_type.__name__))
     if name == "rules":
         return _parse_config_rules(value)
+    if name == "pathMappings":
+        return _parse_config_path_mappings(value)
     if name == "variablePresentation":
         return dict(validate_variable_presentation(value))
     return value
+
+
+def session_remote_root():
+    return (
+        _config["remoteRoot"]
+        or os.environ.get("DEBUGPY_REMOTE_ROOT")
+        or os.environ.get("PYDEVD_REMOTE_ROOT")
+    )
+
 
 # This must be a global to prevent it from being garbage collected and triggering
 # https://bugs.python.org/issue37380.
