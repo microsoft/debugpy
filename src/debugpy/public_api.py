@@ -215,6 +215,20 @@ def connect(
     """
 
 
+@_api()
+def get_debugger_endpoint() -> Endpoint | None:
+    """Return the active debug adapter address as a (host, port) tuple.
+
+    After listen(), return the actual client-facing address, including
+    the assigned port if port 0 was requested. After connect(), return
+    the destination address. No access token is included.
+
+    Return None if startup has not succeeded or the endpoint has ended.
+    An attached IDE is not required: the address is available while
+    the listener or adapter connection remains active.
+    """
+
+
 @_api(cancelable=True)
 def wait_for_client() -> None:
     """Returns immediately if a client is already debugging this process.

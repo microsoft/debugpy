@@ -18,6 +18,7 @@ __all__ = [  # noqa
     "connect",
     "debug_this_thread",
     "get_cli_options",
+    "get_debugger_endpoint",
     "is_client_connected",
     "listen",
     "log_to",

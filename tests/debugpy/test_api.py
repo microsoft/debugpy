@@ -35,6 +35,7 @@ def isolate_startup_reservation(monkeypatch):
     monkeypatch.setattr(api, "_startup_owner", None)
     monkeypatch.setattr(api, "_startup_starting", False)
     monkeypatch.setattr(api, "_startup_adapter", None)
+    monkeypatch.setattr(api, "_startup_endpoint", None)
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -148,6 +149,7 @@ def test_listen_handshake_allocation(pyfile, host, allocation):
             sockets.create_server = create_server
             initial.close()
 
+        assert debugpy.get_debugger_endpoint() == endpoint
         backchannel.send(
             {"requested": port, "endpoint": endpoint, "handshake": handshake_ports}
         )
@@ -558,13 +560,14 @@ def test_listen_in_process_debug_adapter(pyfile, port_kind):
                 try:
                     debugpy.listen(requested, in_process_debug_adapter=True)
                 except OSError:
-                    pass
+                    assert debugpy.get_debugger_endpoint() is None
                 else:
                     raise AssertionError("in-process listen accepted an occupied port")
 
         address = debugpy.listen(requested, in_process_debug_adapter=True)
         assert address[0] == sockets.get_default_localhost() and address[1] > 0
         assert requested == 0 or address == requested
+        assert debugpy.get_debugger_endpoint() == address
         assert "DEBUGPY_SUBPROCESS_NOTIFY" not in os.environ
         check_listener_owns_startup()
         backchannel.send(address)
@@ -574,6 +577,7 @@ def test_listen_in_process_debug_adapter(pyfile, port_kind):
             assert debugpy.is_client_connected()
             value = iteration  # @bp
             assert not debugpy.is_client_connected()
+            assert debugpy.get_debugger_endpoint() == address
             assert "debugpy.adapter" not in sys.modules
             check_listener_owns_startup()
             backchannel.send(value)
@@ -691,6 +695,98 @@ def test_connect_returns_address(monkeypatch):
     assert result == ("127.0.0.1", 5678)
     # Sanity check that the server was actually wired up to that address.
     assert (captured["host"], captured["port"]) == ("127.0.0.1", 5678)
+
+
+def test_get_debugger_endpoint_connect_lifecycle(pyfile):
+    @pyfile
+    def code_to_debug():
+        import sys
+        import time
+
+        import debugpy
+
+        assert "debugpy.server" not in sys.modules
+        assert debugpy.get_debugger_endpoint() is None
+
+        from debuggee import backchannel
+
+        debugpy.configure(subProcess=False)
+        endpoint = ("127.0.0.1", int(sys.argv[1]))
+        assert debugpy.connect(endpoint, access_token="test-token") == endpoint
+        assert debugpy.get_debugger_endpoint() == endpoint
+        assert not debugpy.is_client_connected()
+        backchannel.send("connected")
+        assert backchannel.receive() == "closed"
+
+        deadline = time.monotonic() + 10
+        while debugpy.get_debugger_endpoint() is not None:
+            assert time.monotonic() < deadline, "endpoint survived adapter EOF"
+            time.sleep(0.01)
+        backchannel.send("inactive")
+
+    with sockets.create_server("127.0.0.1", 0, timeout=15) as listener:
+        with debug.Session() as session:
+            session.expected_exit_code = None
+            backchannel = session.open_backchannel(timeout=20)
+            session.spawn_debuggee([code_to_debug, str(listener.getsockname()[1])])
+            with listener.accept()[0]:
+                assert backchannel.receive() == "connected"
+            backchannel.send("closed")
+            assert backchannel.receive() == "inactive"
+            assert session.debuggee is not None
+            assert session.debuggee.wait(timeout=10) == 0
+
+
+def test_get_debugger_endpoint_clears_after_listener_shutdown(pyfile):
+    @pyfile
+    def code_to_debug():
+        import time
+
+        import debugpy
+        from debuggee import backchannel
+
+        debugpy.configure(subProcess=False)
+        endpoint = debugpy.listen(("127.0.0.1", 0))
+        assert endpoint[0] == "127.0.0.1" and endpoint[1] > 0
+        assert debugpy.get_debugger_endpoint() == endpoint
+        backchannel.send(endpoint)
+        assert backchannel.receive() == "detached"
+        assert debugpy.get_debugger_endpoint() == endpoint
+        backchannel.send("listening")
+        assert backchannel.receive() == "stopped"
+
+        deadline = time.monotonic() + 10
+        while debugpy.get_debugger_endpoint() is not None:
+            assert time.monotonic() < deadline, "endpoint survived listener shutdown"
+            time.sleep(0.01)
+
+    with debug.Session() as session:
+        # Check the debuggee's exit directly after detaching and stopping the broker.
+        session.expected_exit_code = None
+        backchannel = session.open_backchannel(timeout=20)
+        session.spawn_debuggee([code_to_debug])
+        host, port = backchannel.receive()
+
+        # listen() can return while the broker is still authorizing the server.
+        # Complete an attach and detach before killing the now-idle broker.
+        session.config["connect"] = {"host": host, "port": port}
+        session.expect_server_socket()
+        session.connect_to_adapter((host, port))
+        with session.request_attach():
+            pass
+        session.disconnect()
+        backchannel.send("detached")
+        assert backchannel.receive() == "listening"
+
+        tracker = session._adapter_tracker
+        tracker.check()
+        (adapter,) = tracker.processes
+        adapter.kill()
+        tracker.wait(timeout=10)
+
+        backchannel.send("stopped")
+        assert session.debuggee is not None
+        assert session.debuggee.wait(timeout=15) == 0
 
 
 def _install_fake_settrace(monkeypatch):

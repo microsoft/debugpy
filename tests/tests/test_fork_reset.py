@@ -877,6 +877,29 @@ def _forkserver_descriptor_scenario():
             os.close(selector_fd)
 
 
+def _fork_active_debugger_endpoint():
+    import debugpy
+
+    debugpy.configure(subProcess=False)
+    endpoint = debugpy.listen(("127.0.0.1", 0), in_process_debug_adapter=True)
+    assert debugpy.get_debugger_endpoint() == endpoint
+
+    pid = os.fork()
+    if pid == 0:
+        inherited = debugpy.get_debugger_endpoint()
+        if inherited is not None:
+            print(
+                f"Child inherited endpoint {inherited!r}", file=sys.stderr, flush=True
+            )
+        os._exit(0 if inherited is None else 1)
+
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, f"Forked child failed: {status}"
+    assert debugpy.get_debugger_endpoint() == endpoint
+    with socket.create_connection(endpoint, timeout=5):
+        pass
+
+
 def _run_fork_scenario(scenario, *args):
     process = subprocess.Popen(
         [
@@ -908,6 +931,11 @@ def _run_fork_scenario(scenario, *args):
 )
 def test_fork_while_debugger_state_is_owned_preserves_parent(held_state):
     _run_fork_scenario(_fork_scenario, held_state)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX os.fork")
+def test_forked_child_does_not_report_parent_debugger_endpoint():
+    _run_fork_scenario(_fork_active_debugger_endpoint)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX os.fork")

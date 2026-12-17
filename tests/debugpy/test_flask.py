@@ -491,11 +491,13 @@ def test_flask_reloader_reuses_api_listener(pyfile, tracing_backend, ephemeral):
             else:
                 raise AssertionError("Independent listen call unexpectedly succeeded")
 
+        assert debugpy.get_debugger_endpoint() is None
         if child:
             assert_duplicate((requested[0], 1))
             assert_duplicate(requested, in_process_debug_adapter=True)
         endpoint = debugpy.listen(requested)
         assert_duplicate(requested)
+        assert debugpy.get_debugger_endpoint() == endpoint
 
         if child:
             assert endpoint == ("127.0.0.1", int(os.environ["TEST_CLIENT_PORT"]))

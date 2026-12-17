@@ -261,6 +261,7 @@ _startup_lock = threading.Lock()
 _startup_owner = None
 _startup_starting = False
 _startup_adapter = None
+_startup_endpoint: tuple[str, int] | None = None
 _in_process_listener: socket.socket | None = None
 _reloader_listener: tuple[Adapter, tuple[str, int], tuple[str, int]] | None = None
 _pid_attach_context = None
@@ -272,6 +273,7 @@ PID_ATTACH_VERSION = _pid_attach_gate.VERSION
 
 def _reset_startup_after_fork():
     global _startup_lock, _startup_owner, _startup_starting, _startup_adapter
+    global _startup_endpoint
     global _pid_attach_context, _pid_attach_receipt, _pid_attach_error
     global _pid_attach_reserving, _in_process_listener, _reloader_listener
     if _in_process_listener is not None:
@@ -282,6 +284,7 @@ def _reset_startup_after_fork():
     _startup_owner = None
     _startup_starting = False
     _startup_adapter = None
+    _startup_endpoint = None
     _reloader_listener = None
     _pid_attach_context = _pid_attach_receipt = _pid_attach_error = None
     _pid_attach_reserving = False
@@ -624,6 +627,7 @@ def _normalize_debug_address(address):
 def _starts_debugging(func, *, reloader_replay=False):
     def debug(address, **kwargs):
         global _startup_owner, _startup_starting, _reloader_listener
+        global _startup_endpoint
         replay = _reloader_listener if reloader_replay else None
         if (
             replay is not None
@@ -644,6 +648,7 @@ def _starts_debugging(func, *, reloader_replay=False):
                         and not adapter.channel._closed
                     ):
                         _reloader_listener = None
+                        _startup_endpoint = published
                         return published
         with _startup_lock:
             coordinated = (
@@ -674,7 +679,9 @@ def _starts_debugging(func, *, reloader_replay=False):
                 )
             _startup_owner = threading.current_thread()
             _startup_starting = True
+            _startup_endpoint = None
 
+        endpoint = None
         try:
             ensure_logging()
             log_kwargs = kwargs.copy()
@@ -687,11 +694,14 @@ def _starts_debugging(func, *, reloader_replay=False):
                 "suspend": False,
                 "patch_multiprocessing": _config.get("subProcess", True),
             }
-            return func(address, settrace_kwargs, **kwargs)
+            endpoint = func(address, settrace_kwargs, **kwargs)
+            return endpoint
         except Exception:
             log.reraise_exception("{0}() failed:", func.__name__, level="info")
         finally:
             with _startup_lock:
+                if not kwargs.get("_subprocess_bootstrap", False):
+                    _startup_endpoint = endpoint
                 _startup_starting = False
                 if (
                     not coordinated
@@ -990,6 +1000,18 @@ def connect(
     # (microsoft/debugpy#1529). connect() always uses the address passed in, so
     # echo it back.
     return host, port
+
+
+def get_debugger_endpoint() -> tuple[str, int] | None:
+    with _startup_lock:
+        if _in_process_listener is not None:
+            if _in_process_listener.fileno() != -1:
+                return _startup_endpoint
+        elif _startup_adapter is not None and not _startup_adapter.channel._closed:
+            # A DAP disconnect can clear Adapter.instance but leave this
+            # transport open for reattach.
+            return _startup_endpoint
+        return None
 
 
 class wait_for_client:

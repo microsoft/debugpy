@@ -1050,6 +1050,18 @@ debugpy.listen(5678)
 ...
 ```
 
+### Reading the active debugger endpoint
+
+Call `debugpy.get_debugger_endpoint()` to retrieve the active `(host, port)`
+without keeping the startup return value. After `listen()`, it returns the
+address clients can connect to, including the port assigned for `listen(0)`.
+After `connect()`, it returns the destination address. It never includes an
+access token.
+
+It returns `None` before successful startup or after the underlying listener
+or adapter connection ends. An IDE disconnect does not clear the address if
+the endpoint remains available for reattach.
+
 ### Waiting for the client to attach
 Use the `debugpy.wait_for_client()` function to block program execution until the client is attached.
 ```python
