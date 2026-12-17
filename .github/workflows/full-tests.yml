@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest, windows-11-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
         group:
           - name: core
@@ -118,13 +118,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-          architecture: ${{ matrix.os == 'windows-11-arm' && 'arm64' || '' }}
+          architecture: ${{ (matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm') && 'arm64' || '' }}
           allow-prereleases: true
 
-      - name: Verify Windows ARM64 Python
-        if: matrix.os == 'windows-11-arm'
+      - name: Verify native ARM64 Python
+        if: matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm'
         shell: python
         env:
+          EXPECTED_PYTHON_PLATFORM: ${{ matrix.os == 'windows-11-arm' && 'win-arm64' || 'linux-aarch64' }}
           EXPECTED_FREE_THREADED: ${{ endsWith(matrix.python-version, 't') }}
         run: |
           import os
@@ -138,8 +139,9 @@ jobs:
           print(f"Py_GIL_DISABLED: {sysconfig.get_config_var('Py_GIL_DISABLED')}")
           if hasattr(sys, "_is_gil_enabled"):
               print(f"GIL enabled: {sys._is_gil_enabled()}")
-          if sysconfig.get_platform() != "win-arm64":
-              raise RuntimeError("Expected native Windows ARM64 Python")
+          expected_platform = os.environ["EXPECTED_PYTHON_PLATFORM"]
+          if os.environ["RUNNER_ARCH"] != "ARM64" or sysconfig.get_platform() != expected_platform:
+              raise RuntimeError(f"Expected {expected_platform} Python on an ARM64 runner")
           expected_free_threaded = os.environ["EXPECTED_FREE_THREADED"] == "true"
           if bool(sysconfig.get_config_var("Py_GIL_DISABLED")) != expected_free_threaded:
               raise RuntimeError("Unexpected free-threading configuration")

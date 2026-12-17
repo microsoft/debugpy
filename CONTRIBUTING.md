@@ -159,6 +159,11 @@ the appropriate group in all applicable `full-tests*.yml` workflows, and
 consider whether it belongs in a smoke-test group in `ci.yml`. Leave a file out
 only when there is a deliberate reason, such as a platform-specific test.
 
+The full test matrix runs all test groups on native Linux ARM64
+(`ubuntu-24.04-arm`), including the free-threaded Python lanes. The ARMv7
+helper check under QEMU in the native attach workflow is separate: it does not
+run the full debugger suite or validate an ARMv7 wheel.
+
 ### CI wheel builds
 
 The [native attach workflow](.github/workflows/attach_to_process.yml) builds and
