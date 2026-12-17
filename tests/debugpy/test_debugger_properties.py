@@ -2,8 +2,10 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
-import pytest
 import sys
+from pathlib import Path
+
+import pytest
 
 import tests
 from debugpy.common import messaging
@@ -19,6 +21,10 @@ RUNNERS = runners.with_tracing_backends(
 )
 if hasattr(sys, "monitoring"):
     RUNNERS.append((runners.attach_connect["cli"], "settrace"))
+
+LIFECYCLE_RUNNERS = [(runners.attach_connect["cli"], "settrace")]
+if hasattr(sys, "monitoring"):
+    LIFECYCLE_RUNNERS.append((runners.attach_connect["cli"], "monitoring"))
 
 # Sanitized stock VS 18.7 / debugpy 1.8.20 launch and attach traffic.
 VS_PROPERTIES = {
@@ -41,6 +47,204 @@ VS_PROPERTIES = {
 
 def properties(session, **arguments):
     assert session.request("setDebuggerProperty", arguments) == {}
+
+
+def set_condition_error_breakpoint(session, source, conditional_line, *other_lines):
+    breakpoints = [
+        {"line": source.lines[conditional_line], "condition": "missing"},
+        *({"line": source.lines[line]} for line in other_lines),
+    ]
+    response = session.request(
+        "setBreakpoints", {"source": {"path": source}, "breakpoints": breakpoints}
+    )["breakpoints"]
+    assert all(bp["verified"] for bp in response)
+    return response
+
+
+@pytest.mark.parametrize("run,tracing_backend", LIFECYCLE_RUNNERS, indirect=True)
+def test_ide_os_update_preserves_mapped_breakpoint_and_source_reference(
+    pyfile, tmp_path, run, tracing_backend
+):
+    @pyfile
+    def unmapped():
+        import debugpy
+
+        debugpy.breakpoint()
+        print("unmapped")
+
+    @pyfile
+    def mapped():
+        import runpy
+        import sys
+        import debuggee
+
+        debuggee.setup()
+        runpy.run_path(sys.argv[1])  # @caller
+        print("mapped")  # @bp
+
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    program = remote / "mapped.py"
+    program.write_bytes(Path(str(mapped)).read_bytes())
+    unix_path = "/Editor/Project/mapped.py"
+    windows_path = r"\Editor\Project\mapped.py"
+
+    with debug.Session() as session:
+        session.config["pathMappings"] = [
+            {"localRoot": "/Editor/Project", "remoteRoot": str(remote)}
+        ]
+        with run(session, targets.Program(str(program), args=[str(unmapped)])):
+            (bp,) = session.set_breakpoints(unix_path, [mapped.lines["bp"]])
+            assert bp["verified"]
+            assert bp["source"]["path"] == unix_path
+
+        stop = session.wait_for_stop("breakpoint")
+        source = stop.frames[0]["source"]
+        reference = source["sourceReference"]
+        assert reference > 0
+        content = session.request("source", {"sourceReference": reference})["content"]
+        assert content == Path(str(unmapped)).read_text(encoding="utf-8")
+        assert stop.frames[-1]["source"] == {"path": unix_path, "sourceReference": 0}
+        assert stop.frames[-1]["line"] == mapped.lines["caller"]
+
+        properties(session, ideOS="WINDOWS")
+        assert (
+            session.request("source", {"sourceReference": reference})["content"]
+            == content
+        )
+        frames = session.request("stackTrace", {"threadId": stop.thread_id})[
+            "stackFrames"
+        ]
+        assert frames[0]["source"] == source
+        assert frames[-1]["source"] == {"path": windows_path, "sourceReference": 0}
+        assert frames[-1]["line"] == mapped.lines["caller"]
+        session.request_continue()
+
+        stop = session.wait_for_stop("breakpoint")
+        assert stop.body["hitBreakpointIds"] == [bp["id"]]
+        assert stop.frames[0]["source"] == {"path": windows_path, "sourceReference": 0}
+        assert stop.frames[0]["line"] == mapped.lines["bp"]
+        session.request_continue()
+
+
+@pytest.mark.parametrize("run,tracing_backend", LIFECYCLE_RUNNERS, indirect=True)
+def test_reattach_does_not_inherit_debugger_properties_or_stop(
+    pyfile, run, tracing_backend
+):
+    @pyfile
+    def code_to_debug():
+        import time
+        import debuggee
+        from debuggee import scratchpad
+
+        debuggee.setup()
+        first_value = 1  # @first
+        while not scratchpad.get("ready"):
+            time.sleep(0.01)  # @reattached
+        second_value = 2  # @condition
+        assert first_value + second_value == 3  # @finish
+
+    with debug.Session() as first:
+        first.captured_output = set()
+        first.expected_exit_code = None
+        with run(first, targets.Program(code_to_debug)):
+            sockets = first.expected_adapter_sockets.copy()
+            properties(
+                first,
+                multiThreadsSingleNotification=False,
+                skipSuspendOnBreakpointException=[],
+            )
+            (bp,) = set_condition_error_breakpoint(first, code_to_debug, "first")
+        stop = first.wait_for_stop("breakpoint", all_threads_stopped=False)
+        assert stop.body["hitBreakpointIds"] == [bp["id"]]
+        assert "NameError" in stop.body["description"]
+        first.disconnect()
+
+    with debug.Session() as second:
+        second.exit_code_unavailable = first.exit_code_unavailable
+        second.expected_adapter_sockets = sockets
+        second.config.update(first.config)
+        connect = second.config["connect"]
+        second.connect_to_adapter((connect["host"], connect["port"]))
+        with second.request_attach():
+            _, reattached, finish = set_condition_error_breakpoint(
+                second, code_to_debug, "condition", "reattached", "finish"
+            )
+
+        fresh = second.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="reattached")],
+        )
+        assert fresh.body["hitBreakpointIds"] == [reattached["id"]]
+        with pytest.raises(messaging.MessageHandlingError):
+            second.request("scopes", {"frameId": stop.frame_id})
+        second.scratchpad["ready"] = True
+        second.request_continue()
+        fresh = second.wait_for_stop("breakpoint")
+        assert fresh.body["hitBreakpointIds"] == [finish["id"]]
+        second.request_continue()
+    first.wait_for_exit()
+
+
+@pytest.mark.parametrize("run,tracing_backend", LIFECYCLE_RUNNERS, indirect=True)
+def test_child_does_not_inherit_debugger_properties_or_stop(
+    pyfile, run, tracing_backend
+):
+    @pyfile
+    def child_code():
+        import os
+
+        child_pid = os.getpid()  # @condition
+        assert child_pid > 0  # @finish
+
+    @pyfile
+    def parent_code():
+        import subprocess
+        import sys
+        import threading
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+
+        def start_child():
+            assert backchannel.receive() == "start"
+            subprocess.check_call([sys.executable, sys.argv[1]])
+            backchannel.send("exited")
+
+        worker = threading.Thread(target=start_child)
+        worker.start()
+        assert sys.executable  # @parent
+        worker.join()
+
+    with debug.Session() as parent:
+        backchannel = parent.open_backchannel()
+        with run(parent, targets.Program(parent_code, args=[str(child_code)])):
+            properties(
+                parent,
+                multiThreadsSingleNotification=False,
+                skipSuspendOnBreakpointException=[],
+            )
+            (bp,) = set_condition_error_breakpoint(parent, parent_code, "parent")
+        parent_stop = parent.wait_for_stop("breakpoint", all_threads_stopped=False)
+        assert parent_stop.body["hitBreakpointIds"] == [bp["id"]]
+        assert "NameError" in parent_stop.body["description"]
+        backchannel.send("start")
+
+        with parent.wait_for_next_subprocess() as child:
+            with child.start():
+                _, finish = set_condition_error_breakpoint(
+                    child, child_code, "condition", "finish"
+                )
+            stop = child.wait_for_stop(
+                "breakpoint",
+                expected_frames=[some.dap.frame(child_code, line="finish")],
+            )
+            assert stop.body["hitBreakpointIds"] == [finish["id"]]
+            child.request_continue()
+        assert backchannel.receive() == "exited"
+        assert parent.request("scopes", {"frameId": parent_stop.frame_id})["scopes"]
+        parent.request_continue()
 
 
 @pytest.mark.parametrize("run,tracing_backend", RUNNERS, indirect=True)
