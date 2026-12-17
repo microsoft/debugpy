@@ -8,7 +8,7 @@ name: Build injection binaries
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main]
+    branches: [main, v2]
     paths:
       - .github/workflows/attach_to_process.yml
       - src/debugpy/server/injection/**

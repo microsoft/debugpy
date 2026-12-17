@@ -2,7 +2,7 @@ name: Full Tests (PR)
 
 on:
   pull_request:
-    branches: [main, release/*]
+    branches: [main, v2, release/*]
     types: [opened, reopened, synchronize]
 
 permissions:
