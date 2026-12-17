@@ -6,11 +6,16 @@ from __future__ import annotations
 
 import functools
 import io
+import sys
 from collections.abc import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, cast
 from debugpy.common.inspection import VariableFormat, VariableFormatter
 from debugpy.server.inspect import ValueFormat
 from debugpy.server.inspect.registry import formatters as custom_formatters
 from debugpy.server.errors import DebugpyServerError
+
+if TYPE_CHECKING:
+    import numpy
 
 
 __all__ = ["formatted_repr"]
@@ -85,10 +90,14 @@ class ReprBuilder:
                 return str.__str__(text)
 
             text = custom_formatters.apply(value, invoke)
-            if text is None:
-                get_formatter(value)(value, self)
-            else:
+            if text is not None:
                 self.append_text(text)
+            elif not (
+                self.format.numpy_array_summary != "off"
+                and len(self.path) == 1
+                and _append_numpy_summary(value, self)
+            ):
+                get_formatter(value)(value, self)
         finally:
             self.path.pop()
 
@@ -169,6 +178,32 @@ def format_numpy_scalar(value: object, builder: ReprBuilder):
             return
         text = str(value)
     builder.append_text(text)
+
+
+_NUMPY_STATISTICS_MAX_ELEMENTS = 4096
+
+
+def _append_numpy_summary(value: object, builder: ReprBuilder) -> bool:
+    ndarray = getattr(sys.modules.get("numpy"), "ndarray", None)
+    if ndarray is None or type(value) is not ndarray:
+        return False
+
+    array = cast("numpy.ndarray", value)
+    dtype = array.dtype
+    builder.append_text(f"ndarray(shape={array.shape}, dtype={dtype.name}")
+    if builder.format.numpy_array_summary == "statistics":
+        if array.size == 0:
+            builder.append_text(", statistics skipped: empty array")
+        elif array.size > _NUMPY_STATISTICS_MAX_ELEMENTS:
+            builder.append_text(
+                f", statistics skipped: more than {_NUMPY_STATISTICS_MAX_ELEMENTS} elements"
+            )
+        elif dtype.kind not in "biuf":
+            builder.append_text(", statistics skipped: unsupported dtype")
+        else:
+            builder.append_text(f", min={array.min()!s}, max={array.max()!s}")
+    builder.append_text(")")
+    return True
 
 
 def format_numpy_array(value: object, builder: ReprBuilder):

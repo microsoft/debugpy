@@ -1141,6 +1141,15 @@ change explicit `print()` or `rich.print()` output, Watch, hover, variables, or
 explicit hexadecimal formatting. If Rich is unavailable or cannot render a
 value, debugpy logs the failure and uses its default formatter instead.
 
+With the default formatter, set `"variablePresentation": {"numpyArraySummary":
+"metadata"}` in a launch or attach configuration to show shape and dtype
+instead of the element preview for NumPy `ndarray` results in the Debug Console.
+Use `"statistics"` to also request exact min and max for nonempty arrays of up
+to 4,096 boolean, integer, or floating-point elements. NaNs propagate to both
+bounds. For larger, empty, or unsupported arrays, the summary explains why
+statistics were skipped. The default is `"off"`. Array subclasses, Watch,
+and expanding or paging through array elements are unchanged.
+
 ### Debug Console breakpoints
 
 Set `"debugConsoleBreakpoints": true` in a launch or attach configuration to

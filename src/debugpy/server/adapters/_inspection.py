@@ -687,6 +687,10 @@ class _InspectionHandlers:
         expr = request("expression", str)
         assert isinstance(expr, str)
         mode: evaluation.EvaluationMode = "repl" if context == "repl" else "eval"
+        if mode == "repl" and self._variable_presentation is not None:
+            format.numpy_array_summary = str(
+                self._variable_presentation.get("numpyArraySummary", "off")
+            )
         # Rich renders its own representations, including those of nested objects.
         formatter = None
         if mode == "repl" and not format.hex and format.show_object_address:

@@ -20,6 +20,7 @@ GUI_OPTIONS = {
 
 DictKeyOrder = Literal["insertion", "sorted"]
 DICT_KEY_ORDER_OPTIONS: tuple[DictKeyOrder, ...] = ("insertion", "sorted")
+NUMPY_ARRAY_SUMMARY_OPTIONS = ("off", "metadata", "statistics")
 
 
 def parse_on_terminate(request: Request) -> str:
@@ -74,6 +75,13 @@ def validate_variable_presentation(value: object) -> Mapping[str, object]:
             raise ValueError(
                 f"'variablePresentation.{key}' must be a boolean (got {value[key]!r})"
             )
+    summary = value.get("numpyArraySummary", "off")
+    if not isinstance(summary, str) or summary not in NUMPY_ARRAY_SUMMARY_OPTIONS:
+        supported = ", ".join(NUMPY_ARRAY_SUMMARY_OPTIONS)
+        raise ValueError(
+            "'variablePresentation.numpyArraySummary' must be one of: "
+            f"{supported} (got {summary!r})"
+        )
     return value
 
 

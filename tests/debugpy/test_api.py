@@ -1105,6 +1105,8 @@ def test_output_capture_restores_missing_streams(session_adapter, monkeypatch):
         {"guiEventLoop": "wx"},
         {"debugConsoleFormatter": "pretty"},
         {"debugConsoleFormatter": True},
+        {"variablePresentation": {"numpyArraySummary": "sample"}},
+        {"variablePresentation": {"numpyArraySummary": True}},
     ],
 )
 def test_server_rejects_invalid_options_before_start(session_adapter, command, options):

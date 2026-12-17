@@ -105,6 +105,7 @@ def default_variable_presentation() -> dict[str, object]:
         "function": "inline",
         "showLength": True,
         "showObjectAddress": True,
+        "numpyArraySummary": "off",
     }
 
 

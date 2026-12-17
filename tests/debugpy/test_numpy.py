@@ -275,6 +275,99 @@ def test_large_ndarray_is_paged_not_dumped(pyfile, target, run):
         session.request_continue()
 
 
+@pytest.mark.parametrize("summary", [None, "metadata", "statistics"])
+def test_repl_ndarray_summary_preserves_paging(pyfile, target, run, summary):
+    @pyfile
+    def code_to_debug():
+        import numpy
+        import debuggee
+
+        debuggee.setup()
+        scalar = numpy.array(7, dtype="int32")
+        empty = numpy.empty((0, 3), dtype="float32")
+        objects = numpy.array([object(), object()])
+        exact_limit = numpy.arange(8192, dtype="int32")[::-2]
+        large = numpy.arange(100_000, dtype="int32")
+        print(scalar.size, empty.size, objects.size, exact_limit.size, large.size)  # @bp
+
+    with debug.Session() as session:
+        if summary is not None:
+            session.config["variablePresentation"] = {"numpyArraySummary": summary}
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        frame_id = session.wait_for_stop().frame_id
+
+        def evaluate(expression, context="repl", **options):
+            return session.request(
+                "evaluate",
+                {
+                    "frameId": frame_id,
+                    "context": context,
+                    "expression": expression,
+                    **options,
+                },
+            )
+
+        result = evaluate("large")
+        watch = evaluate("large", "watch")
+        assert result["indexedVariables"] == watch["indexedVariables"] == 100_000
+        assert watch["result"].startswith("array([0, 1, 2")
+        if summary is None:
+            assert result["result"] == watch["result"]
+        else:
+            large_text = "ndarray(shape=(100000,), dtype=int32"
+            if summary == "statistics":
+                large_text += ", statistics skipped: more than 4096 elements"
+            assert result["result"] == large_text + ")"
+            truncated = evaluate(
+                "scalar",
+                format={"debugpy.maxLength": 10, "debugpy.truncationSuffix": ".."},
+            )
+            assert truncated["result"] == "ndarray(.."
+            if summary == "metadata":
+                assert evaluate("scalar")["result"] == "ndarray(shape=(), dtype=int32)"
+            else:
+                assert evaluate("scalar")["result"] == (
+                    "ndarray(shape=(), dtype=int32, min=7, max=7)"
+                )
+                assert evaluate("empty")["result"] == (
+                    "ndarray(shape=(0, 3), dtype=float32, statistics skipped: empty array)"
+                )
+                assert evaluate("objects")["result"] == (
+                    "ndarray(shape=(2,), dtype=object, statistics skipped: unsupported dtype)"
+                )
+                assert evaluate("exact_limit")["result"] == (
+                    "ndarray(shape=(4096,), dtype=int32, min=1, max=8191)"
+                )
+                bound = numpy.finfo(numpy.longdouble).max
+                assert evaluate(
+                    "numpy.array([-numpy.finfo(numpy.longdouble).max, "
+                    "numpy.finfo(numpy.longdouble).max])"
+                )["result"] == (
+                    f"ndarray(shape=(2,), dtype={bound.dtype.name}, "
+                    f"min={-bound!s}, max={bound!s})"
+                )
+
+        children = session.request(
+            "variables", {"variablesReference": result["variablesReference"]}
+        )["variables"]
+        (items,) = (v for v in children if v["name"].startswith("[0:"))
+        page = session.request(
+            "variables",
+            {
+                "variablesReference": items["variablesReference"],
+                "start": 80_123,
+                "count": 2,
+            },
+        )["variables"]
+        assert [(v["name"], v["value"]) for v in page] == [
+            ("80123", "80123"),
+            ("80124", "80124"),
+        ]
+        session.request_continue()
+
+
 def test_prioritize_tensor_metadata_dap(pyfile, target, run):
     @pyfile
     def code_to_debug():

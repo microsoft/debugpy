@@ -46,3 +46,6 @@ class ValueFormat:
 
     show_object_address: bool = True
     """Whether default object.__repr__ values include hexadecimal memory addresses."""
+
+    numpy_array_summary: str = "off"
+    """Optional summary for a top-level NumPy ndarray in the Debug Console."""
