@@ -828,11 +828,18 @@ def test_subprocess_path_defaults_are_serialized_and_validated(
     configured_defaults, monkeypatch
 ):
     monkeypatch.setenv("PYTHONPATH", "user-path")
-    monkeypatch.delenv(api._SUBPROCESS_PATH_DEFAULTS_VAR, raising=False)
+    monkeypatch.setenv(api._SUBPROCESS_NOTIFY_VAR, "old-host:1234")
+    monkeypatch.setenv(api._SUBPROCESS_TOKEN_VAR, "old-token")
+    monkeypatch.setenv(api._SUBPROCESS_LISTENER_VAR, "old-listener")
+    monkeypatch.setenv(api._SUBPROCESS_PATH_DEFAULTS_VAR, "old-defaults")
+    monkeypatch.delenv(api._SUBPROCESS_PATH_DEFAULTS_VAR)
     assert api._subprocess_path_defaults() == {}
     mappings = [{"localRoot": "project", "remoteRoot": "sandbox"}]
     api.configure(pathMappings=mappings, remoteRoot="sandbox")
     api._setup_subprocess_environment("127.0.0.1", 5678)
+    assert os.environ[api._SUBPROCESS_NOTIFY_VAR] == "127.0.0.1:5678"
+    assert api._SUBPROCESS_TOKEN_VAR not in os.environ
+    assert api._SUBPROCESS_LISTENER_VAR not in os.environ
     assert json.loads(os.environ[api._SUBPROCESS_PATH_DEFAULTS_VAR]) == {
         "pathMappings": mappings,
         "remoteRoot": "sandbox",
