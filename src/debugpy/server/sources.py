@@ -59,10 +59,13 @@ class SourceRegistry:
         mapper: PathMapper | None = None,
         paths: SourcePaths | None = None,
         templates: TemplateSources | None = None,
+        *,
+        remote_sources: bool = False,
     ):
         self._mapper = mapper
         self._paths = paths
         self._templates = templates
+        self._remote_sources = remote_sources
         self._entries: dict[Source, _Entry] = {}
         self._aliases: dict[str, _Entry] = {}
         self._references: dict[int, _Entry] = {}
@@ -168,6 +171,7 @@ class SourceRegistry:
             or signature is None
             or signature[0] in ("memory", "archive", "cached-file", "template")
             or (self._mapper is not None and state.get("sourceReference") != 0)
+            or (self._remote_sources and self._mapper is None)
         ):
             state["sourceReference"] = reference
         return state

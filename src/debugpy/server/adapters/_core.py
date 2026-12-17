@@ -589,6 +589,10 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
 
         # Set up path mapping early — before setBreakpoints is called
         path_mappings = request("pathMappings", json.array(), optional=True)
+        client_mappings_supplied = "pathMappings" in request.arguments
+        if not client_mappings_supplied:
+            path_mappings = api._config["pathMappings"]
+        remote_root = api.session_remote_root()
         client_os = request("clientOS", str, optional=True)
         if client_os == ():
             client_os = self._debugger_properties.client_os
@@ -603,11 +607,13 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
             raise request.isnt_valid("{0}", str(exc))
         client_os = properties.client_os
         path_mapper = None
-        if path_mappings != () and path_mappings:
+        if path_mappings:
             from debugpy.server.path_mapping import PathMapper
 
             try:
-                path_mapper = PathMapper(path_mappings, client_os=client_os)
+                path_mapper = PathMapper(
+                    path_mappings, client_os=client_os, remote_root=remote_root
+                )
             except ValueError as exc:
                 raise request.isnt_valid("{0}", str(exc))
 
@@ -616,8 +622,12 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._tracer.configure_debugger_properties(properties)
         if not resolve_symlinks:
             self._source_paths = SourcePaths(path_mapper)
+        # A server root alone does not identify a path the client can open.
         self._sources = SourceRegistry(
-            path_mapper, self._source_paths, self._template_sources
+            path_mapper,
+            self._source_paths,
+            self._template_sources,
+            remote_sources=bool(remote_root),
         )
         self._rich_repl_formatter = (
             load_rich_formatter()

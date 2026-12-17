@@ -21,7 +21,7 @@ from debugpy.common import json, log, messaging, sockets
 from debugpy.common._real_threading import RealCondition
 from debugpy.server import api, filtering, frameworks
 from debugpy.server.adapters import Adapter
-from debugpy.server.tracing import tracer
+from debugpy.server.tracing import Source, tracer
 from debugpy.server.tracing.exception_handler import SystemExitSelection
 from tests import debug
 from tests.debug import comms, runners, targets
@@ -765,6 +765,97 @@ def test_configure_startup_options_copies_rules(configured_defaults):
     assert configured_defaults["rules"] == [{"module": "vendor", "include": False}]
 
 
+def test_configure_startup_options_copies_path_mappings(configured_defaults):
+    mappings = [{"localRoot": "project", "remoteRoot": "sandbox"}]
+    api.configure(pathMappings=mappings)
+    mappings[0]["remoteRoot"] = "other"
+    mappings.append({"localRoot": "second", "remoteRoot": "another"})
+
+    assert configured_defaults["pathMappings"] == [
+        {"localRoot": "project", "remoteRoot": "sandbox"}
+    ]
+    assert (
+        api.parse_config_value(
+            "pathMappings",
+            '[{"localRoot":"project","remoteRoot":"sandbox"}]',
+            coerce_from_str=True,
+        )
+        == configured_defaults["pathMappings"]
+    )
+
+
+def test_configure_remote_root_and_environment_precedence(
+    configured_defaults, monkeypatch
+):
+    monkeypatch.delenv("DEBUGPY_REMOTE_ROOT", raising=False)
+    monkeypatch.delenv("PYDEVD_REMOTE_ROOT", raising=False)
+    assert api.session_remote_root() is None
+    monkeypatch.setenv("PYDEVD_REMOTE_ROOT", "legacy")
+    assert api.session_remote_root() == "legacy"
+    monkeypatch.setenv("DEBUGPY_REMOTE_ROOT", "preferred")
+    assert api.session_remote_root() == "preferred"
+    api.configure(remoteRoot="explicit")
+    assert configured_defaults["remoteRoot"] == "explicit"
+    assert api.session_remote_root() == "explicit"
+    assert api.parse_config_value("remoteRoot", "cli", coerce_from_str=True) == "cli"
+    with pytest.raises(ValueError, match="remoteRoot"):
+        api.configure(remoteRoot=123)
+
+
+def test_remote_root_without_known_client_root_keeps_sources_remote(
+    session_adapter, configured_defaults, monkeypatch, tmp_path
+):
+    adapter = session_adapter
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    source = sandbox / "app.py"
+    source.write_text("value = 42\n", encoding="utf-8")
+    monkeypatch.chdir(cwd)
+    api.configure(remoteRoot=str(sandbox))
+    adapter.initialize_request(_session_request(adapter, "initialize"))
+    adapter.attach_request(_session_request(adapter, "attach"))
+
+    assert adapter._path_mapper is None
+    state = adapter._sources.source(Source(str(source)))
+    assert state["path"] == str(source)
+    assert state["sourceReference"] > 0
+    assert adapter._sources.content(state["sourceReference"])[0] == "value = 42\n"
+
+
+def test_subprocess_path_defaults_are_serialized_and_validated(
+    configured_defaults, monkeypatch
+):
+    monkeypatch.setenv("PYTHONPATH", "user-path")
+    monkeypatch.setenv(api._SUBPROCESS_NOTIFY_VAR, "old-host:1234")
+    monkeypatch.setenv(api._SUBPROCESS_TOKEN_VAR, "old-token")
+    monkeypatch.setenv(api._SUBPROCESS_LISTENER_VAR, "old-listener")
+    monkeypatch.setenv(api._SUBPROCESS_PATH_DEFAULTS_VAR, "old-defaults")
+    monkeypatch.delenv(api._SUBPROCESS_PATH_DEFAULTS_VAR)
+    assert api._subprocess_path_defaults() == {}
+    mappings = [{"localRoot": "project", "remoteRoot": "sandbox"}]
+    api.configure(pathMappings=mappings, remoteRoot="sandbox")
+    api._setup_subprocess_environment("127.0.0.1", 5678)
+    assert os.environ[api._SUBPROCESS_NOTIFY_VAR] == "127.0.0.1:5678"
+    assert api._SUBPROCESS_TOKEN_VAR not in os.environ
+    assert api._SUBPROCESS_LISTENER_VAR not in os.environ
+    assert json.loads(os.environ[api._SUBPROCESS_PATH_DEFAULTS_VAR]) == {
+        "pathMappings": mappings,
+        "remoteRoot": "sandbox",
+    }
+    assert api._subprocess_path_defaults() == {
+        "pathMappings": mappings,
+        "remoteRoot": "sandbox",
+    }
+    monkeypatch.setenv(api._SUBPROCESS_PATH_DEFAULTS_VAR, '{"subProcess": false}')
+    with pytest.raises(ValueError, match="Invalid subprocess path defaults"):
+        api._subprocess_path_defaults()
+    monkeypatch.setenv(api._SUBPROCESS_PATH_DEFAULTS_VAR, '{"pathMappings": "bad"}')
+    with pytest.raises(ValueError, match="pathMappings"):
+        api._subprocess_path_defaults()
+
+
 @pytest.mark.parametrize(
     "name, value",
     [
@@ -781,6 +872,15 @@ def test_configure_startup_options_copies_rules(configured_defaults):
         ("rules", [{"path": "", "include": False}]),
         ("rules", [{"module": 1, "include": False}]),
         ("rules", [{"module": "vendor", "include": False, "extra": []}]),
+        ("pathMappings", {}),
+        ("pathMappings", ["project"]),
+        ("pathMappings", [{"localRoot": "project"}]),
+        ("pathMappings", [{"localRoot": "project", "remoteRoot": ""}]),
+        ("pathMappings", [{"localRoot": 1, "remoteRoot": "sandbox"}]),
+        (
+            "pathMappings",
+            [{"localRoot": "project", "remoteRoot": "sandbox", "extra": 1}],
+        ),
     ],
 )
 def test_configure_rejects_invalid_startup_options(configured_defaults, name, value):
@@ -854,6 +954,40 @@ def _session_request(adapter, command, arguments=None):
     return messaging.Request(
         adapter.channel, 1, command, messaging.MessageDict(None, arguments or {})
     )
+
+
+@pytest.mark.parametrize("command", ["launch", "attach"])
+def test_startup_path_mappings_survive_session_overrides(
+    session_adapter, configured_defaults, tmp_path, command
+):
+    adapter = session_adapter
+    project = str(tmp_path / "project")
+    sandbox = str(tmp_path / "sandbox")
+    override = str(tmp_path / "override")
+    startup = [{"localRoot": project, "remoteRoot": sandbox}]
+    explicit = [{"localRoot": override, "remoteRoot": sandbox}]
+    api.configure(pathMappings=startup)
+
+    for arguments, expected in [
+        ({}, project),
+        ({"pathMappings": explicit}, override),
+        ({"pathMappings": []}, None),
+        ({}, project),
+    ]:
+        adapter.initialize_request(_session_request(adapter, "initialize"))
+        getattr(adapter, command + "_request")(
+            _session_request(adapter, command, arguments)
+        )
+        if expected is not None:
+            assert adapter._path_mapper is not None
+            assert adapter._path_mapper.remote_to_local(
+                os.path.join(sandbox, "app.py")
+            ) == os.path.join(expected, "app.py")
+        else:
+            assert adapter._path_mapper is None
+        adapter.disconnect_request(_session_request(adapter, "disconnect"))
+        assert adapter._path_mapper is None
+        assert configured_defaults["pathMappings"] == startup
 
 
 @pytest.mark.parametrize("command", ["launch", "attach"])

@@ -51,7 +51,8 @@ class PathMapper:
 
     Client paths are lexical: relative client roots only match relative client
     filenames, never absolute filenames based on the debuggee's cwd. Relative
-    remote roots, including ".", resolve against the debuggee's cwd.
+    remote roots, including ".", resolve against the debuggee's cwd unless a
+    server root is supplied for ".".
 
     client_os selects WINDOWS (also WIN) or UNIX conventions. If omitted, infer
     from unambiguous client roots, otherwise use the host's conventions.
@@ -60,7 +61,13 @@ class PathMapper:
     The first configured match wins in either direction, including aliases.
     """
 
-    def __init__(self, mappings: list[dict], client_os: str | None = None):
+    def __init__(
+        self,
+        mappings: list[dict],
+        client_os: str | None = None,
+        *,
+        remote_root: str | None = None,
+    ):
         roots = [
             (str(m.get("localRoot", "")), str(m.get("remoteRoot", "")))
             for m in mappings
@@ -83,9 +90,11 @@ class PathMapper:
         self._set_client_conventions(client_os)
         self._roots: list[tuple[str, PurePath, PurePath]] = []
         for local, remote in roots:
-            remote_root = PurePath(_resolve_path(remote))
+            if remote == "." and remote_root:
+                remote = remote_root
+            resolved_remote = PurePath(_resolve_path(remote))
             logical_root = PurePath(Path(remote).absolute())
-            self._roots.append((local, remote_root, logical_root))
+            self._roots.append((local, resolved_remote, logical_root))
         self._set_mappings()
         for local_root, remote_root, _ in self._mappings:
             log.info("Path mapping: {0!r} <-> {1!r}", str(local_root), str(remote_root))

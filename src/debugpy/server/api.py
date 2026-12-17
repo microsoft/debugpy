@@ -121,6 +121,8 @@ _config = {
     "stopOnEntry": False,
     "redirectOutput": False,
     "rules": [],
+    "pathMappings": [],
+    "remoteRoot": "",
     "maxExceptionStackFrames": 0,
     "variablePresentation": default_variable_presentation(),
 }
@@ -175,6 +177,26 @@ def _parse_config_rules(rules):
     return result
 
 
+def _parse_config_path_mappings(mappings):
+    result = []
+    for index, mapping in enumerate(mappings):
+        prefix = "'pathMappings[{0}]'".format(index)
+        if not isinstance(mapping, dict):
+            raise ValueError("{0} must be a dict".format(prefix))
+        for key in ("localRoot", "remoteRoot"):
+            if type(mapping.get(key)) is not str or not mapping[key]:
+                raise ValueError("{0}.{1} must be a non-empty str".format(prefix, key))
+        if set(mapping) - {"localRoot", "remoteRoot"}:
+            raise ValueError(
+                "{0} has unknown properties: {1!r}".format(
+                    prefix,
+                    sorted(set(mapping) - {"localRoot", "remoteRoot"}, key=repr),
+                )
+            )
+        result.append(dict(mapping))
+    return result
+
+
 def parse_config_value(name, value, coerce_from_str=False):
     """Validate `name` and `value` against the canonical config schema.
 
@@ -195,7 +217,7 @@ def parse_config_value(name, value, coerce_from_str=False):
         try:
             if expected_type is bool:
                 value = {"true": True, "false": False}[value.lower()]
-            elif name == "rules":
+            elif name in ("rules", "pathMappings"):
                 value = json.loads(value)
             else:
                 value = expected_type(value)
@@ -205,9 +227,30 @@ def parse_config_value(name, value, coerce_from_str=False):
         raise ValueError("{0!r} must be a {1}".format(name, expected_type.__name__))
     if name == "rules":
         return _parse_config_rules(value)
+    if name == "pathMappings":
+        return _parse_config_path_mappings(value)
     if name == "variablePresentation":
         return dict(validate_variable_presentation(value))
     return value
+
+
+def session_remote_root():
+    return (
+        _config["remoteRoot"]
+        or os.environ.get("DEBUGPY_REMOTE_ROOT")
+        or os.environ.get("PYDEVD_REMOTE_ROOT")
+    )
+
+
+def _subprocess_path_defaults():
+    encoded = os.environ.get(_SUBPROCESS_PATH_DEFAULTS_VAR)
+    if encoded is None:
+        return {}
+    defaults = json.loads(encoded)
+    if type(defaults) is not dict or set(defaults) - {"pathMappings", "remoteRoot"}:
+        raise ValueError("Invalid subprocess path defaults")
+    return {name: parse_config_value(name, value) for name, value in defaults.items()}
+
 
 # This must be a global to prevent it from being garbage collected and triggering
 # https://bugs.python.org/issue37380.
@@ -412,6 +455,7 @@ _settrace.called = False
 _SUBPROCESS_NOTIFY_VAR = "DEBUGPY_SUBPROCESS_NOTIFY"
 _SUBPROCESS_TOKEN_VAR = "DEBUGPY_SUBPROCESS_TOKEN"
 _SUBPROCESS_LISTENER_VAR = "DEBUGPY_SUBPROCESS_LISTENER"
+_SUBPROCESS_PATH_DEFAULTS_VAR = "DEBUGPY_SUBPROCESS_PATH_DEFAULTS"
 
 
 def _python_invocation_digest():
@@ -474,6 +518,11 @@ def _setup_subprocess_environment(host, port, access_token=None):
     """
     # A new connection must not propagate a previous startup's listener.
     os.environ.pop(_SUBPROCESS_LISTENER_VAR, None)
+
+    # Keep server defaults separate from explicit DAP mappings in child offers.
+    os.environ[_SUBPROCESS_PATH_DEFAULTS_VAR] = json.dumps(
+        {name: _config[name] for name in ("pathMappings", "remoteRoot")}
+    )
 
     # Set the notify address for subprocesses
     notify_addr = f"{host}:{port}"
@@ -1067,7 +1116,7 @@ def _configure_and_connect_subprocess(host, port, access_token=None):
     log.info("Subprocess connecting to adapter at {0}:{1}", host, port)
     
     # Configure subprocess debugging for this process's children too
-    configure(subProcess=True)
+    configure(subProcess=True, **_subprocess_path_defaults())
     
     # Use connect() to attach to the adapter
     # The adapter will match us to our parent process via ppid

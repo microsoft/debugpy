@@ -127,6 +127,19 @@ def configure(__properties: dict[str, typing.Any] | None = None, **kwargs) -> No
     "module"; path takes precedence if both are present. Rules are copied
     so caller mutations do not change the defaults.
 
+    "pathMappings" (list, default []) maps client "localRoot" paths to
+    debuggee "remoteRoot" paths. An explicit client list, including [],
+    overrides it; otherwise it applies to each session. Relative remote
+    roots resolve against the debuggee's working directory at attach.
+    The mappings are copied so caller mutations do not change them.
+
+    "remoteRoot" (str, default "") declares the debuggee's source root.
+    It replaces "." in client or startup mappings, without requiring the
+    client to know the sandbox path. Without a known client root, sources
+    are available through the debugger instead. The server environment
+    variables DEBUGPY_REMOTE_ROOT and PYDEVD_REMOTE_ROOT are fallbacks.
+    These path defaults are inherited by automatically attached children.
+
     The exception limit applies only to formatted exception tracebacks:
     0 is unlimited, positive N selects the first N frames (outermost
     first), and negative -N selects the last N (nearest the exception).
