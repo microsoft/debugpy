@@ -26,6 +26,154 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  portable-wheel:
+    name: Build portable wheel
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build and verify the portable wheel
+        env:
+          CC: /bin/false
+          DEBUGPY_BUILD_PORTABLE: "1"
+        run: |
+          python -m pip install build
+          python -m build --wheel
+          python - <<'PY'
+          from email.parser import BytesParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheel, = Path('dist').glob('*.whl')
+          assert wheel.name.endswith('-py3-none-any.whl'), wheel
+          with ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+              metadata, = (name for name in names if name.endswith('.dist-info/METADATA'))
+              info = BytesParser().parsebytes(archive.read(metadata))
+              assert info['Requires-Python'] == '>=3.10', info['Requires-Python']
+              tags = BytesParser().parsebytes(archive.read(metadata.removesuffix('METADATA') + 'WHEEL'))
+              assert tags['Root-Is-Purelib'] == 'true', tags
+              assert tags.get_all('Tag') == ['py3-none-any'], tags
+              binaries = {name for name in names if name.endswith(('.so', '.pyd', '.dll', '.dylib'))}
+              assert not binaries, binaries
+              required = {
+                  'debugpy/py.typed',
+                  'debugpy/server/_attach_pid_worker.py',
+                  'debugpy/server/_subprocess_bootstrap/sitecustomize.py',
+                  'debugpy/server/injection/windows/__init__.py',
+              }
+              assert required <= names, required - names
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-py3-none-any
+          path: dist/*-py3-none-any.whl
+          if-no-files-found: error
+
+  portable-wheel-smoke:
+    name: Portable wheel (${{ matrix.os }}, py${{ matrix.python }}${{ matrix.non_latin && ', non-Latin paths' || '' }})
+    needs: portable-wheel
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+            test: tests/debugpy/test_breakpoints.py::test_path_with_ampersand[launch-program]
+          - os: ubuntu-latest
+            python: "3.14"
+            test: tests/debugpy/test_remote_exec_attach.py::test_attach_pid_remote_exec_stepping[program-interpreter-adapter]
+          - os: windows-latest
+            python: "3.14"
+            test: tests/debugpy/test_remote_exec_attach.py::test_attach_pid_remote_exec_stepping[program-launcher-adapter]
+          - os: ubuntu-latest
+            python: "3.14"
+            non_latin: true
+          - os: macos-latest
+            python: "3.14"
+            architecture: arm64
+            non_latin: true
+          - os: windows-latest
+            python: "3.14"
+            non_latin: true
+          - os: windows-11-arm
+            python: "3.14"
+            architecture: arm64
+            non_latin: true
+    env:
+      CHECKOUT_PATH: ${{ matrix.non_latin && '作業場所' || '.' }}
+      VENV_NAME: ${{ matrix.non_latin && '설치환경' || 'portable-wheel-env' }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+          path: ${{ env.CHECKOUT_PATH }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          architecture: ${{ matrix.architecture || 'x64' }}
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-py3-none-any
+          path: dist
+
+      - name: Allow the Linux PID-attach smoke test to inspect its debuggee
+        if: runner.os == 'Linux' && matrix.python == '3.14' && matrix.non_latin != true
+        run: sudo sysctl kernel.yama.ptrace_scope=0
+
+      - name: Test the installed portable wheel
+        shell: bash
+        env:
+          DEBUGPY_TEST: "1"
+          SMOKE_TEST: ${{ matrix.test || 'tests/debugpy/test_breakpoints.py::test_non_latin_install_paths' }}
+          DEBUGPY_TEST_NON_LATIN_PATHS: ${{ matrix.non_latin && '1' || '' }}
+        run: |
+          wheels=("$GITHUB_WORKSPACE"/dist/*-py3-none-any.whl)
+          if [[ ${#wheels[@]} != 1 || ! -f "${wheels[0]}" ]]; then
+            echo "Expected exactly one portable wheel: ${wheels[*]}" >&2
+            exit 1
+          fi
+          cd "$RUNNER_TEMP"
+          python -m venv "$VENV_NAME"
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            venv_python="./$VENV_NAME/Scripts/python.exe"
+          else
+            venv_python="./$VENV_NAME/bin/python"
+          fi
+          "$venv_python" -m pip install --no-deps "${wheels[0]}"
+          "$venv_python" -m pip install pytest pytest-timeout psutil
+          "$venv_python" -I -c '
+          from pathlib import Path
+          import sysconfig
+          import debugpy
+          package = Path(debugpy.__file__).resolve()
+          assert package == Path(sysconfig.get_path("purelib")).resolve() / "debugpy" / "__init__.py", package
+          '
+          "$venv_python" -I -Xfrozen_modules=off -m pytest -v --junitxml=portable-wheel-results.xml \
+            "$GITHUB_WORKSPACE/$CHECKOUT_PATH/$SMOKE_TEST"
+          "$venv_python" -c '
+          from xml.etree import ElementTree as ET
+          cases = ET.parse("portable-wheel-results.xml").findall(".//testcase")
+          if len(cases) != 1 or any(cases[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+              raise SystemExit("Expected the installed-wheel smoke test to pass without skipping")
+          '
+
   test:
     name: "${{ matrix.group.name }} (${{ matrix.os }}, py${{ matrix.python-version }})"
     runs-on: ${{ matrix.os }}
@@ -236,3 +384,53 @@ jobs:
           name: debugpy-logs-${{ matrix.group.name }}-${{ matrix.os }}-py${{ matrix.python-version }}
           path: tests/_logs/
           if-no-files-found: warn
+
+  gui:
+    name: "GUI (${{ matrix.os }}, py${{ matrix.python-version }})"
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
+
+      - name: Install Linux GUI libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libegl1 libgl1 libxkbcommon0 tk8.6 xvfb xauth
+
+      - name: Install GUI test dependencies
+        run: python -m pip install . -r tests/requirements.txt PySide6-Essentials PyQt6 matplotlib
+
+      - name: Run GUI tests
+        shell: bash
+        run: |
+          python -c "import _tkinter"
+          runner=()
+          if [[ "$RUNNER_OS" == Linux ]]; then runner=(xvfb-run -a); fi
+          "${runner[@]}" python -Xfrozen_modules=off -m pytest -n 2 -rs \
+            --junitxml=test-results.xml -o timeout=120 tests/debugpy/test_gui.py
+
+      - name: Upload GUI test results and failure logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gui-results-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: |
+            test-results.xml
+            tests/_logs/
