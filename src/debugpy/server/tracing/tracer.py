@@ -11,8 +11,10 @@ import os
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Iterable
+from _thread import get_ident
+from collections.abc import Callable, Iterable, Iterator
 from collections import deque
+from contextlib import contextmanager
 from heapq import heapify, heappop, heappush
 from queue import Empty as QueueEmpty
 from time import monotonic
@@ -21,6 +23,7 @@ from typing import Literal, NamedTuple, TYPE_CHECKING
 from weakref import ReferenceType, ref
 
 from debugpy import server
+from debugpy.common.console_script import invoke as invoke_console_script
 from debugpy.common.messaging import NoMoreMessages
 from debugpy.common.util import is_debugpy_thread
 from debugpy.common._real_threading import (
@@ -1246,6 +1249,7 @@ class Tracer:
         self._low_headroom_dispatcher: _LowHeadroomStopDispatcher | None = None
         self._inspection_timers: _InspectionTimerScheduler | None = None
         self._stop_on_entry_realized = False
+        self._console_script_entry: tuple[int, str] | None = None
         self._server_api = None
         self._logged_breakpoint_locations: set[tuple[Source, int]] = set()
         self._logged_code_to_debug_lines: dict[str, set[int]] = {}
@@ -1408,6 +1412,36 @@ class Tracer:
 
             self._server_api = api
         return bool(api._config.get("stopOnEntry"))
+
+    @contextmanager
+    def console_script_entry(self, module: str) -> Iterator[None]:
+        previous = self._console_script_entry
+        self._console_script_entry = (get_ident(), module)
+        try:
+            yield
+        finally:
+            self._console_script_entry = previous
+
+    def _matches_console_script_entry(self, thread: Thread, frame: FrameType) -> bool:
+        target = self._console_script_entry
+        if target is None or thread.python_thread.ident != target[0]:
+            return False
+        if frame.f_globals.get("__name__") == target[1]:
+            return True
+        # A preloaded entry module can re-export a callable from another module.
+        caller = frame.f_back
+        return caller is not None and caller.f_code is invoke_console_script.__code__
+
+    def _is_entry_frame(
+        self, thread: Thread, frame: FrameType, *, exclude_stdlib: bool = True
+    ) -> bool:
+        if is_internal_python_frame(frame):
+            return False
+        if self._console_script_entry is not None:
+            return self._matches_console_script_entry(thread, frame)
+        return frame.f_globals.get("__name__") == "__main__" and (
+            not exclude_stdlib or not is_stdlib_frame(frame)
+        )
 
     def _has_active_stop(self) -> bool:
         return bool(
@@ -3349,9 +3383,7 @@ class Tracer:
                 if (
                     api._config.get("stopOnEntry", False)
                     and self._stopped_by is None
-                    and not is_internal_python_frame(python_frame)
-                    and not is_stdlib_frame(python_frame)
-                    and python_frame.f_globals.get("__name__") == "__main__"
+                    and self._is_entry_frame(thread, python_frame)
                 ):
                     self._stop_on_entry_realized = True
             if reason != "step":
@@ -4093,8 +4125,7 @@ class Tracer:
                     bps = [bp for bp in bps if bp.verified]
                 if not bps and not is_stepping and pending_stop_reason is None:
                     log.debug("No breakpoints at {0}:{1}.", source, line_number)
-                    # Realize stopOnEntry on the first line of the __main__ module if no other stop reason
-                    # (breakpoints take precedence over stopOnEntry)
+                    # A breakpoint on the entry line takes precedence.
                     from debugpy.server import api
 
                     if (
@@ -4106,9 +4137,7 @@ class Tracer:
                         and not self._stop_coordinator.has_release_barrier_locked(
                             thread
                         )
-                        and not is_internal_python_frame(python_frame)
-                        and not is_stdlib_frame(python_frame)
-                        and python_frame.f_globals.get("__name__") == "__main__"
+                        and self._is_entry_frame(thread, python_frame)
                     ):
                         self._stop_on_entry_realized = True
                         pending_stop_reason = "entry"

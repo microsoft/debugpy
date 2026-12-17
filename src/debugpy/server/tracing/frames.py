@@ -1459,6 +1459,7 @@ class Thread:
         has_trace_patterns = properties.has_trace_patterns
         has_filters = filtering.has_filters
         has_module_filters = filtering.has_module_filters
+        show_console_entry = just_my_code and api._config.get("stopOnEntry", False)
         log_info = "info" in log._levels or log.info is not _default_log_info
         internal_by_filename: dict[str, bool] = {}
         if library_by_filename is None:
@@ -1476,7 +1477,14 @@ class Thread:
                 continue
             code = python_frame.f_code
             filename = code.co_filename
-            if frame.force_include:
+            if frame.force_include or (
+                show_console_entry
+                and tracer._matches_console_script_entry(self, python_frame)
+                and (
+                    not has_filters
+                    or filtering.frame_exclude_by_rule(python_frame) is not True
+                )
+            ):
                 if has_trace_patterns and properties.excludes_path(
                     _resolve_stack_source(filename, sources_by_filename).path
                 ):

@@ -44,7 +44,8 @@ def launch_request(request):
     python = request("python", json.array(str, size=(1,)))
     cmdline = list(python)
 
-    if not request("noDebug", json.default(False)):
+    no_debug = request("noDebug", json.default(False))
+    if not no_debug:
         # see https://github.com/microsoft/debugpy/issues/861
         if sys.version_info[:2] >= (3, 11):
             cmdline += ["-X", "frozen_modules=off"]
@@ -68,7 +69,18 @@ def launch_request(request):
 
     # Use the copy of arguments that was propagated via the command line rather than
     # "args" in the request itself, to allow for shell expansion.
-    cmdline += sys.argv[1:]
+    console_script = request("consoleScript", str, optional=True)
+    if console_script == ():
+        cmdline += sys.argv[1:]
+    else:
+        target = (
+            os.path.join(
+                os.path.dirname(debugpy.__file__), "common", "console_script.py"
+            )
+            if no_debug
+            else sys.argv[1]
+        )
+        cmdline += [target, console_script, *sys.argv[2:]]
 
     process_name = request("processName", sys.executable)
 

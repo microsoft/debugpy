@@ -34,10 +34,22 @@ support free-threaded Python.
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Launch (script or module) | ✅ | `-m debugpy --listen ... myfile.py` or `-m mymodule` |
+| Launch an installed console script | ✅ | DAP `consoleScript` target |
 | Attach via socket (listen) | ✅ | Debuggee calls `debugpy.listen()`, client connects |
 | Attach via socket (connect) | ✅ | Debuggee calls `debugpy.connect()` to connect to a listening adapter |
 | Attach to PID | ✅ | Inject debugger into a running process by PID |
 | Run in terminal | ✅ | DAP `runInTerminal` for integrated/external terminals (`terminalLaunchTimeout` / `DEBUGPY_TERMINAL_SPAWN_TIMEOUT`) |
+
+To launch a console script by name, use a DAP configuration such as
+`{"request": "launch", "consoleScript": "my-tool", "args": ["--verbose"]}`.
+The selected Python resolves the name from installed `console_scripts` entry
+points, not from `PATH`. Use exactly one of `program`, `module`, `code`, or
+`consoleScript`. The callable sees the script name in `sys.argv[0]` and the
+configured arguments after it. This also applies to `noDebug` launches. If the
+name is missing or ambiguous, the debuggee reports an error and exits without
+calling an entry point. In a debug launch, `stopOnEntry` pauses in the selected
+entry point's module as it loads, or in the callable if the module is already
+loaded.
 
 Terminal launches (`integratedTerminal` and `externalTerminal`) wait up to 180
 seconds by default for the launcher to connect so slow shell initialization does

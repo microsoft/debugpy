@@ -858,6 +858,10 @@ class SettraceEngine(TracingEngine):
             and not tracer._breakpoint_requested
             and not tracer._step_manager.has_step(thread)
             and is_stdlib_filename(co_filename)
+            and not (
+                tracer._matches_console_script_entry(thread, frame)
+                and tracer._entry_requested()
+            )
         ):
             # Stdlib file — skip during normal execution. This means:
             # - Timer threads, import machinery, etc. are NOT suspended when a
@@ -878,6 +882,10 @@ class SettraceEngine(TracingEngine):
             and not tracer._stop_coordinator.has_pending_wait()
             and is_site_packages_filename(co_filename)
             and not tracer._step_manager.has_step(thread)
+            and not (
+                tracer._matches_console_script_entry(thread, frame)
+                and tracer._entry_requested()
+            )
         ):
             return self._trace_callback
 
@@ -976,8 +984,7 @@ class SettraceEngine(TracingEngine):
                     not tracer._stop_on_entry_realized
                     and api._config.get("stopOnEntry", False)
                     and tracer._stopped_by is None
-                    and not is_internal_python_frame(frame)
-                    and frame.f_globals.get("__name__") == "__main__"
+                    and tracer._is_entry_frame(thread, frame, exclude_stdlib=False)
                 ):
                     tracer._stop_on_entry_realized = True
                     pending_stop_reason = "entry"

@@ -68,12 +68,15 @@ def test_internal_exclusion_matches_runtime_skip():
 
 def test_stdlib_exclusion_matches_normal_execution_skip():
     thread = SimpleNamespace(is_traced=True)
-    engine = SettraceEngine(SimpleNamespace(
-        _this_thread=lambda: thread,
-        _pause_requested=False,
-        _breakpoint_requested=False,
-        _step_manager=SimpleNamespace(has_step=lambda thread: False),
-    ))
+    engine = SettraceEngine(
+        SimpleNamespace(
+            _this_thread=lambda: thread,
+            _pause_requested=False,
+            _breakpoint_requested=False,
+            _step_manager=SimpleNamespace(has_step=lambda thread: False),
+            _matches_console_script_entry=lambda thread, frame: False,
+        )
+    )
     frame = fake_frame(os.__file__)
     assert "during normal execution" in engine.breakpoint_exclusion_reason(
         frame.f_code.co_filename

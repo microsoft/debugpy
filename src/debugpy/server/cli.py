@@ -189,6 +189,7 @@ switches = [
     ("",                        "<filename>",       set_target("file", positional=True)),
     ("-m",                      "<module>",         set_target("module")),
     ("-c",                      "<code>",           set_target("code")),
+    ("--console-script",        "<name>",           set_target("console_script")),
     ("--pid",                   "<pid>",            set_target("pid", pid)),
 ]
 # fmt: on
@@ -504,6 +505,17 @@ def run_module():
             run_module_as_main(options.target, alter_argv=True)
 
 
+def run_console_script():
+    from debugpy.common.console_script import invoke, resolve
+    from debugpy.server.tracing import tracer
+
+    start_debugging(options.target)
+    _ensure_settrace_on_main_thread()
+    entry_point = resolve(options.target)
+    with tracer.console_script_entry(entry_point.module):
+        invoke(entry_point.load())
+
+
 def run_code():
     # Add current directory to path, like Python itself does for -c.
     if not _skip_sys_path_prepend():
@@ -626,6 +638,7 @@ def main():
             "file": run_file,
             "module": run_module,
             "code": run_code,
+            "console_script": run_console_script,
             "pid": attach_to_pid,
         }[options.target_kind]
         run()

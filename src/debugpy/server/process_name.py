@@ -33,7 +33,7 @@ def set_execution_target(kind: str, target: str) -> None:
     """Record the original CLI target before the debug connection starts."""
     global _execution_target
 
-    if kind not in {"file", "module", "code"}:
+    if kind not in {"file", "module", "code", "console_script"}:
         raise ValueError(f"unsupported execution target kind: {kind!r}")
     _execution_target = (kind, "-c" if kind == "code" else target)
 

@@ -23,6 +23,7 @@ import tests
 from tests import code, timeline, watchdog
 from tests.debug import comms, config, output
 from tests.patterns import some
+from tests.patterns._impl import Some
 
 DEBUGGEE_PYTHONPATH = tests.root / "DEBUGGEE_PYTHONPATH"
 
@@ -239,7 +240,7 @@ class Session(object):
         """The "launch" or "attach" request that started executing code in this session.
         """
 
-        self.expected_exit_code = 0
+        self.expected_exit_code: int | Some | None = 0
         """The expected exit code for the debuggee process.
 
         If None, the debuggee is not expected to exit when the Session is closed.

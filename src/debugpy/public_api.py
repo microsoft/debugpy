@@ -28,7 +28,7 @@ class CliOptions:
     """Options that were passed to the debugpy CLI entry point."""
 
     mode: typing.Literal["connect", "listen"]
-    target_kind: typing.Literal["file", "module", "code", "pid"]
+    target_kind: typing.Literal["file", "module", "code", "console_script", "pid"]
     address: Endpoint
     log_to: str | None = None
     log_to_stderr: bool = False

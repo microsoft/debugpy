@@ -65,6 +65,7 @@ class DebugConfig(MutableMapping):
         "args": [],
         "code": (),
         "console": "internal",
+        "consoleScript": (),
         "cwd": (),
         "debugLauncherPython": (),
         "env": {},

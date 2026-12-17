@@ -3,6 +3,7 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import json
 import os
 import pytest
 import re
@@ -10,14 +11,16 @@ import subprocess
 import sys
 import threading
 import time
+import venv
 import zipfile
+from pathlib import Path
 
 import coverage
 import debugpy
 from debugpy.common import log, messaging
 from tests import debug, test_data, timeline
 from tests.debug import runners, session as debug_session, targets
-from tests.patterns import some
+from tests.patterns import dap, some
 
 
 @pytest.mark.parametrize("run", runners.all)
@@ -50,6 +53,196 @@ def test_run(pyfile, target, run):
         backchannel.send("continue")
         session.wait_for_next_event("terminated")
         session.proceed()
+
+
+@pytest.fixture(scope="module")
+def console_script_environment(tmp_path_factory):
+    root = tmp_path_factory.mktemp("console-script")
+    venv.create(root)
+    python = root / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    site_packages = Path(
+        subprocess.check_output(
+            [python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+    )
+    module = site_packages / "debugpy_test_tool_impl.py"
+    module.write_text(
+        "import sys\n"
+        "import json\n"
+        "def main():\n"
+        "    assert __name__ == 'debugpy_test_tool_impl'\n"
+        "    print(json.dumps(sys.argv))\n"
+        "    return 7\n",
+        encoding="utf-8",
+    )
+    (site_packages / "debugpy_test_unrelated.py").write_text(
+        "raise RuntimeError('unrelated entry point imported')\n", encoding="utf-8"
+    )
+    (site_packages / "debugpy_test_tool_alias.py").write_text(
+        "from debugpy_test_tool_impl import main\n", encoding="utf-8"
+    )
+    (site_packages / "debugpy_test_tool_preload.pth").write_text(
+        "import os; os.environ.get('DEBUGPY_TEST_PRELOAD_CONSOLE_SCRIPT')"
+        " and __import__('debugpy_test_tool_alias')\n",
+        encoding="utf-8",
+    )
+    for package, scripts in (
+        (
+            "debugpy_test_tools",
+            "debugpy-test-tool = debugpy_test_tool_impl:main\n"
+            "debugpy-test-preloaded = debugpy_test_tool_alias:main\n"
+            "debugpy-test-duplicate = debugpy_test_unrelated:main\n",
+        ),
+        (
+            "debugpy_test_other",
+            "debugpy-test-duplicate = debugpy_test_unrelated:main\n"
+            "debugpy-test-other = debugpy_test_unrelated:main\n",
+        ),
+    ):
+        dist = site_packages / f"{package}-1.0.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {package}\nVersion: 1.0\n", encoding="utf-8"
+        )
+        (dist / "entry_points.txt").write_text(
+            "[console_scripts]\n" + scripts, encoding="utf-8"
+        )
+    return str(python), str(module)
+
+
+@pytest.mark.parametrize("no_debug", [False, True])
+def test_console_script_launch(console_script_environment, no_debug):
+    python, module = console_script_environment
+    name = "debugpy-test-tool"
+    args = ["--listen", "two words", "", "a'b"]
+    with debug.Session() as session:
+        session.expected_exit_code = some.int
+        session.config.update(
+            {
+                "python": [python],
+                "console": "integratedTerminal" if no_debug else "internalConsole",
+                "consoleScript": name,
+                "args": args,
+                "noDebug": no_debug,
+                "justMyCode": False,
+                "redirectOutput": True,
+                "subProcess": False,
+            }
+        )
+        session.spawn_adapter()
+        launch = session.request_launch()
+        if not no_debug:
+            assert launch is not None
+            with launch:
+                session.set_breakpoints(module, [2])
+            stopped = session.wait_for_stop(
+                expected_frames=[dap.frame(dap.source(module), 2)]
+            )
+            assert stopped.body["reason"] == "breakpoint"
+            session.request_continue()
+        session.wait_for_next_event("terminated")
+        assert session.exit_code == 7
+        assert [event["name"] for event in session.all_events("process")] == [name]
+        assert session.output("stdout") == json.dumps([name, *args]) + "\n"
+        assert "unrelated entry point imported" not in session.output("stderr")
+
+
+@pytest.mark.parametrize("mode", ["entry", "breakpoint", "preloaded"])
+def test_console_script_stop_on_entry(
+    console_script_environment, tracing_backend, mode
+):
+    python, module = console_script_environment
+    preloaded = mode == "preloaded"
+    name = "debugpy-test-preloaded" if preloaded else "debugpy-test-tool"
+    line = 4 if preloaded else 1
+    with debug.Session() as session:
+        session.expected_exit_code = 7
+        session.config.update(
+            {
+                "python": [python],
+                "console": "internalConsole",
+                "consoleScript": name,
+                "stopOnEntry": True,
+                "redirectOutput": True,
+                "subProcess": False,
+            }
+        )
+        if preloaded:
+            session.config.env["DEBUGPY_TEST_PRELOAD_CONSOLE_SCRIPT"] = "1"
+        session.spawn_adapter()
+        launch = session.request_launch()
+        assert launch is not None
+        with launch:
+            if mode == "breakpoint":
+                session.set_breakpoints(module, [line])
+
+        first = session.wait_for_next(
+            timeline.Event("stopped") | timeline.Event("terminated"), observe=False
+        )
+        assert first.event == "stopped", "Console script exited without stopping"
+        session.wait_for_stop(
+            "breakpoint" if mode == "breakpoint" else "entry",
+            expected_frames=[dap.frame(dap.source(module), line)],
+        )
+        session.request_continue()
+        last = session.wait_for_next(
+            timeline.Event("stopped") | timeline.Event("terminated")
+        )
+        assert last.event == "terminated"
+        assert session.output("stdout") == json.dumps([name]) + "\n"
+
+
+@pytest.mark.parametrize(
+    "name, error",
+    [
+        ("debugpy-test-missing", "is not installed"),
+        ("debugpy-test-duplicate", "is ambiguous"),
+    ],
+)
+def test_console_script_resolution_error(console_script_environment, name, error):
+    python, _ = console_script_environment
+    with debug.Session() as session:
+        session.expected_exit_code = some.int
+        session.config.update(
+            {
+                "python": [python],
+                "console": "internalConsole",
+                "consoleScript": name,
+                "subProcess": False,
+            }
+        )
+        session.spawn_adapter()
+        launch = session.request_launch()
+        assert launch is not None
+        with launch:
+            pass
+        session.wait_for_next_event("terminated")
+        assert session.exit_code == 1
+        assert session.output("stdout") == ""
+        assert (
+            session.output("stderr")
+            == f"Console script {name!r} {error} in the selected Python.\n"
+        )
+
+
+@pytest.mark.parametrize(
+    "target, error",
+    [
+        ({}, "must be specified"),
+        ({"consoleScript": ""}, "non-empty name"),
+        *(
+            ({"consoleScript": "test-tool", key: "test"}, "mutually exclusive")
+            for key in ("program", "module", "code")
+        ),
+    ],
+)
+def test_console_script_launch_validation(target, error):
+    with debug.Session() as session:
+        session.expected_exit_code = None
+        session.spawn_adapter()
+        with pytest.raises(messaging.MessageHandlingError, match=error):
+            session.request("launch", target, freeze=False)
 
 
 @pytest.mark.parametrize(

@@ -374,7 +374,7 @@ class Client(components.Component):
         if launcher_python == ():
             launcher_python = python[0]
 
-        program = module = code = ()
+        program = module = code = console_script = ()
         if "program" in request:
             program = request("program", str)
             args = [program]
@@ -387,15 +387,24 @@ class Client(components.Component):
             code = request("code", json.array(str, vectorize=True, size=(1,)))
             args = ["-c", "\n".join(code)]
             request.arguments["processName"] = "-c"
+        if "consoleScript" in request:
+            console_script = request("consoleScript", str)
+            if not console_script.strip():
+                raise request.isnt_valid('"consoleScript" must be a non-empty name')
+            # Keep the name in the request, not in runInTerminal's shell arguments.
+            args = ["--console-script"]
+            request.arguments["processName"] = console_script
 
-        num_targets = len([x for x in (program, module, code) if x != ()])
+        num_targets = len(
+            [x for x in (program, module, code, console_script) if x != ()]
+        )
         if num_targets == 0:
             raise request.isnt_valid(
-                'either "program", "module", or "code" must be specified'
+                'one of "program", "module", "code", or "consoleScript" must be specified'
             )
         elif num_targets != 1:
             raise request.isnt_valid(
-                '"program", "module", and "code" are mutually exclusive'
+                '"program", "module", "code", and "consoleScript" are mutually exclusive'
             )
 
         console = request(
