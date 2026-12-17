@@ -1098,9 +1098,9 @@ class TestJsonMessageChannel(object):
         request = channel.send_request("initialize")
         channel.start()
         try:
-            assert disconnected.wait(1)
-            channel._parser_thread.join(1)
-            assert not channel._parser_thread.is_alive()
+            channel.wait()
+            assert channel.is_closed
+            assert disconnected.is_set()
             with pytest.raises(messaging.NoMoreMessages) as exc_info:
                 request.wait_for_response()
             assert exc_info.value.cause is request
