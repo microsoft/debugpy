@@ -414,6 +414,7 @@ def _settrace(
     client_access_token=None,
     parent_session_pid=None,
     subprocess_bootstrap=False,
+    connect_timeout=None,
     **kwargs,
 ):
     global _startup_adapter
@@ -422,11 +423,15 @@ def _settrace(
     # The stdin in notification is not acted upon in debugpy, so, disable it.
     kwargs.setdefault("notify_stdin", False)
 
-    Adapter.server_access_token = access_token
-    Adapter.adapter_access_token = client_access_token
-    Adapter.parent_session_pid = parent_session_pid
-
-    adapter = Adapter.connect(host, port, subprocess_bootstrap=subprocess_bootstrap)
+    adapter = Adapter.connect(
+        host,
+        port,
+        server_access_token=access_token,
+        adapter_access_token=client_access_token,
+        parent_session_pid=parent_session_pid,
+        subprocess_bootstrap=subprocess_bootstrap,
+        timeout=connect_timeout,
+    )
     with _startup_lock:
         _startup_adapter = adapter
 
@@ -972,8 +977,14 @@ def connect(
     access_token=None,
     parent_session_pid=None,
     _subprocess_bootstrap=False,
+    timeout=None,
 ):
     global _startup_adapter
+    if timeout is not None and (
+        type(timeout) not in (int, float) or not 0 < timeout < float("inf")
+    ):
+        raise ValueError("timeout must be a positive finite number of seconds or None")
+
     host, port = address
     adapter = _settrace(
         host=host,
@@ -981,6 +992,7 @@ def connect(
         client_access_token=access_token,
         parent_session_pid=parent_session_pid,
         subprocess_bootstrap=_subprocess_bootstrap,
+        connect_timeout=timeout,
         **settrace_kwargs,
     )
     if _subprocess_bootstrap:

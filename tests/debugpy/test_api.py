@@ -737,6 +737,102 @@ def test_get_debugger_endpoint_connect_lifecycle(pyfile):
             assert session.debuggee.wait(timeout=10) == 0
 
 
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), True])
+def test_connect_rejects_invalid_timeout(monkeypatch, timeout):
+    import debugpy
+
+    create_socket = Mock()
+    monkeypatch.setattr(sockets, "create_client_for_host", create_socket)
+    with pytest.raises(ValueError, match="timeout must be a positive finite number"):
+        debugpy.connect(("127.0.0.1", 5678), timeout=timeout)
+    create_socket.assert_not_called()
+
+
+def test_connect_tcp_timeout_allows_retry(pyfile):
+    @pyfile
+    def code_to_debug():
+        import socket
+        import time
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        import debugpy
+        from debugpy.common import messaging, sockets
+        from debugpy.server.adapters import Adapter
+
+        debugpy.configure(subProcess=False)
+        timeout = 0.25
+        attempts = []
+        create_socket = sockets.create_client_for_host
+
+        def track_socket(host):
+            sock = create_socket(host)
+            attempts.append(sock)
+            return sock
+
+        with ExitStack() as stack:
+            pending = stack.enter_context(
+                sockets.create_server("127.0.0.1", 0, backlog=1)
+            ).getsockname()
+            retry_listener = stack.enter_context(
+                sockets.create_server("127.0.0.1", 0, timeout=5)
+            )
+            # Kernels differ in how many connections they queue. Keep each
+            # filler open and confirm saturation without accepting any of them.
+            for _ in range(32):
+                filler = stack.enter_context(socket.socket())
+                filler.settimeout(timeout)
+                try:
+                    filler.connect(pending)
+                except TimeoutError:
+                    filler.close()
+                    break
+            else:
+                raise AssertionError("Could not saturate the owned listener")
+
+            stack.enter_context(
+                patch.object(sockets, "create_client_for_host", track_socket)
+            )
+            start = time.monotonic()
+            try:
+                debugpy.connect(pending, access_token="expired", timeout=timeout)
+            except TimeoutError:
+                elapsed = time.monotonic() - start
+            else:
+                raise AssertionError(
+                    "Connect to the saturated listener did not time out"
+                )
+
+            assert timeout * 0.8 <= elapsed < timeout + 1, elapsed
+            assert len(attempts) == 1 and attempts[0].fileno() == -1
+            assert Adapter.instance is None
+            assert Adapter.adapter_access_token is None
+            assert debugpy.get_debugger_endpoint() is None
+            assert not debugpy.is_client_connected()
+
+            retry = retry_listener.getsockname()
+            assert debugpy.connect(retry, access_token="retry", timeout=timeout) == retry
+            peer, _ = retry_listener.accept()
+            stack.enter_context(peer)
+            assert len(attempts) == 2 and attempts[1].gettimeout() is None
+            assert debugpy.get_debugger_endpoint() == retry
+            stream = messaging.JsonIOStream.from_socket(peer)
+            stack.callback(stream.close)
+            peer.settimeout(5)
+            stream.write_json(
+                {"seq": 1, "type": "request", "command": "debugpyAuthorize"}
+            )
+            response = stream.read_json()
+            assert response["request_seq"] == 1 and response["success"], response
+            assert response["body"]["clientAccessToken"] == "retry"
+
+    with debug.Session() as session:
+        session.expected_exit_code = None
+        session.spawn_debuggee([code_to_debug])
+        assert session.debuggee is not None
+        assert session.debuggee.wait(timeout=15) == 0
+
+
 def test_get_debugger_endpoint_clears_after_listener_shutdown(pyfile):
     @pyfile
     def code_to_debug():

@@ -1050,6 +1050,18 @@ debugpy.listen(5678)
 ...
 ```
 
+### Limiting the outbound TCP connection time
+
+Use `debugpy.connect(("127.0.0.1", 5678), timeout=0.5)` to wait at most
+0.5 seconds for the TCP connection to an existing debug adapter. The timeout
+must be a positive, finite number of seconds. Omitting it (or passing `None`)
+preserves the default socket behavior.
+
+The timeout does not cover hostname resolution, local debugger setup, or later
+authentication and IDE attachment. If the TCP attempt times out, `connect()`
+raises `TimeoutError`, closes the attempt's socket, and leaves no active debug
+session. You can retry `connect()` in the same process.
+
 ### Reading the active debugger endpoint
 
 Call `debugpy.get_debugger_endpoint()` to retrieve the active `(host, port)`

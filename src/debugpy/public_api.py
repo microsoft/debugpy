@@ -194,6 +194,7 @@ def connect(
     *,
     access_token: str | None = None,
     parent_session_pid: int | None = None,
+    timeout: float | None = None,
 ) -> Endpoint:
     """Tells an existing debug adapter instance that is listening on the
     specified address to debug this process.
@@ -209,7 +210,16 @@ def connect(
     with. This is useful if running in a process that is not an immediate
     child of the parent process being debugged.
 
-    This function does't wait for a client to connect to the debug
+    `timeout` is a positive, finite number of seconds to wait for the TCP
+    connection. `None` preserves the default socket behavior. The timeout
+    does not cover hostname resolution, local debugger setup, or
+    subsequent adapter authentication and client attachment.
+
+    If the TCP attempt times out, this function raises `TimeoutError`,
+    closes the attempt's socket, and leaves no debug session active. You
+    can call `connect` again.
+
+    This function doesn't wait for a client to connect to the debug
     adapter that it connects to. Use `wait_for_client` to block
     execution until the client connects.
     """

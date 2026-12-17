@@ -314,14 +314,34 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
             pass
 
     @classmethod
-    def connect(self, host, port, *, subprocess_bootstrap=False) -> "Adapter":
-        assert self.instance is None
+    def connect(
+        cls,
+        host,
+        port,
+        *,
+        server_access_token=None,
+        adapter_access_token=None,
+        parent_session_pid=None,
+        subprocess_bootstrap=False,
+        timeout=None,
+    ) -> "Adapter":
+        assert cls.instance is None
         log.info("Connecting to adapter at {0}:{1}", host, port)
         sock = sockets.create_client_for_host(host)
-        sock.connect((host, port))
-        stream = messaging.JsonIOStream.from_socket(sock, "Adapter")
+        try:
+            if timeout is not None:
+                sock.settimeout(timeout)
+            sock.connect((host, port))
+            stream = messaging.JsonIOStream.from_socket(sock, "Adapter")
+        except BaseException:
+            sock.close()
+            raise
+
+        cls.server_access_token = server_access_token
+        cls.adapter_access_token = adapter_access_token
+        cls.parent_session_pid = parent_session_pid
         adapter = Adapter(stream, subprocess_bootstrap=subprocess_bootstrap)
-        self.instance = adapter
+        cls.instance = adapter
         return adapter
 
     @classmethod
