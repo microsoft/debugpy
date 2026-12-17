@@ -23,22 +23,32 @@ _sessions_changed = threading.Event()
 _MAX_ANCESTOR_DEPTH = 64
 
 
-def _get_parent_pid_linux(pid: int) -> Union[int, None]:
+def _get_proc_stat_field(pid: int, index: int) -> Union[int, None]:
+    """Returns a numeric field of /proc/<pid>/stat, where index 0 corresponds to
+    field 3 as numbered in proc_pid_stat(5).
+    """
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
             stat = f.read()
     except OSError:
         return None
+    # Field 2 is the parenthesized process name, which can itself contain spaces and
+    # parentheses.
     rparen = stat.rfind(")")
     if rparen == -1:
         return None
-    fields = stat[rparen + 1 :].split()
-    if len(fields) < 2:
-        return None
     try:
-        return int(fields[1])
-    except ValueError:
+        return int(stat[rparen + 1 :].split()[index])
+    except (IndexError, ValueError):
         return None
+
+
+def _linux_process_info():
+    # Fields 4 (ppid) and 22 (starttime).
+    return (
+        lambda pid: _get_proc_stat_field(pid, 1),
+        lambda pid: _get_proc_stat_field(pid, 19),
+    )
 
 
 def _get_ppid_map_windows() -> dict[int, int]:
@@ -95,62 +105,137 @@ def _get_ppid_map_windows() -> dict[int, int]:
     return ppid_map
 
 
-def _get_ppid_map_ps() -> dict[int, int]:
+def _get_start_time_windows(pid: int) -> Union[int, None]:
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [
+        ctypes.POINTER(wintypes.FILETIME)
+    ] * 4
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
     try:
-        output = subprocess.check_output(
-            ["ps", "-axo", "pid=,ppid="],
-            stdin=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        )
-    except Exception:
-        return {}
-    ppid_map: dict[int, int] = {}
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        try:
-            ppid_map[int(parts[0])] = int(parts[1])
-        except ValueError:
-            continue
-    return ppid_map
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        creation_time = times[0]
+        return (creation_time.dwHighDateTime << 32) | creation_time.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
 
 
-def is_descendant_pid(pid: int, ancestor_pids: set[int]) -> bool:
-    """Returns True if pid is in ancestor_pids or is an OS process-tree descendant
-    of one of them, and False if that can't be determined.
+def _windows_process_info():
+    ppid_map = None
+
+    def get_parent_pid(pid):
+        nonlocal ppid_map
+        if ppid_map is None:
+            ppid_map = _get_ppid_map_windows()
+        ppid = ppid_map.get(pid)
+        if ppid is None:
+            return None
+        # Windows doesn't update the parent PID of a process when its parent exits,
+        # so it might refer to an unrelated process that reused the PID afterwards,
+        # which would have been created after the child.
+        child_start_time = _get_start_time_windows(pid)
+        parent_start_time = _get_start_time_windows(ppid)
+        if (
+            child_start_time is None
+            or parent_start_time is None
+            or parent_start_time > child_start_time
+        ):
+            return None
+        return ppid
+
+    return get_parent_pid, _get_start_time_windows
+
+
+def _ps_process_info():
+    # A single snapshot is used for both lookups, so that they are consistent.
+    table = None
+
+    def get(pid, index):
+        nonlocal table
+        if table is None:
+            table = {}
+            try:
+                output = subprocess.check_output(
+                    ["ps", "-axo", "pid=,ppid=,lstart="],
+                    stdin=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                )
+            except Exception:
+                output = ""
+            for line in output.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                try:
+                    table[int(parts[0])] = (int(parts[1]), " ".join(parts[2:]))
+                except ValueError:
+                    continue
+        entry = table.get(pid)
+        return None if entry is None else entry[index]
+
+    return (lambda pid: get(pid, 0)), (lambda pid: get(pid, 1))
+
+
+def _get_process_info():
+    """Returns functions that look up the parent PID and the start time of a process.
+
+    The start time identifies a process even if its PID is reused later.
+    """
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        return _linux_process_info()
+    if sys.platform == "win32":
+        return _windows_process_info()
+    return _ps_process_info()
+
+
+def _has_ancestor(pid, ancestor_pids, get_parent_pid) -> bool:
+    current = pid
+    visited: set[int] = set()
+    for _ in range(_MAX_ANCESTOR_DEPTH):
+        if current <= 1 or current in visited:
+            return False
+        visited.add(current)
+        ppid = get_parent_pid(current)
+        if ppid is None or ppid <= 0:
+            return False
+        if ppid in ancestor_pids:
+            return True
+        current = ppid
+    return False
+
+
+def get_descendant_start_time(pid: int, ancestor_pids: set[int]):
+    """If pid refers to one of ancestor_pids or to an OS process-tree descendant of one
+    of them, returns the start time of that process, which can be passed to
+    is_same_process() later. Otherwise, or if that can't be determined, returns None.
     """
     roots = {p for p in ancestor_pids if isinstance(p, int) and p > 0}
     if not isinstance(pid, int) or pid <= 0 or not roots:
-        return False
-    if pid in roots:
-        return True
-
+        return None
     try:
-        if sys.platform.startswith("linux") and os.path.isdir("/proc"):
-            get_parent_pid = _get_parent_pid_linux
-        else:
-            ppid_map = (
-                _get_ppid_map_windows()
-                if sys.platform == "win32"
-                else _get_ppid_map_ps()
-            )
-            get_parent_pid = ppid_map.get
-
-        current = pid
-        visited: set[int] = set()
-        for _ in range(_MAX_ANCESTOR_DEPTH):
-            if current <= 1 or current in visited:
-                return False
-            visited.add(current)
-            ppid = get_parent_pid(current)
-            if ppid is None or ppid <= 0:
-                return False
-            if ppid in roots:
-                return True
-            current = ppid
+        get_parent_pid, get_start_time = _get_process_info()
+        start_time = get_start_time(pid)
+        if start_time is None:
+            return None
+        if pid not in roots and not _has_ancestor(pid, roots, get_parent_pid):
+            return None
+        # Make sure that the PID wasn't reused while its ancestry was being checked.
+        return start_time if get_start_time(pid) == start_time else None
     except Exception:
         log.swallow_exception(
             "Failed to determine whether PID={0} is a descendant of {1}:",
@@ -158,7 +243,50 @@ def is_descendant_pid(pid: int, ancestor_pids: set[int]) -> bool:
             sorted(roots),
             level="warning",
         )
-    return False
+        return None
+
+
+def is_same_process(pid: int, start_time) -> bool:
+    """Whether pid still refers to the process that had the specified start time."""
+    if start_time is None:
+        return False
+    try:
+        _, get_start_time = _get_process_info()
+        return get_start_time(pid) == start_time
+    except Exception:
+        log.swallow_exception(
+            "Failed to get the start time of PID={0}:", pid, level="warning"
+        )
+        return False
+
+
+def terminate_process(pid: int, start_time) -> bool:
+    """Sends SIGTERM to pid if it still refers to the process that had the specified
+    start time. Returns False without sending the signal if it doesn't.
+    """
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+    pidfd = None
+    if pidfd_open is not None and pidfd_send_signal is not None:
+        try:
+            # Pin the process, so that its PID can't be reused by another process
+            # between the identity check below and sending the signal.
+            pidfd = pidfd_open(pid)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass  # pidfd is not supported by the kernel; fall back to os.kill().
+    try:
+        if not is_same_process(pid, start_time):
+            return False
+        if pidfd is not None and pidfd_send_signal is not None:
+            pidfd_send_signal(pidfd, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+        return True
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
 
 
 def launch_root_pids() -> set[int]:
@@ -172,8 +300,8 @@ def launch_root_pids() -> set[int]:
         }
 
 
-def is_launch_descendant(pid: int) -> bool:
-    return is_descendant_pid(pid, launch_root_pids())
+def get_launch_descendant_start_time(pid: int):
+    return get_descendant_start_time(pid, launch_root_pids())
 
 
 class Session(util.Observable):
@@ -425,10 +553,10 @@ class Session(util.Observable):
                         pids_killed.add(conn.pid)
                         # The PID is self-reported by the debug server, so only signal
                         # processes that are verifiably part of the debuggee's tree.
-                        if not (
-                            conn.is_verified_launch_descendant
-                            or is_descendant_pid(conn.pid, root_pids)
-                        ):
+                        start_time = conn.launch_descendant_start_time
+                        if start_time is None:
+                            start_time = get_descendant_start_time(conn.pid, root_pids)
+                        if start_time is None:
                             log.warning(
                                 "Not killing {0}: it is not a known descendant of "
                                 "the debuggee.",
@@ -441,7 +569,15 @@ class Session(util.Observable):
                             continue
                         log.info("Killing {0}", conn)
                         try:
-                            os.kill(conn.pid, signal.SIGTERM)
+                            # The PID might have been reused by an unrelated process
+                            # after it was verified, so this checks it again.
+                            if not terminate_process(conn.pid, start_time):
+                                log.warning(
+                                    "Not killing {0}: its PID no longer refers to "
+                                    "the verified process.",
+                                    conn,
+                                )
+                                conn.channel.close()
                         except Exception:
                             log.swallow_exception("Failed to kill {0}", conn)
 

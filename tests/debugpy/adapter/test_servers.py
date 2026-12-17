@@ -180,13 +180,30 @@ def test_authenticate_validates_client_access_token(
 
 @pytest.mark.parametrize("terminate_debuggee", [None, True, False])
 def test_finalize_kills_only_verified_descendants(monkeypatch, terminate_debuggee):
+    # pid -> (ppid, start time)
+    processes = {
+        1000: (1, "start-1000"),
+        # Verified at connect time, and reparented since.
+        2000: (1, "start-2000"),
+        # Not verified at connect time, but still a descendant.
+        3000: (1000, "start-3000"),
+        # Verified at connect time, but the PID was reused by another process since.
+        4000: (1000, "start-4000-reused"),
+        5555: (1, "start-5555"),
+    }
+    monkeypatch.setattr(
+        sessions,
+        "_get_process_info",
+        lambda: (
+            lambda pid: processes.get(pid, (None, None))[0],
+            lambda pid: processes.get(pid, (None, None))[1],
+        ),
+    )
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
     killed = []
     monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
     monkeypatch.setattr(servers, "stop_serving", lambda: None)
     monkeypatch.setattr(servers, "dont_wait_for_first_connection", lambda: None)
-    monkeypatch.setattr(
-        sessions, "is_descendant_pid", lambda pid, roots: pid == 3000 and roots == {1000}
-    )
 
     class DummyChannel:
         def __init__(self):
@@ -196,9 +213,9 @@ def test_finalize_kills_only_verified_descendants(monkeypatch, terminate_debugge
             self.closed = True
 
     class DummyConn:
-        def __init__(self, pid, verified):
+        def __init__(self, pid, start_time):
             self.pid = pid
-            self.is_verified_launch_descendant = verified
+            self.launch_descendant_start_time = start_time
             self.channel = DummyChannel()
 
         def __str__(self):
@@ -216,13 +233,14 @@ def test_finalize_kills_only_verified_descendants(monkeypatch, terminate_debugge
         is_connected = False
         pid = 1000
 
-    verified_at_connect = DummyConn(2000, verified=True)
-    verified_at_finalize = DummyConn(3000, verified=False)
-    unrelated = DummyConn(5555, verified=False)
+    verified_at_connect = DummyConn(2000, "start-2000")
+    verified_at_finalize = DummyConn(3000, None)
+    reused = DummyConn(4000, "start-4000")
+    unrelated = DummyConn(5555, None)
     monkeypatch.setattr(
         servers,
         "connections",
-        lambda: [verified_at_connect, verified_at_finalize, unrelated],
+        lambda: [verified_at_connect, verified_at_finalize, reused, unrelated],
     )
 
     session = sessions.Session()
@@ -231,49 +249,95 @@ def test_finalize_kills_only_verified_descendants(monkeypatch, terminate_debugge
     session.finalize("test", terminate_debuggee=terminate_debuggee)
 
     # Remaining debuggee subprocesses are still cleaned up at the end of a "launch"
-    # session, but a self-reported PID outside the debuggee's tree is never signaled.
+    # session, but a self-reported PID outside the debuggee's tree is never signaled,
+    # and neither is a PID that no longer refers to the process that was verified.
     assert sorted(killed) == [2000, 3000]
-    assert unrelated.channel.closed
     assert not verified_at_connect.channel.closed
+    assert reused.channel.closed
+    assert unrelated.channel.closed
 
 
-def test_is_descendant_pid(monkeypatch):
+def test_descendant_start_time_identifies_process(monkeypatch):
+    me = os.getpid()
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
-        assert sessions.is_descendant_pid(os.getpid(), {os.getpid()})
-        assert sessions.is_descendant_pid(proc.pid, {os.getpid()})
-        assert not sessions.is_descendant_pid(os.getpid(), {proc.pid})
-        assert not sessions.is_descendant_pid(-1, {os.getpid()})
-        assert not sessions.is_descendant_pid(0, {os.getpid()})
-        assert not sessions.is_descendant_pid(proc.pid, set())
-    finally:
-        proc.terminate()
+        assert sessions.get_descendant_start_time(me, {me}) is not None
+        start_time = sessions.get_descendant_start_time(proc.pid, {me})
+        assert start_time is not None
+        assert sessions.is_same_process(proc.pid, start_time)
+        assert sessions.get_descendant_start_time(me, {proc.pid}) is None
+        assert sessions.get_descendant_start_time(-1, {me}) is None
+        assert sessions.get_descendant_start_time(0, {me}) is None
+        assert sessions.get_descendant_start_time(proc.pid, set()) is None
+
+        assert not sessions.terminate_process(proc.pid, "not its start time")
+        assert proc.poll() is None
+        assert sessions.terminate_process(proc.pid, start_time)
         proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
 
     # A failure to inspect the process tree must not be treated as a match.
-    def fail(*_):
+    def fail():
         raise OSError("process lookup failed")
 
-    monkeypatch.setattr(sessions, "_get_parent_pid_linux", fail)
-    monkeypatch.setattr(sessions, "_get_ppid_map_windows", fail)
-    monkeypatch.setattr(sessions, "_get_ppid_map_ps", fail)
-    assert not sessions.is_descendant_pid(12345, {os.getpid()})
+    monkeypatch.setattr(sessions, "_get_process_info", fail)
+    assert sessions.get_descendant_start_time(12345, {me}) is None
+    assert not sessions.is_same_process(me, "any")
 
 
-def test_get_parent_pid_linux_parses_comm_with_spaces_and_parens(monkeypatch, tmp_path):
+def test_linux_process_info_parses_comm_with_spaces_and_parens(monkeypatch, tmp_path):
     stat_file = tmp_path / "stat"
-    stat_file.write_text("42 (my (app) 1) S 10 10 10 0 -1 0\n", encoding="utf-8")
+    stat_file.write_text(
+        "42 (my (app) 1) S 10 10 10 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 "
+        "123456 1000 200\n",
+        encoding="utf-8",
+    )
 
     def fake_open(path, *args, **kwargs):
         assert path == "/proc/42/stat"
         return open(stat_file, *args, **kwargs)
 
     monkeypatch.setattr(sessions, "open", fake_open, raising=False)
-    assert sessions._get_parent_pid_linux(42) == 10
+    get_parent_pid, get_start_time = sessions._linux_process_info()
+    assert get_parent_pid(42) == 10
+    assert get_start_time(42) == 123456
+
+
+def test_ps_process_info_uses_one_snapshot(monkeypatch):
+    calls = []
+
+    def fake_check_output(args, **kwargs):
+        calls.append(args)
+        return "    1     0 Thu Dec 17 21:30:00 2026\n   42     1 Thu Dec 17 21:34:43 2026\n"
+
+    monkeypatch.setattr(sessions.subprocess, "check_output", fake_check_output)
+    get_parent_pid, get_start_time = sessions._ps_process_info()
+    assert get_parent_pid(42) == 1
+    assert get_start_time(42) == "Thu Dec 17 21:34:43 2026"
+    assert get_parent_pid(7) is None
+    assert get_start_time(7) is None
+    assert calls == [["ps", "-axo", "pid=,ppid=,lstart="]]
+
+
+@pytest.mark.parametrize("parent_start_time, expected", [(5, 100), (50, None)])
+def test_windows_parent_must_predate_child(monkeypatch, parent_start_time, expected):
+    # Windows keeps the original parent PID of a process after its parent exits, so a
+    # parent that was created after the child is a different process that reused it.
+    monkeypatch.setattr(sessions, "_get_ppid_map_windows", lambda: {200: 100})
+    monkeypatch.setattr(
+        sessions,
+        "_get_start_time_windows",
+        lambda pid: {100: parent_start_time, 200: 10}.get(pid),
+    )
+    get_parent_pid, _ = sessions._windows_process_info()
+    assert get_parent_pid(200) == expected
 
 
 def test_inject_passes_adapter_access_token_via_env(monkeypatch):

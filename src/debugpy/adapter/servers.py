@@ -68,7 +68,10 @@ class Connection(object):
 
     ppid: int | None
 
-    is_verified_launch_descendant: bool
+    launch_descendant_start_time: object
+    """If not None, this server's process was verified to be a descendant of a
+    launched debuggee, and this is its start time at that point.
+    """
 
     channel: messaging.JsonMessageChannel
 
@@ -83,7 +86,7 @@ class Connection(object):
 
         self.pid = None
 
-        self.is_verified_launch_descendant = False
+        self.launch_descendant_start_time = None
 
         stream = messaging.JsonIOStream.from_socket(sock, str(self))
         self.channel = messaging.JsonMessageChannel(stream, self)
@@ -198,14 +201,12 @@ class Connection(object):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
 
     def refresh_launch_descendant(self):
-        if self.is_verified_launch_descendant:
+        if self.launch_descendant_start_time is not None:
             return
-        if (
-            self.pid is not None
-            and self.pid > 0
-            and sessions.is_launch_descendant(self.pid)
-        ):
-            self.is_verified_launch_descendant = True
+        if self.pid is not None and self.pid > 0:
+            self.launch_descendant_start_time = (
+                sessions.get_launch_descendant_start_time(self.pid)
+            )
 
     def authenticate(self):
         global missing_client_access_token
