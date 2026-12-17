@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import dataclasses
+import dis
+import functools
 import itertools
 import math
 import types
@@ -136,7 +138,7 @@ class ChildObject:
     def display_name(self, format: ValueFormat) -> str:
         """
         The name to display in the debugger UI for this child.
-        
+
         By default this is the same as accessor(), but may differ for certain
         child types (e.g., dict keys show just the key repr without brackets).
         """
@@ -176,7 +178,7 @@ class NamedChildObject(ChildObject):
     def expr(self, parent_expr: str) -> str:
         accessor = self.accessor(ValueFormat())
         return f"({parent_expr}).{accessor}"
-    
+
     def __eq__(self, other):
         if not isinstance(other, NamedChildObject):
             return False
@@ -233,7 +235,7 @@ class IndexedChildObject(ChildObject):
     @override
     def display_name(self, format: ValueFormat) -> str:
         """Format the display name for this indexed item.
-        
+
         For list indices: show with brackets like "[0]"
         For dict keys: show just the key repr like "'spam'"
         With hex format for list indices: bare hex like "0x0"
@@ -252,7 +254,7 @@ class IndexedChildObject(ChildObject):
     def expr(self, parent_expr: str) -> str:
         accessor = self.accessor(ValueFormat())
         return f"{parent_expr}{accessor}"
-    
+
     def __eq__(self, other):
         if not isinstance(other, IndexedChildObject):
             return False
@@ -276,6 +278,17 @@ _TYPE_DICT = type.__dict__["__dict__"].__get__
 _MEMBER_DESCRIPTOR_GET = types.MemberDescriptorType.__get__
 _MODULE_GETATTRIBUTE = types.ModuleType.__getattribute__
 _MODULE_DICT = types.ModuleType.__dict__["__dict__"].__get__
+_PARTIAL_PLACEHOLDER = getattr(functools, "Placeholder", None)
+_SAFE_DIR_CONST_TYPES = (
+    type(None),
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    types.CodeType,
+)
+_DIR_MISSING = object()
 
 
 def _mro_lookup(obj_type: type, name: str) -> tuple[bool, object]:
@@ -284,6 +297,568 @@ def _mro_lookup(obj_type: type, name: str) -> tuple[bool, object]:
         if name in namespace:
             return True, namespace[name]
     return False, None
+
+
+class _UnprovenDirectory(Exception):
+    """The directory uses an operation that inspection cannot verify."""
+
+
+def _dir_instance_dict(
+    obj: object, obj_type: type, check: _DirectoryCheck
+) -> dict[str, object] | None:
+    found, descriptor = check.lookup(obj_type, "__dict__")
+    if not found:
+        return None
+    descriptor_type = type(descriptor)
+    if (
+        descriptor_type is not types.GetSetDescriptorType
+        and descriptor_type is not types.MemberDescriptorType
+    ) or descriptor.__name__ != "__dict__":
+        # A shadowed __dict__ can still store overrides of class members.
+        raise _UnprovenDirectory
+    try:
+        namespace = descriptor.__get__(obj, obj_type)
+    except (AttributeError, TypeError) as exc:
+        raise _UnprovenDirectory from exc
+    if not issubclass(type(namespace), dict):
+        raise _UnprovenDirectory
+    return namespace
+
+
+def _check_dir_consts(value: object, budget: list[int]) -> None:
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise _UnprovenDirectory
+    value_type = type(value)
+    if any(value_type is allowed for allowed in _SAFE_DIR_CONST_TYPES):
+        return
+    if value_type is tuple or value_type is frozenset:
+        for item in value:
+            _check_dir_consts(item, budget)
+        return
+    raise _UnprovenDirectory
+
+
+def _bind_dir_member(
+    member: object, receiver: object, check: _DirectoryCheck
+) -> object:
+    if type(member) is types.FunctionType:
+        return types.MethodType(member, receiver)
+    if type(member) is staticmethod:
+        return member.__func__
+    if not check.lookup(type(member), "__get__")[0]:
+        return member
+    raise _UnprovenDirectory
+
+
+def _dir_member(
+    receiver: object, name: str, check: _DirectoryCheck, *, explicit: bool = False
+) -> object:
+    obj_type = type(receiver)
+    if obj_type is _DirSuper:
+        raise _UnprovenDirectory
+    _, getter = check.lookup(obj_type, "__getattribute__")
+    if not explicit and type(receiver) is type:
+        # A plain class lookup needs no binding for ordinary functions.
+        if check.lookup(type, name)[0] and name != "__getattribute__":
+            raise _UnprovenDirectory
+        found, member = check.lookup(receiver, name)
+        if found:
+            if type(member) is staticmethod:
+                return member.__func__
+            member_type = type(member)
+            if (
+                member_type is types.FunctionType
+                or member is object.__getattribute__
+                or not check.lookup(member_type, "__get__")[0]
+            ):
+                return member
+        raise _UnprovenDirectory
+    if (
+        not explicit
+        and getter is not object.__getattribute__
+        and getter is not _MODULE_GETATTRIBUTE
+        and getter is not types.SimpleNamespace.__getattribute__
+    ):
+        raise _UnprovenDirectory
+
+    found, member = check.lookup(obj_type, name)
+    if found and type(member) is types.MemberDescriptorType:
+        try:
+            return _MEMBER_DESCRIPTOR_GET(member, receiver, obj_type)
+        except (AttributeError, TypeError) as exc:
+            raise _UnprovenDirectory from exc
+    if found and (
+        check.lookup(type(member), "__set__")[0]
+        or check.lookup(type(member), "__delete__")[0]
+    ):
+        raise _UnprovenDirectory
+    namespace = (
+        _MODULE_DICT(receiver)
+        if getter is _MODULE_GETATTRIBUTE
+        else _dir_instance_dict(receiver, obj_type, check)
+    )
+    if namespace is not None:
+        entry = check.snapshot_dict(namespace).get(name, _DIR_MISSING)
+        if entry is not _DIR_MISSING:
+            return entry
+    if not found:
+        raise _UnprovenDirectory
+    return _bind_dir_member(member, receiver, check)
+
+
+@dataclasses.dataclass(frozen=True)
+class _DirSuper:
+    owner: type
+    receiver: object
+
+    def member(self, name: str, check: _DirectoryCheck) -> object:
+        if name != "__dir__":
+            raise _UnprovenDirectory
+        found, member = check.lookup(type(self.receiver), name, after=self.owner)
+        if not found:
+            raise _UnprovenDirectory
+        return _bind_dir_member(member, self.receiver, check)
+
+
+class _DirectoryCheck:
+    """Check a bounded subset of directory code without running it.
+
+    Follow actual receivers and arguments rather than matching names to any
+    nearby object. Everything outside the supported subset fails closed.
+    """
+
+    def __init__(self) -> None:
+        self.remaining = 256
+        self.disassembly_bytes_remaining = 16 * 1024
+        self.namespace_bytes_remaining = 64 * 1024
+        # Bound total collection work, not just the largest individual result.
+        self.elements_remaining = 4096
+        # Retain the originals so a recycled id cannot select a stale snapshot.
+        self._dicts: dict[int, tuple[dict[str, object], dict[str, object]]] = {}
+        self._class_namespaces: dict[int, tuple[type, dict[str, object]]] = {}
+        self._mros: dict[int, tuple[type, tuple[type, ...]]] = {}
+
+    def _charge_namespace(self, size: int) -> None:
+        self.namespace_bytes_remaining -= size
+        if self.namespace_bytes_remaining < 0:
+            raise _UnprovenDirectory
+
+    def _charge_elements(self, count: int) -> None:
+        self.elements_remaining -= count
+        if self.elements_remaining < 0:
+            raise _UnprovenDirectory
+
+    @staticmethod
+    def _snapshot_items(
+        items: Iterable[tuple[object, object]], count: int
+    ) -> dict[str, object]:
+        snapshot: dict[str, object] = {}
+        try:
+            for index, (key, value) in enumerate(items):
+                # Check before hashing and stop if a concurrent edit grows the input.
+                if index >= count or type(key) is not str:
+                    raise _UnprovenDirectory
+                snapshot[key] = value
+        except RuntimeError as exc:
+            raise _UnprovenDirectory from exc
+        if len(snapshot) != count:
+            raise _UnprovenDirectory
+        return snapshot
+
+    def snapshot_dict(self, namespace: dict[str, object]) -> dict[str, object]:
+        key = id(namespace)
+        if key not in self._dicts:
+            count = dict.__len__(namespace)
+            # Iteration can traverse deleted entries, so charge table storage too.
+            self._charge_namespace(max(dict.__sizeof__(namespace), count * 8))
+            snapshot = self._snapshot_items(dict.items(namespace), count)
+            self._dicts[key] = namespace, snapshot
+        return self._dicts[key][1]
+
+    def _class_namespace(self, owner: type) -> dict[str, object]:
+        key = id(owner)
+        if key not in self._class_namespaces:
+            namespace = _TYPE_DICT(owner)
+            count = len(namespace)
+            self._charge_namespace((count + 1) * 64)
+            self._class_namespaces[key] = (
+                owner,
+                self._snapshot_items(namespace.items(), count),
+            )
+        return self._class_namespaces[key][1]
+
+    def _mro(self, obj_type: type) -> tuple[type, ...]:
+        key = id(obj_type)
+        if key not in self._mros:
+            mro = _TYPE_MRO(obj_type)
+            for owner in mro:
+                self._class_namespace(owner)
+            self._mros[key] = obj_type, mro
+        return self._mros[key][1]
+
+    def lookup(
+        self, obj_type: type, name: str, *, after: type | None = None
+    ) -> tuple[bool, object]:
+        seen_after = after is None
+        for owner in self._mro(obj_type):
+            if not seen_after:
+                if owner is after:
+                    seen_after = True
+                continue
+            namespace = self._class_namespace(owner)
+            if name in namespace:
+                return True, namespace[name]
+        return False, None
+
+    def _checked_namespace(self, namespace: object) -> dict[str, object]:
+        # Function lookup may honor dict-subclass hooks rather than use dict.get.
+        if type(namespace) is not dict:
+            raise _UnprovenDirectory
+        return self.snapshot_dict(namespace)
+
+    def _snapshot_names(self, value: object) -> tuple[str, ...]:
+        if (
+            type(value) is not tuple
+            and type(value) is not frozenset
+            and type(value) is not list
+            and type(value) is not set
+        ):
+            raise _UnprovenDirectory
+        count = len(value)
+        cost = max(count, set.__sizeof__(value) // 16) if type(value) is set else count
+        self._charge_elements(cost)
+        try:
+            # A mutable input can grow after len(); never copy past the limit.
+            names = (
+                value
+                if type(value) is tuple
+                else tuple(itertools.islice(value, count + 1))
+            )
+        except RuntimeError as exc:
+            raise _UnprovenDirectory from exc
+        if len(names) != count or any(type(name) is not str for name in names):
+            raise _UnprovenDirectory
+        return names
+
+    def directory(self, obj: object) -> list[str]:
+        obj_type = type(obj)
+        if obj_type is _DirSuper:
+            raise _UnprovenDirectory
+        _, member = self.lookup(obj_type, "__dir__")
+        if member is object.__dir__:
+            # The default implementation looks up both __dict__ and __class__.
+            _, getter = self.lookup(obj_type, "__getattribute__")
+            _, cls = self.lookup(obj_type, "__class__")
+            found_dict, _ = self.lookup(obj_type, "__dict__")
+            mro = self._mro(obj_type)
+            if (
+                (
+                    getter is not object.__getattribute__
+                    and getter is not types.SimpleNamespace.__getattribute__
+                )
+                or cls is not object.__dict__["__class__"]
+                or any(type(owner) is not type for owner in mro)
+            ):
+                raise _UnprovenDirectory
+            names: set[str] = set()
+            if found_dict or self.lookup(obj_type, "__getattr__")[0]:
+                inst_dict = self._checked_namespace(
+                    _dir_instance_dict(obj, obj_type, self)
+                )
+                self._charge_elements(len(inst_dict))
+                names.update(inst_dict)
+            for owner in mro:
+                namespace = self._class_namespace(owner)
+                self._charge_elements(len(namespace))
+                names.update(namespace)
+            self._charge_elements(len(names))
+            return sorted(names)
+        result = self._snapshot_names(
+            self.call(_bind_dir_member(member, obj, self), [])
+        )
+        self._charge_elements(len(result))
+        # dir() converts the custom result to a sorted list before returning it.
+        return sorted(result)
+
+    def member(self, receiver: object, name: str) -> object:
+        if type(receiver) is _DirSuper:
+            return receiver.member(name, self)
+        obj_type = type(receiver)
+        _, getter = self.lookup(obj_type, "__getattribute__")
+        if type(getter) is types.FunctionType and not issubclass(obj_type, type):
+            # Prove the override's path for this name, never substitute a raw
+            # slot read for a normal access that could fall back to __getattr__.
+            return self.call(getter, [receiver, name])
+        return _dir_member(receiver, name, self)
+
+    def call(self, fn: object, args: list[object]) -> object:
+        self._consume()
+        if fn is dir and len(args) == 1:
+            return self.directory(args[0])
+        if fn is object.__getattribute__ and len(args) == 2 and type(args[1]) is str:
+            return _dir_member(args[0], args[1], self, explicit=True)
+        if len(args) == 1 and (fn is sorted or fn is set or fn is list or fn is tuple):
+            names = self._snapshot_names(args[0])
+            if fn is not tuple:
+                self._charge_elements(len(names))
+            if fn is sorted:
+                return sorted(names)
+            if fn is set:
+                return set(names)
+            if fn is list:
+                return list(names)
+            return names
+        if type(fn) is functools.partial:
+            if fn.keywords:
+                raise _UnprovenDirectory
+            if _PARTIAL_PLACEHOLDER is not None and any(
+                arg is _PARTIAL_PLACEHOLDER for arg in fn.args
+            ):
+                raise _UnprovenDirectory
+            return self.call(fn.func, [*fn.args, *args])
+        if type(fn) is types.MethodType:
+            args = [fn.__self__, *args]
+            fn = fn.__func__
+        if type(fn) is not types.FunctionType:
+            raise _UnprovenDirectory
+        return self._function(fn, args)
+
+    def _consume(self) -> None:
+        self.remaining -= 1
+        if self.remaining < 0:
+            raise _UnprovenDirectory
+
+    def _function(self, fn: types.FunctionType, args: list[object]) -> object:
+        code = fn.__code__
+        # dis scans bytecode and line data before yielding instructions. On
+        # CPython 3.11+, check inline bytecode storage before fetching co_code,
+        # which may first materialize a deoptimized copy.
+        storage = code.__sizeof__()
+        if storage > self.disassembly_bytes_remaining:
+            raise _UnprovenDirectory
+        self.disassembly_bytes_remaining -= (
+            max(storage, len(code.co_code))
+            + len(code.co_linetable)
+            + len(getattr(code, "co_exceptiontable", b""))
+        )
+        if self.disassembly_bytes_remaining < 0:
+            raise _UnprovenDirectory
+        positional = code.co_varnames[: code.co_argcount]
+        raw_defaults = fn.__defaults__
+        if raw_defaults is None:
+            defaults: tuple[object, ...] = ()
+        elif type(raw_defaults) is tuple:
+            defaults = raw_defaults
+        else:
+            raise _UnprovenDirectory
+        if not len(positional) - len(defaults) <= len(args) <= len(positional):
+            raise _UnprovenDirectory
+        missing = len(positional) - len(args)
+        if missing:
+            args = [*args, *defaults[-missing:]]
+        locals_ = dict(zip(positional, args))
+        if code.co_kwonlyargcount:
+            kwdefaults = fn.__kwdefaults__
+            if kwdefaults is None:
+                raise _UnprovenDirectory
+            kwdefaults = self.snapshot_dict(kwdefaults)
+            for name in code.co_varnames[
+                code.co_argcount : code.co_argcount + code.co_kwonlyargcount
+            ]:
+                value = kwdefaults.get(name, _DIR_MISSING)
+                if value is _DIR_MISSING:
+                    raise _UnprovenDirectory
+                locals_[name] = value
+        globals_ = builtins_ = None
+        raw_closure = fn.__closure__
+        if raw_closure is None:
+            closure: tuple[types.CellType, ...] = ()
+        elif type(raw_closure) is tuple:
+            closure = raw_closure
+        else:
+            raise _UnprovenDirectory
+        cells = dict(zip(code.co_freevars, closure))
+        raw_consts = code.co_consts
+        if type(raw_consts) is not tuple:
+            raise _UnprovenDirectory
+        _check_dir_consts(raw_consts, [256])
+        stack: list[object] = []
+        # Keep strong references so only checker-built containers can be updated.
+        owned_collections: dict[int, list[str] | set[str]] = {}
+        instructions = list(
+            itertools.islice(dis.get_instructions(code), self.remaining + 1)
+        )
+        if len(instructions) > self.remaining:
+            raise _UnprovenDirectory
+        offsets = {inst.offset: index for index, inst in enumerate(instructions)}
+        pc = 0
+        while pc < len(instructions):
+            self._consume()
+            inst = instructions[pc]
+            pc += 1
+            op, val = inst.opname, inst.argval
+            if op in {
+                "RESUME",
+                "COPY_FREE_VARS",
+                "NOP",
+                "NOT_TAKEN",
+                "PRECALL",
+                "PUSH_NULL",
+            }:
+                # The checker uses bound methods, so CPython's call markers
+                # and their version-dependent positions are not needed.
+                continue
+            if op in {"LOAD_CONST", "LOAD_SMALL_INT"}:
+                stack.append(val)
+            elif op == "LOAD_GLOBAL":
+                if globals_ is None:
+                    globals_ = self._checked_namespace(fn.__globals__)
+                value = globals_.get(val, _DIR_MISSING)
+                if value is _DIR_MISSING:
+                    if builtins_ is None:
+                        builtins_ = self._checked_namespace(fn.__builtins__)
+                    value = builtins_.get(val, _DIR_MISSING)
+                if value is _DIR_MISSING:
+                    raise _UnprovenDirectory
+                stack.append(value)
+            elif op in {"LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW"}:
+                stack.append(locals_[val])
+            elif op in {"LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"}:
+                stack.extend(locals_[name] for name in val)
+            elif op == "STORE_FAST":
+                locals_[val] = stack.pop()
+            elif op == "STORE_FAST_LOAD_FAST":
+                store, load = val
+                locals_[store] = stack.pop()
+                stack.append(locals_[load])
+            elif op == "STORE_FAST_STORE_FAST":
+                first, second = val
+                locals_[first] = stack.pop()
+                locals_[second] = stack.pop()
+            elif op == "ROT_TWO":
+                if len(stack) < 2:
+                    raise _UnprovenDirectory
+                stack[-2], stack[-1] = stack[-1], stack[-2]
+            elif op == "LOAD_DEREF":
+                try:
+                    stack.append(cells[val].cell_contents)
+                except ValueError as exc:
+                    raise _UnprovenDirectory from exc
+            elif op in {"LOAD_ATTR", "LOAD_METHOD"}:
+                stack.append(self.member(stack.pop(), val))
+            elif op == "LOAD_SUPER_ATTR":
+                receiver, owner, factory = stack.pop(), stack.pop(), stack.pop()
+                if (
+                    factory is not super
+                    or type(owner) is not type
+                    or (inst.arg or 0) & 2
+                ):
+                    raise _UnprovenDirectory
+                stack.append(_DirSuper(owner, receiver).member(val, self))
+            elif op in {"CALL", "CALL_FUNCTION", "CALL_METHOD"}:
+                count = inst.arg or 0
+                passed = stack[len(stack) - count :]
+                del stack[len(stack) - count :]
+                callee = stack.pop()
+                if (
+                    callee is super
+                    and not passed
+                    and positional
+                    and "__class__" in cells
+                ):
+                    try:
+                        owner = cells["__class__"].cell_contents
+                    except ValueError as exc:
+                        raise _UnprovenDirectory from exc
+                    if type(owner) is not type:
+                        raise _UnprovenDirectory
+                    stack.append(_DirSuper(owner, locals_[positional[0]]))
+                else:
+                    stack.append(self.call(callee, passed))
+            elif op == "COMPARE_OP" and val == "==":
+                right, left = stack.pop(), stack.pop()
+                if type(left) is not str or type(right) is not str:
+                    raise _UnprovenDirectory
+                stack.append(left == right)
+            elif op == "CONTAINS_OP":
+                names, name = stack.pop(), stack.pop()
+                if type(name) is not str:
+                    raise _UnprovenDirectory
+                stack.append((name in self._snapshot_names(names)) != bool(inst.arg))
+            elif op in {"POP_JUMP_IF_FALSE", "POP_JUMP_FORWARD_IF_FALSE"}:
+                # This covers getters that special-case a string name and
+                # otherwise delegate. Never ask an opaque value for its truth.
+                condition = stack.pop()
+                if type(condition) is not bool:
+                    raise _UnprovenDirectory
+                if not condition:
+                    pc = offsets[val]
+            elif op in {"BUILD_LIST", "BUILD_TUPLE", "BUILD_SET"}:
+                count = inst.arg or 0
+                self._charge_elements(2 * count)
+                start = len(stack) - count
+                values = self._snapshot_names(stack[start:])
+                build = {"BUILD_LIST": list, "BUILD_TUPLE": tuple, "BUILD_SET": set}[op]
+                collection = build(values)
+                if type(collection) is list or type(collection) is set:
+                    owned_collections[id(collection)] = collection
+                stack[start:] = [collection]
+            elif op in {"LIST_EXTEND", "SET_UPDATE"}:
+                values = stack.pop()
+                depth = inst.arg or 0
+                if not depth:
+                    raise _UnprovenDirectory
+                names = self._snapshot_names(values)
+                self._charge_elements(len(names))
+                collection = owned_collections.get(id(stack[-depth]))
+                if op == "LIST_EXTEND" and type(collection) is list:
+                    collection.extend(names)
+                elif op == "SET_UPDATE" and type(collection) is set:
+                    collection.update(names)
+                else:
+                    raise _UnprovenDirectory
+            elif op in {"BINARY_OP", "BINARY_OR", "BINARY_ADD"}:
+                right, left = stack.pop(), stack.pop()
+                collection_type = type(left)
+                operator = {"BINARY_OR": "|", "BINARY_ADD": "+"}.get(op, inst.argrepr)
+                if type(right) is not collection_type or not (
+                    (operator == "|" and collection_type is set)
+                    or (
+                        operator == "+"
+                        and (collection_type is list or collection_type is tuple)
+                    )
+                ):
+                    raise _UnprovenDirectory
+                left_names = self._snapshot_names(left)
+                right_names = (
+                    left_names if right is left else self._snapshot_names(right)
+                )
+                self._charge_elements(len(left_names) + len(right_names))
+                if collection_type is set:
+                    combined_set = set(left_names)
+                    combined_set.update(right_names)
+                    stack.append(combined_set)
+                elif collection_type is list:
+                    combined_list = list(left_names)
+                    combined_list.extend(right_names)
+                    stack.append(combined_list)
+                else:
+                    stack.append(left_names + right_names)
+            elif op == "RETURN_VALUE":
+                return stack.pop()
+            elif op == "RETURN_CONST":
+                return val
+            else:
+                raise _UnprovenDirectory
+        raise _UnprovenDirectory
+
+
+def _safe_custom_dir(obj: object) -> list[str] | None:
+    try:
+        return _DirectoryCheck().directory(obj)
+    except (_UnprovenDirectory, IndexError, KeyError):
+        return None
 
 
 def _has_module_getattr(obj: object, obj_type: type) -> bool:
@@ -344,7 +919,7 @@ def _getattr_no_dynamic(obj: object, name: str) -> object:
 
 
 def _safe_dir(obj: object) -> Iterable[str]:
-    """Return attribute names without triggering ``__getattr__`` via ``object.__dir__``."""
+    """Return attribute names, avoiding known dynamic fallback during enumeration."""
     if not _has_dynamic_getattr(obj):
         return dir(obj)
 
@@ -364,11 +939,15 @@ def _safe_dir(obj: object) -> Iterable[str]:
     except BaseException:
         inst_dict = None
     if dir_fn is not object.__dir__:
-        # DECISION: A custom directory can delegate to object.__dir__, which
-        # looks up __dict__ dynamically. If we can't call it, don't guess names:
-        # reading those attributes might execute getters the directory excludes.
+        # DECISION: A custom directory that delegates to object.__dir__ looks up
+        # __dict__ dynamically and would trigger __getattr__ when no __dict__ is
+        # available. If we must skip it, don't guess names: reading those
+        # attributes might execute getters the directory excludes.
+        # A custom directory is also skipped if its receiver lookups or calls
+        # cannot be verified without invoking user code.
         if inst_dict is None:
-            return ()
+            custom_names = _safe_custom_dir(obj)
+            return () if custom_names is None else custom_names
         return dir(obj)
 
     names: set[str] = set()
@@ -455,7 +1034,7 @@ class ObjectInspector:
 
     def all_named_children(self) -> Iterable[tuple[NamedChildObject, str]]:
         """Get all named children with their category for presentation grouping.
-        
+
         Yields (child, category) tuples where category is one of:
         - "special": dunder attributes (__xxx__)
         - "function": callable attributes
@@ -671,7 +1250,7 @@ class StrInspector(IterableInspector):
 
 class PrimitiveInspector(ObjectInspector):
     """Inspector for primitive types that should not be expandable in the debugger.
-    
+
     Primitives like int, float, bool, None have attributes (e.g. bit_length on int)
     but these are not useful to show as children in the variables view.
     """
@@ -695,7 +1274,7 @@ class PrimitiveInspector(ObjectInspector):
 
 class NumpyInspector(ObjectInspector):
     """Inspector for numpy ndarrays.
-    
+
     Reports indexed children count but does not yield them directly —
     grouping into ranges like [0:N] is handled at the eval.py level.
     """

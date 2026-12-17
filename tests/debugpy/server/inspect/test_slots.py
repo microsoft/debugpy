@@ -8,12 +8,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import dataclasses
+import dis
+import functools
+import types
 
 import pytest
 
 from debugpy.server import api, eval as server_eval
 from debugpy.server.inspect import ValueFormat
 from debugpy.server.inspect.children import (
+    _DirectoryCheck,
+    _DirSuper,
+    _UnprovenDirectory,
     ObjectInspector,
     inspect_children,
     is_tensor_like,
@@ -363,7 +369,9 @@ def test_dynamic_getattr_not_invoked_during_inspection(monkeypatch, grouped):
         holder = Holder(worker)
         holder_val = server_eval.Value(frame, holder, DEFAULT_FMT, evaluate_name="h")
         _ = holder_val.__getstate__()
-        for child in holder_val.variables({"named", "indexed"}, DEFAULT_FMT, DEFAULT_FMT):
+        for child in holder_val.variables(
+            {"named", "indexed"}, DEFAULT_FMT, DEFAULT_FMT
+        ):
             _ = child.__getstate__()
         assert worker._calls == []
         assert is_debugpy_thread(worker) is False
@@ -429,7 +437,9 @@ def test_dynamic_getattr_edge_cases():
             return ["missing", "ok"]
 
     hostile = HostileClassAttr()
-    hostile_named = {c.name: c.value for c in inspect_children(hostile).named_children()}
+    hostile_named = {
+        c.name: c.value for c in inspect_children(hostile).named_children()
+    }
     assert hostile_named["ok"] == 1
 
     # 2. ModuleType subclass whose __getattribute__ calls super() must not reach
@@ -643,11 +653,195 @@ def test_delegating_dir_on_slotted_object_does_not_call_getattr():
             calls.append(name)
             raise AttributeError(name)
 
-    obj = Slotted()
-    inspector = ObjectInspector(obj)
-    assert not list(inspector.named_children())
-    assert not list(inspector.all_named_children())
-    assert obj.ready == 7
+    class SlottedDirectObjectDir:
+        __slots__ = ("ready",)
+
+        def __init__(self):
+            self.ready = 8
+
+        def __dir__(self):
+            return object.__dir__(self)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class SlottedHelperDelegatingDir:
+        __slots__ = ("ready",)
+
+        def __init__(self):
+            self.ready = 9
+
+        def _base_dir(self):
+            return super().__dir__()
+
+        def __dir__(self):
+            return self._base_dir()
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class SlottedDefaultBoundDir:
+        __slots__ = ("ready",)
+
+        def __init__(self):
+            self.ready = 10
+
+        def __dir__(self, base_dir=object.__dir__):
+            return base_dir(self)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class SlottedKwDefaultBoundDir:
+        __slots__ = ("ready",)
+
+        def __init__(self):
+            self.ready = 11
+
+        def __dir__(self, *, base_dir=object.__dir__):
+            return base_dir(self)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class SlottedDescriptorAliasDir:
+        __slots__ = ("ready",)
+        _base_dir = object.__dir__
+
+        def __init__(self):
+            self.ready = 12
+
+        def __dir__(self):
+            return self._base_dir()
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    import types
+
+    helper_mod = types.ModuleType("dir_helper_mod")
+    helper_mod.base_dir = lambda inst: object.__dir__(inst)  # type: ignore[attr-defined]
+
+    class SlottedModuleQualifiedDir:
+        __slots__ = ("ready",)
+
+        def __init__(self):
+            self.ready = 13
+
+        def __dir__(self):
+            return helper_mod.base_dir(self)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class SlottedInstanceCallbackDir:
+        __slots__ = ("ready", "_directory")
+
+        def __init__(self):
+            self.ready = 14
+            self._directory = object.__dir__
+
+        def __dir__(self):
+            return self._directory(self)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    import functools
+
+    @functools.lru_cache(maxsize=None)
+    def cached_delegating_dir(inst):
+        return tuple(object.__dir__(inst))
+
+    class SlottedLruCacheHelperDir:
+        __slots__ = ("ready",)
+
+        def __init__(self):
+            self.ready = 15
+
+        def __dir__(self):
+            return cached_delegating_dir(self)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class CallableDelegatingHelper:
+        def __call__(self, inst):
+            return object.__dir__(inst)
+
+    callable_helper = CallableDelegatingHelper()
+
+    class SlottedCallableHelperDir:
+        __slots__ = ("ready",)
+
+        def __init__(self):
+            self.ready = 16
+
+        def __dir__(self):
+            return callable_helper(self)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class SlottedBoundSuperDir:
+        __slots__ = ("ready", "_directory")
+
+        def __init__(self):
+            self.ready = 17
+            self._directory = super().__dir__
+
+        def __dir__(self):
+            return self._directory()
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class DelegatingProvider:
+        def names(self, inst):
+            return object.__dir__(inst)
+
+    class SlottedDelegatingProviderDir:
+        __slots__ = ("ready", "_provider")
+
+        def __init__(self):
+            self.ready = 18
+            self._provider = DelegatingProvider()
+
+        def __dir__(self):
+            return self._provider.names(self)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    for obj in (
+        Slotted(),
+        SlottedDirectObjectDir(),
+        SlottedHelperDelegatingDir(),
+        SlottedDefaultBoundDir(),
+        SlottedKwDefaultBoundDir(),
+        SlottedDescriptorAliasDir(),
+        SlottedModuleQualifiedDir(),
+        SlottedInstanceCallbackDir(),
+        SlottedLruCacheHelperDir(),
+        SlottedCallableHelperDir(),
+        SlottedBoundSuperDir(),
+        SlottedDelegatingProviderDir(),
+    ):
+        inspector = ObjectInspector(obj)
+        assert not list(inspector.named_children())
+        assert not list(inspector.all_named_children())
+        assert obj.ready in (7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
     assert calls == []
 
 
@@ -655,6 +849,37 @@ def test_skipped_custom_directory_does_not_expose_hidden_getter():
     calls = []
 
     class Slotted:
+        __slots__ = ()
+
+        def __dir__(self):
+            return [name for name in super().__dir__() if name != "hidden"]
+
+        def __getattribute__(self, name):
+            if name == "visible":
+                return 7
+            return object.__getattribute__(self, name)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+        @property
+        def hidden(self):
+            calls.append("hidden getter")
+            return 9
+
+    obj = Slotted()
+    assert obj.visible == 7  # type: ignore[attr-defined]
+    inspector = ObjectInspector(obj)
+    assert not list(inspector.named_children())
+    assert not list(inspector.all_named_children())
+    assert calls == []
+
+
+def test_slotted_custom_directory_and_proxy_without_forwarded_dict_or_class():
+    calls = []
+
+    class FilteredSlotted:
         __slots__ = ()
 
         def __dir__(self):
@@ -674,13 +899,879 @@ def test_skipped_custom_directory_does_not_expose_hidden_getter():
             calls.append("hidden getter")
             return 9
 
-    obj = Slotted()
-    assert dir(obj) == ["visible"]
-    assert obj.visible == 7  # type: ignore[attr-defined]
-    inspector = ObjectInspector(obj)
+    filtered = FilteredSlotted()
+    filtered_inspector = ObjectInspector(filtered)
+    for children in (
+        filtered_inspector.named_children(),
+        (c for c, _ in filtered_inspector.all_named_children()),
+    ):
+        attrs = {c.name: c.value for c in children}
+        assert attrs == {"visible": 7}
+    assert calls == []
+
+    class Target:
+        def __init__(self):
+            self.field = 4
+
+        @property
+        def property_value(self):
+            return 6
+
+    class SlottedProxy:
+        __slots__ = ("_target",)
+
+        def __init__(self):
+            self._target = Target()
+
+        def __dir__(self):
+            return dir(object.__getattribute__(self, "_target"))
+
+        def __getattribute__(self, name):
+            if name in {"field", "property_value"}:
+                return getattr(object.__getattribute__(self, "_target"), name)
+            return object.__getattribute__(self, name)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class SubSlottedProxy(SlottedProxy):
+        __slots__ = ()
+
+        def __dir__(self):
+            return sorted(set(super().__dir__()) | {"extra"})
+
+        def __getattribute__(self, name):
+            if name == "extra":
+                return 11
+            return super().__getattribute__(name)
+
+    class ProviderWithWrappedProp:
+        @property
+        def __wrapped__(self):
+            calls.append("__wrapped__ getter")
+            return None
+
+        def names(self):
+            return ["visible"]
+
+    class SlottedProviderDir:
+        __slots__ = ("_provider",)
+
+        def __init__(self):
+            self._provider = ProviderWithWrappedProp()
+
+        def __dir__(self):
+            return self._provider.names()
+
+        def __getattribute__(self, name):
+            if name == "visible":
+                return 21
+            return object.__getattribute__(self, name)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    for proxy, expected in (
+        (SlottedProxy(), {"field": 4, "property_value": 6}),
+        (SubSlottedProxy(), {"field": 4, "property_value": 6, "extra": 11}),
+        (SlottedProviderDir(), {"visible": 21}),
+    ):
+        inspector = ObjectInspector(proxy)
+        for children in (
+            inspector.named_children(),
+            (c for c, _ in inspector.all_named_children()),
+        ):
+            attrs = {c.name: c.value for c in children}
+            for key, val in expected.items():
+                assert attrs[key] == val
+    assert calls == []
+
+
+def test_slotted_directory_waits_for_target_slot():
+    calls = []
+
+    class Target:
+        visible = 7
+
+    class Proxy:
+        __slots__ = ("target",)
+        visible = 7
+
+        def __dir__(self):
+            return dir(self.target)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    proxy = Proxy()
+    inspector = ObjectInspector(proxy)
     assert not list(inspector.named_children())
     assert not list(inspector.all_named_children())
     assert calls == []
+
+    proxy.target = Target()
+    assert {c.name: c.value for c in inspector.named_children()}["visible"] == 7
+    assert {c.name: c.value for c, _ in inspector.all_named_children()}["visible"] == 7
+    assert calls == []
+
+
+@pytest.fixture
+def proxy_directory():
+    calls = []
+
+    class Proxy:
+        __slots__ = ("callback", "callbacks", "provider")
+        visible = 7
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    return Proxy, calls
+
+
+def test_unresolved_directory_lookups_do_not_call_getattr(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    class Base(Proxy):
+        __slots__ = ()
+
+        def __dir__(self):
+            return ["visible"]
+
+    class ExplicitSuper(Base):
+        __slots__ = ()
+
+        def __dir__(self):
+            return super(Base, self).__dir__()
+
+    class DelegatingBase(Proxy):
+        __slots__ = ()
+
+        def __dir__(self):
+            return super().__dir__()
+
+    class AliasedSuper(DelegatingBase):
+        __slots__ = ()
+        __dir__ = DelegatingBase.__dir__
+
+    class Helpers:
+        @staticmethod
+        def names(obj):
+            return object.__dir__(obj)
+
+    class Descriptor:
+        def __get__(self, obj, owner):
+            calls.append("descriptor")
+            return object.__dir__
+
+    def direct_dict(self):
+        return list(self.__dict__)
+
+    def getattr_dict(self):
+        return list(getattr(self, "__dict__"))
+
+    def vars_dict(self):
+        return list(vars(self))
+
+    def class_helper(self):
+        return Helpers.names(self)
+
+    def descriptor_helper(self):
+        return self.directory(self)
+
+    def indexed(self):
+        return self.callbacks[0](self)
+
+    def from_mro(self):
+        return type(self).__mro__[-1].__dir__(self)
+
+    def string_lookup(self):
+        return getattr(self, "callback")(self)
+
+    def missing_helper(self):
+        return self.names()
+
+    directories = (
+        direct_dict,
+        getattr_dict,
+        vars_dict,
+        class_helper,
+        descriptor_helper,
+        indexed,
+        from_mro,
+        string_lookup,
+        missing_helper,
+    )
+    proxies = [ExplicitSuper(), AliasedSuper()]
+    for directory in directories:
+        cls = type(
+            directory.__name__,
+            (Proxy,),
+            {"__slots__": (), "__dir__": directory, "directory": Descriptor()},
+        )
+        proxy = cls()
+        proxy.callback = object.__dir__
+        proxy.callbacks = [object.__dir__]
+        proxies.append(proxy)
+    for proxy in proxies:
+        inspector = ObjectInspector(proxy)
+        assert not list(inspector.named_children()), type(proxy).__name__
+        assert not list(inspector.all_named_children()), type(proxy).__name__
+        assert calls == [], type(proxy).__name__
+
+
+def test_directory_helper_binding_and_instance_storage(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    class SlottedProvider:
+        __slots__ = ("callback",)
+
+        def __init__(self, callback):
+            self.callback = callback
+
+        def names(self, obj):
+            return self.callback(obj)
+
+    safe = SlottedProvider(lambda obj: ["visible"])
+    delegating = SlottedProvider(object.__dir__)
+
+    class TwoProviders(Proxy):
+        __slots__ = ()
+
+        def __dir__(self, first=safe, second=delegating):
+            return first.names(self) + second.names(self)
+
+    class BoundHelper(Proxy):
+        __slots__ = ()
+
+        def __dir__(self):
+            return self.callback(self)
+
+    class DictProvider:
+        def names(self, obj):
+            return self.callback(obj)
+
+    class DictHelper(Proxy):
+        __slots__ = ()
+
+        def __dir__(self):
+            return self.provider.names(self)
+
+    class CountingDict(dict):
+        def __contains__(self, key):
+            calls.append("contains")
+            return super().__contains__(key)
+
+        def __getitem__(self, key):
+            calls.append("getitem")
+            return super().__getitem__(key)
+
+    directly_bound = BoundHelper()
+    directly_bound.callback = delegating.names
+    partially_bound = BoundHelper()
+    partially_bound.callback = functools.partial(delegating.names)
+    dict_helper = DictHelper()
+    dict_helper.provider = DictProvider()
+    dict_helper.provider.callback = object.__dir__
+    for proxy in (TwoProviders(), directly_bound, partially_bound, dict_helper):
+        inspector = ObjectInspector(proxy)
+        assert not list(inspector.named_children()), type(proxy).__name__
+        assert not list(inspector.all_named_children()), type(proxy).__name__
+        assert calls == [], type(proxy).__name__
+
+    safe_bound = BoundHelper()
+    safe_bound.callback = safe.names
+    safe_dict = DictHelper()
+    safe_dict.provider = DictProvider()
+    safe_dict.provider.__dict__ = CountingDict(names=lambda obj: ["visible"])
+    for proxy in (safe_bound, safe_dict):
+        inspector = ObjectInspector(proxy)
+        assert {c.name: c.value for c in inspector.named_children()} == {"visible": 7}
+        assert {c.name: c.value for c, _ in inspector.all_named_children()} == {
+            "visible": 7
+        }
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "hasattr",
+        "default_hasattr",
+        "closed_hasattr",
+        "partial_hasattr",
+        "alias",
+        "captured_receiver",
+        "fused_locals",
+        "overridden_slot",
+        "helper_argument",
+        "provider_chain",
+        "module_chain",
+        "missing_provider_member",
+        "missing_module_member",
+        "dir_target",
+    ],
+)
+def test_custom_directory_skips_unproven_lookups(proxy_directory, case):
+    Proxy, calls = proxy_directory
+
+    class Dynamic:
+        __slots__ = ()
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+    class Provider:
+        def names(self, inst):
+            return inst.extra
+
+        def base_names(self, inst):
+            return object.__dir__(inst)
+
+    def direct(self):
+        return ["visible"] if hasattr(self, "extra") else []
+
+    def default(self, check=hasattr):
+        return ["visible"] if check(self, "extra") else []
+
+    check = hasattr
+
+    def closed(self):
+        return ["visible"] if check(self, "extra") else []
+
+    def partial(self, check=functools.partial(hasattr)):
+        return ["visible"] if check(self, "extra") else []
+
+    def alias(self):
+        other = self
+        return other.names()
+
+    def captured(self):
+        def names():
+            return self.extra
+
+        return names()
+
+    def combine(names, extra):
+        return names + extra
+
+    def fused(self, names=("visible",)):
+        return combine(names, self.extra)
+
+    def target(self):
+        return dir(self.provider)
+
+    def helper(self):
+        return self.provider.names(self)
+
+    def chained(self):
+        return self.provider.inner.base_names(self)
+
+    namespace = types.ModuleType("directory_provider")
+    namespace.__dict__.update(
+        inner=Provider(), __getattr__=lambda name: getattr(Dynamic(), name)
+    )
+
+    def module_chain(self):
+        return namespace.inner.base_names(self)
+
+    def provider_missing(self):
+        return self.provider.names()
+
+    def module_missing(self):
+        return namespace.names()
+
+    def slot_override(self, name):
+        if name == "provider":
+            raise AttributeError(name)
+        return object.__getattribute__(self, name)
+
+    directory, provider = {
+        "hasattr": (direct, None),
+        "default_hasattr": (default, None),
+        "closed_hasattr": (closed, None),
+        "partial_hasattr": (partial, None),
+        "alias": (alias, None),
+        "captured_receiver": (captured, None),
+        "fused_locals": (fused, None),
+        "overridden_slot": (target, Provider()),
+        "helper_argument": (helper, Provider()),
+        "provider_chain": (chained, types.SimpleNamespace(inner=Provider())),
+        "module_chain": (module_chain, None),
+        "missing_provider_member": (provider_missing, Dynamic()),
+        "missing_module_member": (module_missing, None),
+        "dir_target": (target, Dynamic()),
+    }[case]
+    members: dict[str, object] = {"__slots__": (), "__dir__": directory}
+    if case == "overridden_slot":
+        members["__getattribute__"] = slot_override
+    proxy = type("DirectoryProxy", (Proxy,), members)()
+    proxy.provider = provider
+    inspector = ObjectInspector(proxy)
+    assert not list(inspector.named_children())
+    assert not list(inspector.all_named_children())
+    assert calls == []
+
+
+def test_custom_directory_follows_resolved_alias_and_helper_argument(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    class Provider:
+        def names(self, inst):
+            return inst.extra
+
+    class WithProvider(Proxy):
+        __slots__ = ("extra",)
+
+        def __dir__(self):
+            alias = self
+            return alias.provider.inner.names(alias)
+
+    proxy = WithProvider()
+    proxy.provider = types.SimpleNamespace(inner=Provider())
+    inspector = ObjectInspector(proxy)
+    assert not list(inspector.named_children())
+    assert calls == []
+
+    proxy.extra = ["visible"]
+    assert {c.name: c.value for c in inspector.named_children()} == {"visible": 7}
+    assert {c.name: c.value for c, _ in inspector.all_named_children()} == {
+        "visible": 7
+    }
+    assert calls == []
+
+
+def test_custom_directory_skips_provider_with_shadowed_dict(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    class Provider:
+        @property
+        def __dict__(self):
+            return {}
+
+        def names(self):
+            return ["visible"]
+
+    class WithProvider(Proxy):
+        __slots__ = ()
+
+        def __dir__(self):
+            return self.provider.names()
+
+    provider = Provider()
+    provider.names = lambda: ["visible"]
+    proxy = WithProvider()
+    proxy.provider = provider
+    assert not list(ObjectInspector(proxy).named_children())
+    assert calls == []
+
+
+def test_custom_directory_skips_nonstandard_instance_names(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    class Label(str):
+        pass
+
+    class Provider:
+        pass
+
+    class WithProvider(Proxy):
+        __slots__ = ()
+
+        def __dir__(self):
+            return self.provider.names()
+
+    proxy = WithProvider()
+    proxy.provider = Provider()
+    proxy.provider.__dict__[Label("names")] = lambda: ["visible"]
+    assert not list(ObjectInspector(proxy).named_children())
+    assert calls == []
+
+
+def test_custom_directory_skips_nonstandard_keyword_names(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    class Label(str):
+        pass
+
+    class Defaults(dict):
+        pass
+
+    def directory(self, *, names=("visible",)):
+        return names
+
+    directory.__kwdefaults__ = {Label("names"): ("visible",)}
+    with_keyword = type(
+        "WithKeyword", (Proxy,), {"__slots__": (), "__dir__": directory}
+    )
+    assert not list(ObjectInspector(with_keyword()).named_children())
+    directory.__kwdefaults__ = Defaults(names=("visible",))
+    children = ObjectInspector(with_keyword()).named_children()
+    assert {c.name: c.value for c in children} == {"visible": 7}
+    assert calls == []
+
+
+@pytest.mark.parametrize("lookup", ["globals", "builtins"])
+@pytest.mark.parametrize("namespace_type", ["key-subclass", "dict-subclass"])
+def test_custom_directory_skips_nonstandard_global_names(
+    proxy_directory, lookup, namespace_type
+):
+    Proxy, calls = proxy_directory
+
+    class Label(str):
+        pass
+
+    class Namespace(dict):
+        pass
+
+    def directory(self):
+        return tuple(("visible",))
+
+    if namespace_type == "key-subclass":
+        namespace = {Label("tuple"): tuple}
+    else:
+        namespace = Namespace(tuple=tuple)
+    globals_ = namespace if lookup == "globals" else {"__builtins__": namespace}
+    custom_dir = types.FunctionType(directory.__code__, globals_)
+    cls = type("WithGlobals", (Proxy,), {"__slots__": (), "__dir__": custom_dir})
+    assert not list(ObjectInspector(cls()).named_children())
+    assert calls == []
+
+
+@pytest.mark.parametrize("lookup", ["globals", "builtins", "sparse-globals"])
+def test_custom_directory_limits_namespace_scans(proxy_directory, lookup):
+    Proxy, calls = proxy_directory
+
+    def directory(self):
+        return tuple(("visible",))
+
+    namespace = {"tuple": tuple}
+    globals_ = {"__builtins__": namespace} if lookup == "builtins" else namespace
+    custom_dir = types.FunctionType(directory.__code__, globals_)
+    cls = type("WithGlobals", (Proxy,), {"__slots__": (), "__dir__": custom_dir})
+    inspector = ObjectInspector(cls())
+    assert inspector.named_children_count() == 1
+
+    padding = {f"unused_{index}": None for index in range(16_384)}
+    namespace.update(padding)
+    if lookup == "sparse-globals":
+        # Deleting keys individually leaves the allocated table large.
+        for key in padding:
+            del namespace[key]
+
+    assert inspector.named_children_count() == 0
+    assert calls == []
+
+
+@pytest.mark.parametrize("names", [("other",), {"other"}])
+def test_custom_directory_combines_builtin_dir_with_list(proxy_directory, names):
+    Proxy, calls = proxy_directory
+
+    class Provider:
+        def __dir__(self):
+            return names
+
+    class WithProvider(Proxy):
+        __slots__ = ()
+        other = 8
+
+        def __dir__(self):
+            return dir(self.provider) + ["visible"]
+
+    proxy = WithProvider()
+    proxy.provider = Provider()
+    assert {c.name: c.value for c in ObjectInspector(proxy).named_children()} == {
+        "other": 8,
+        "visible": 7,
+    }
+    assert calls == []
+
+
+@pytest.mark.parametrize("operation", ["store-load", "store-store"])
+def test_custom_directory_follows_fused_stores(proxy_directory, operation):
+    Proxy, calls = proxy_directory
+
+    def copy(names):
+        saved = names
+        return saved
+
+    def swap(left, right):
+        first, second = right, left
+        if first == "other" and second == "visible":
+            return (first, second)
+        return ()
+
+    def copy_directory(self):
+        return copy(("other", "visible"))
+
+    def swap_directory(self):
+        return swap("visible", "other")
+
+    class WithLocals(Proxy):
+        __slots__ = ()
+        other = 8
+        __dir__ = copy_directory if operation == "store-load" else swap_directory
+
+    assert {
+        c.name: c.value for c in ObjectInspector(WithLocals()).named_children()
+    } == {
+        "other": 8,
+        "visible": 7,
+    }
+    assert calls == []
+
+
+@pytest.mark.parametrize("collection", ["list", "set"])
+def test_custom_directory_shows_three_literal_names(proxy_directory, collection):
+    Proxy, calls = proxy_directory
+
+    def list_directory(self):
+        return ["visible", "second", "third"]
+
+    def set_directory(self):
+        return {"visible", "second", "third"}
+
+    directory = list_directory if collection == "list" else set_directory
+    cls = type(
+        "WithLiteralNames",
+        (Proxy,),
+        {"__slots__": (), "__dir__": directory, "second": 8, "third": 9},
+    )
+    assert {c.name: c.value for c in ObjectInspector(cls()).named_children()} == {
+        "second": 8,
+        "third": 9,
+        "visible": 7,
+    }
+    assert calls == []
+
+
+def test_custom_directory_skips_nonstandard_class_dict_keys(proxy_directory):
+    Proxy, calls = proxy_directory
+    eq_calls = []
+
+    class CustomKey(str):
+        def __eq__(self, other):
+            eq_calls.append(other)
+            return super().__eq__(other)
+
+        def __hash__(self):
+            return super().__hash__()
+
+    Target = type("Target", (), {CustomKey("field"): 1})
+
+    class WithCustomTargetKey(Proxy):
+        __slots__ = ("_target",)
+
+        def __init__(self):
+            self._target = Target()
+
+        def __dir__(self):
+            return dir(object.__getattribute__(self, "_target"))
+
+    assert ObjectInspector(WithCustomTargetKey()).named_children() == []
+    assert calls == []
+    assert eq_calls == []
+
+
+@pytest.mark.skipif(
+    not hasattr(functools, "Placeholder"),
+    reason="functools.Placeholder requires Python 3.14+",
+)
+def test_custom_directory_skips_partial_placeholder(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    def helper(first, second):
+        return first(second)
+
+    class WithPlaceholder(Proxy):
+        __slots__ = ()
+        __dir__ = functools.partial(helper, functools.Placeholder, object.__dir__)
+
+    assert ObjectInspector(WithPlaceholder()).named_children() == []
+    assert calls == []
+
+
+def test_custom_directory_skips_tuple_subclass_defaults_and_closure(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    def safe_fn(_obj):
+        return ("visible",)
+
+    class EvilDefaults(tuple):
+        def __getitem__(self, index):
+            return safe_fn
+
+    def with_default(self, helper=object.__dir__):
+        return helper(self)
+
+    with_default.__defaults__ = EvilDefaults((object.__dir__,))
+
+    class WithEvilDefaults(Proxy):
+        __slots__ = ()
+        __dir__ = with_default
+
+    assert ObjectInspector(WithEvilDefaults()).named_children() == []
+    assert calls == []
+
+    class EvilClosure(tuple):
+        def __iter__(self):
+            yield types.CellType(safe_fn)
+
+    def make_closed(helper):
+        def closed_dir(self):
+            return helper(self)
+
+        return closed_dir
+
+    template = make_closed(object.__dir__)
+    evil_dir = types.FunctionType(
+        template.__code__,
+        template.__globals__,
+        closure=EvilClosure((types.CellType(object.__dir__),)),
+    )
+
+    class WithEvilClosure(Proxy):
+        __slots__ = ()
+        __dir__ = evil_dir
+
+    assert ObjectInspector(WithEvilClosure()).named_children() == []
+    assert calls == []
+
+
+def test_custom_directory_skips_opaque_code_constants_without_repr(proxy_directory):
+    Proxy, calls = proxy_directory
+    repr_calls = []
+
+    class Opaque:
+        def __repr__(self):
+            repr_calls.append("repr")
+            return "<opaque>"
+
+    def template(self):
+        return ("visible",)
+
+    bad_code = template.__code__.replace(
+        co_consts=(*template.__code__.co_consts, Opaque())
+    )
+    bad_dir = types.FunctionType(bad_code, template.__globals__)
+
+    class WithOpaqueConst(Proxy):
+        __slots__ = ()
+        __dir__ = bad_dir
+
+    assert ObjectInspector(WithOpaqueConst()).named_children() == []
+    assert calls == []
+    assert repr_calls == []
+
+
+def test_custom_directory_caches_shared_namespace_across_helper_calls(proxy_directory):
+    Proxy, calls = proxy_directory
+
+    shared_globals = {f"g_{index}": index for index in range(700)}
+    exec(
+        "def first_half():\n"
+        "    return tuple(('visible',))\n"
+        "def second_half():\n"
+        "    return tuple(('other',))\n"
+        "def directory(self):\n"
+        "    return first_half() + second_half()\n",
+        shared_globals,
+    )
+
+    class WithSharedGlobals(Proxy):
+        __slots__ = ()
+        other = 8
+        __dir__ = shared_globals["directory"]
+
+    assert {
+        c.name: c.value for c in ObjectInspector(WithSharedGlobals()).named_children()
+    } == {
+        "other": 8,
+        "visible": 7,
+    }
+    assert calls == []
+
+
+def test_directory_check_reuses_namespace_and_mro_snapshots():
+    class OriginalBase:
+        inherited = "original base"
+
+    class NewBase:
+        inherited = "new base"
+
+    class Provider(OriginalBase):
+        names = ("original name",)
+
+    namespace = {"names": Provider.names}
+    check = _DirectoryCheck()
+    initial = check.snapshot_dict(namespace)
+    assert check.lookup(Provider, "names") == (True, ("original name",))
+
+    namespace["names"] = ("new name",)
+    Provider.names = ("new name",)
+    Provider.__bases__ = (NewBase,)
+
+    assert check.snapshot_dict(namespace) is initial
+    assert initial["names"] == ("original name",)
+    assert check.lookup(Provider, "names") == (True, ("original name",))
+    assert check.lookup(Provider, "inherited") == (True, "original base")
+    assert _DirectoryCheck().lookup(Provider, "inherited") == (True, "new base")
+
+
+@pytest.mark.parametrize("collection", [list, set])
+def test_directory_check_snapshots_mutable_names(collection):
+    names = collection(["visible"])
+    snapshot = _DirectoryCheck()._snapshot_names(names)
+    names.clear()
+    assert snapshot == ("visible",)
+
+
+def test_directory_check_uses_one_budget_for_collection_calls():
+    check = _DirectoryCheck()
+    check.elements_remaining = 5
+    assert check.call(sorted, [("second", "first")]) == ["first", "second"]
+    with pytest.raises(_UnprovenDirectory):
+        check.call(list, [("third",)])
+
+
+def test_directory_check_bounds_disassembly_before_scanning(monkeypatch):
+    def directory():
+        return ("visible",)
+
+    def unexpected_disassembly(code):
+        pytest.fail("over-budget code reached disassembly")
+
+    monkeypatch.setattr(dis, "get_instructions", unexpected_disassembly)
+    check = _DirectoryCheck()
+    # The code object fits, but its line table exceeds the remaining budget.
+    check.disassembly_bytes_remaining = directory.__code__.__sizeof__()
+    with pytest.raises(_UnprovenDirectory):
+        check.call(directory, [])
+
+
+def test_directory_check_uses_one_budget_for_disassembly():
+    def directory():
+        return ("visible",)
+
+    check = _DirectoryCheck()
+    check.disassembly_bytes_remaining = 2 * directory.__code__.__sizeof__()
+    assert check.call(directory, []) == ("visible",)
+    with pytest.raises(_UnprovenDirectory):
+        check.call(directory, [])
+
+
+def test_directory_check_treats_super_marker_as_internal():
+    check = _DirectoryCheck()
+    marker = _DirSuper(object, object())
+    with pytest.raises(_UnprovenDirectory):
+        check.directory(marker)
+    with pytest.raises(_UnprovenDirectory):
+        check.call(object.__getattribute__, [marker, "__class__"])
 
 
 def test_inspection_lists_proxy_and_forwarded_class_attributes():

@@ -2308,6 +2308,72 @@ def test_dynamic_getattr_not_invoked_during_variable_inspection(pyfile, target, 
         session.request_continue()
 
 
+def test_variables_preserve_safe_slotted_proxy_directory(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+        calls = []
+
+        class Target:
+            def __init__(self):
+                self.field = 4
+
+            @property
+            def property_value(self):
+                return 6
+
+        class Proxy:
+            __slots__ = ("_target",)
+
+            def __init__(self):
+                self._target = Target()
+
+            def __dir__(self):
+                return dir(self._target)
+
+            def __getattribute__(self, name):
+                if name in {"field", "property_value"}:
+                    return getattr(object.__getattribute__(self, "_target"), name)
+                return object.__getattribute__(self, name)
+
+            def __getattr__(self, name):
+                calls.append(name)
+                raise AttributeError(name)
+
+        proxy = Proxy()
+        assert proxy is not None  # @bp
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        scopes = session.request("scopes", {"frameId": stop.frame_id})["scopes"]
+        variables = session.request(
+            "variables", {"variablesReference": scopes[0]["variablesReference"]}
+        )["variables"]
+        proxy = next(var for var in variables if var["name"] == "proxy")
+        before = session.request(
+            "evaluate", {"expression": "calls", "frameId": stop.frame_id}
+        )
+        assert before["result"] == "[]"
+        assert proxy["variablesReference"], (proxy, variables)
+        children = session.request(
+            "variables", {"variablesReference": proxy["variablesReference"]}
+        )["variables"]
+        calls = session.request(
+            "evaluate", {"expression": "calls", "frameId": stop.frame_id}
+        )
+        assert calls["result"] == "[]"
+        assert {var["name"]: var["value"] for var in children} == {
+            "field": "4",
+            "property_value": "6",
+        }
+        session.request_continue()
+
+
 def test_variable_paging(pyfile, target, run):
     @pyfile
     def code_to_debug():
