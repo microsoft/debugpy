@@ -154,28 +154,40 @@ def configure(__properties: dict[str, typing.Any] | None = None, **kwargs) -> No
     """
 
 
-@_api()
+@typing.overload
 def listen(
     __endpoint: Endpoint | int, *, in_process_debug_adapter: bool = False
-) -> Endpoint:
+) -> Endpoint: ...
+
+
+@typing.overload
+def listen(
+    __endpoint: str, *, in_process_debug_adapter: typing.Literal[True]
+) -> str: ...
+
+
+@_api()
+def listen(
+    __endpoint: Endpoint | int | str, *, in_process_debug_adapter: bool = False
+) -> Endpoint | str:
     """Starts a debug adapter debugging this process, that listens for
     incoming socket connections from clients on the specified address.
 
     `__endpoint` must be either a (host, port) tuple as defined by the
     standard `socket` module for the `AF_INET` address family, or a port
     number. If only the port is specified, host is "127.0.0.1".
+    With `in_process_debug_adapter=True`, an endpoint can instead be an
+    absolute Unix socket path in a private directory on Linux or macOS, or a
+    local named pipe path on Windows. The client must support that
+    transport. Local paths do not use TCP.
 
     `in_process_debug_adapter`: by default a separate python process is
     spawned and used to communicate with the client as the debug adapter.
-    By setting the value of `in_process_debug_adapter` to True a new 
-    python process is not spawned. Note: the con of setting 
-    `in_process_debug_adapter` to True is that subprocesses won't be 
-    automatically debugged.
-        
-    Returns the interface and the port on which the debug adapter is
-    actually listening, in the same format as `__endpoint`. This may be
-    different from address if port was 0 in the latter, in which case
-    the adapter will pick some unused ephemeral port to listen on.
+    With `in_process_debug_adapter=True`, no adapter process is spawned and
+    subprocesses are not debugged automatically.
+
+    Returns the active (host, port) tuple for TCP, or the local path.
+    For port 0, the adapter picks an unused ephemeral port.
 
     When Werkzeug's reloader reruns the application in an automatically
     attached child, that child's first matching call returns the original
@@ -227,13 +239,13 @@ def connect(
 
 @_api()
 def get_debugger_endpoint() -> Endpoint | None:
-    """Return the active debug adapter address as a (host, port) tuple.
+    """Return the active TCP debug adapter address as a (host, port) tuple.
 
     After listen(), return the actual client-facing address, including
     the assigned port if port 0 was requested. After connect(), return
     the destination address. No access token is included.
 
-    Return None if startup has not succeeded or the endpoint has ended.
+    Return None if there is no active TCP endpoint.
     An attached IDE is not required: the address is available while
     the listener or adapter connection remains active.
     """

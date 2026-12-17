@@ -9,8 +9,11 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 import time
+import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
@@ -615,7 +618,9 @@ def test_listen_in_process_debug_adapter(pyfile, port_kind):
         assert session.debuggee.wait(timeout=10) == 0
 
 
-def _exercise_in_process_attach(stream, path, line, *, disconnect):
+def _exercise_in_process_attach(
+    stream, path, line, *, disconnect, attach_arguments=None
+):
     seq = 0
     events = {}
 
@@ -644,7 +649,7 @@ def _exercise_in_process_attach(stream, path, line, *, disconnect):
                 return response.get("body", {})
 
     request("initialize", {"adapterID": "debugpy", "clientID": "test"})
-    request("attach")
+    request("attach", attach_arguments)
     assert "initialized" in events
     response = request(
         "setBreakpoints", {"source": {"path": path}, "breakpoints": [{"line": line}]}
@@ -658,6 +663,236 @@ def _exercise_in_process_attach(stream, path, line, *, disconnect):
     assert request("stackTrace", thread)["stackFrames"][0]["line"] == line
     if disconnect:
         request("disconnect", {"terminateDebuggee": False})
+
+
+@pytest.mark.skipif(
+    sys.platform not in ("linux", "darwin", "win32"), reason="no local transport"
+)
+def test_listen_local_without_tcp(pyfile):
+    @pyfile
+    def code_to_debug():
+        import socket
+        import sys
+        from pathlib import Path
+
+        import debugpy
+
+        def no_tcp(event, args):
+            if event == "subprocess.Popen":
+                raise AssertionError("local attach started an external adapter")
+            if event == "socket.__new__" and args[1] in (
+                socket.AF_INET,
+                socket.AF_INET6,
+            ):
+                raise AssertionError("an IP socket was created for local attach")
+
+        sys.addaudithook(no_tcp)
+        endpoint = sys.argv[1]
+        assert debugpy.listen(endpoint, in_process_debug_adapter=True) == endpoint
+        assert debugpy.get_debugger_endpoint() is None
+        Path(sys.argv[2]).touch()
+        for iteration in range(2):
+            debugpy.wait_for_client()
+            _value = iteration  # @bp
+            assert sys.stdin.readline() == "next\n"
+
+    driver = r"""
+import socket
+import sys
+
+from debugpy.common.messaging import JsonIOStream
+from tests.debugpy.test_api import _exercise_in_process_attach
+
+def no_tcp(event, args):
+    if event == "socket.__new__" and args[1] in (socket.AF_INET, socket.AF_INET6):
+        raise AssertionError("an IP socket was created for local attach")
+
+sys.addaudithook(no_tcp)
+endpoint, source, line = sys.argv[1:]
+arguments = {"connect": {"path": endpoint}}
+if sys.platform == "win32":
+    with open(endpoint, "r+b", buffering=0) as pipe:
+        stream = JsonIOStream(pipe, pipe, "local test client")
+        try:
+            _exercise_in_process_attach(
+                stream, source, int(line), disconnect=True, attach_arguments=arguments
+            )
+        finally:
+            stream.close()
+else:
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(10)
+        sock.connect(endpoint)
+        stream = JsonIOStream.from_socket(sock, "local test client")
+        sock.settimeout(10)
+        try:
+            _exercise_in_process_attach(
+                stream, source, int(line), disconnect=True, attach_arguments=arguments
+            )
+        finally:
+            stream.close()
+"""
+    with tempfile.TemporaryDirectory(prefix="dpy-") as directory:
+        path = Path(directory).resolve()
+        ready = path / "ready"
+        endpoint = (
+            rf"\\.\pipe\debugpy-test-{uuid.uuid4().hex}"
+            if sys.platform == "win32"
+            else str(path / "debug.sock")
+        )
+        env = os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)}
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-Xfrozen_modules=off",
+                str(code_to_debug),
+                endpoint,
+                str(ready),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        ) as debuggee:
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists() and debuggee.poll() is None:
+                    assert time.monotonic() < deadline, "local listener did not start"
+                    time.sleep(0.01)
+                assert ready.exists(), debuggee.communicate(timeout=1)
+                for _ in range(2):
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-Xfrozen_modules=off",
+                            "-c",
+                            driver,
+                            endpoint,
+                            str(code_to_debug),
+                            str(code_to_debug.lines["bp"]),
+                        ],
+                        timeout=15,
+                        check=True,
+                        env=env,
+                    )
+                    assert debuggee.stdin is not None
+                    debuggee.stdin.write("next\n")
+                    debuggee.stdin.flush()
+                stdout, stderr = debuggee.communicate(timeout=10)
+                assert debuggee.returncode == 0, (stdout, stderr)
+            finally:
+                if debuggee.poll() is None:
+                    debuggee.kill()
+                    debuggee.communicate()
+        if sys.platform == "win32":
+            with pytest.raises(FileNotFoundError):
+                with open(endpoint, "r+b", buffering=0):
+                    pass
+        else:
+            assert not (path / "debug.sock").exists()
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX paths only")
+def test_local_socket_refuses_preexisting_paths_and_preserves_a_replacement():
+    from debugpy.server import _local_listener
+
+    with tempfile.TemporaryDirectory(prefix="dpy-") as directory:
+        parent = Path(directory).resolve()
+        path = parent / "debug.sock"
+        with pytest.raises(ValueError, match="requires in_process_debug_adapter"):
+            api.listen(str(path))
+        with socket.socket(socket.AF_UNIX) as original:
+            original.bind(str(path))
+            identity = path.stat().st_ino
+            with pytest.raises(OSError):
+                _local_listener.create(str(path))
+            assert path.stat().st_ino == identity
+        path.unlink()
+
+        preexisting = parent / "file"
+        preexisting.write_text("unchanged")
+        path.symlink_to(preexisting)
+        with pytest.raises(OSError):
+            _local_listener.create(str(path))
+        assert path.is_symlink() and preexisting.read_text() == "unchanged"
+        path.unlink()
+
+        nonprivate = parent / "shared"
+        nonprivate.mkdir()
+        nonprivate.chmod(0o755)
+        with pytest.raises(PermissionError):
+            _local_listener.create(str(nonprivate / "debug.sock"))
+        listener = _local_listener.create(str(path))
+        try:
+            assert path.stat().st_mode & 0o777 == 0o600
+            path.unlink()
+            path.write_text("replacement")
+        finally:
+            listener.close()
+        assert path.read_text() == "replacement"
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX paths only")
+def test_local_socket_fork_cleanup_keeps_parent_path():
+    from debugpy.server import _local_listener
+
+    with tempfile.TemporaryDirectory(prefix="dpy-") as directory:
+        path = Path(directory).resolve() / "debug.sock"
+        listener = _local_listener.create(str(path))
+        try:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    listener.close()
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            assert os.waitpid(pid, 0) == (pid, 0)
+            assert path.exists()
+        finally:
+            listener.close()
+        assert not path.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS extended ACLs only")
+def test_local_socket_refuses_macos_allow_acl():
+    from debugpy.server import _local_listener
+
+    with tempfile.TemporaryDirectory(prefix="dpy-") as directory:
+        parent = Path(directory).resolve()
+        endpoint = parent / "debug.sock"
+        subprocess.run(
+            ["/bin/chmod", "+a", "everyone allow search", str(parent)], check=True
+        )
+        try:
+            assert parent.stat().st_mode & 0o077 == 0
+            with pytest.raises(PermissionError, match="allow ACL"):
+                _local_listener.create(str(endpoint))
+            assert not endpoint.exists()
+        finally:
+            subprocess.run(["/bin/chmod", "-N", str(parent)], check=True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named pipes only")
+def test_local_pipe_preserves_reply_for_client_that_reads_after_close():
+    from debugpy.server import _local_listener
+
+    endpoint = rf"\\.\pipe\debugpy-test-{uuid.uuid4().hex}"
+    listener = _local_listener.create(endpoint)
+    try:
+        with pytest.raises(OSError):
+            _local_listener.create(endpoint)
+        with open(endpoint, "r+b", buffering=0) as pipe:
+            server = listener.accept()
+            message = {"seq": 1, "type": "response", "request_seq": 1, "success": True}
+            server.write_json(message)
+            server.close_write()
+            server.close()
+            client = messaging.JsonIOStream(pipe, pipe, "local test client")
+            assert client.read_json() == message
+    finally:
+        listener.close()
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", ""])

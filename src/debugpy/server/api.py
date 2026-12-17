@@ -28,7 +28,7 @@ from debugpy.common.inspection import (
     VariableRegistration,
     VariableSelector,
 )
-from debugpy.server import parent_process
+from debugpy.server import _local_listener, parent_process
 from debugpy.server.adapters import Adapter
 from debugpy.server.adapters._core import _ensure_exit_shutdown_registered
 
@@ -262,7 +262,7 @@ _startup_owner = None
 _startup_starting = False
 _startup_adapter = None
 _startup_endpoint: tuple[str, int] | None = None
-_in_process_listener: socket.socket | None = None
+_in_process_listener: socket.socket | _local_listener.LocalListener | None = None
 _reloader_listener: tuple[Adapter, tuple[str, int], tuple[str, int]] | None = None
 _pid_attach_context = None
 _pid_attach_receipt = None
@@ -629,7 +629,7 @@ def _normalize_debug_address(address):
     return address
 
 
-def _starts_debugging(func, *, reloader_replay=False):
+def _starts_debugging(func, *, reloader_replay=False, allow_local_path=False):
     def debug(address, **kwargs):
         global _startup_owner, _startup_starting, _reloader_listener
         global _startup_endpoint
@@ -669,7 +669,11 @@ def _starts_debugging(func, *, reloader_replay=False):
                 raise RuntimeError(
                     "this process already has a debug adapter or startup in progress"
                 )
-        address = _normalize_debug_address(address)
+        if isinstance(address, str) and allow_local_path:
+            if not kwargs.get("in_process_debug_adapter", False):
+                raise ValueError("a local path requires in_process_debug_adapter=True")
+        else:
+            address = _normalize_debug_address(address)
 
         with _startup_lock:
             if (
@@ -705,7 +709,9 @@ def _starts_debugging(func, *, reloader_replay=False):
             log.reraise_exception("{0}() failed:", func.__name__, level="info")
         finally:
             with _startup_lock:
-                if not kwargs.get("_subprocess_bootstrap", False):
+                if not isinstance(endpoint, str) and not kwargs.get(
+                    "_subprocess_bootstrap", False
+                ):
                     _startup_endpoint = endpoint
                 _startup_starting = False
                 if (
@@ -741,46 +747,73 @@ def _create_endpoints_listener(client_port):
             listener.close()
 
 
-def _serve_in_process(listener: socket.socket):
+def _in_process_listener_closed(listener):
+    if isinstance(listener, socket.socket):
+        return listener.fileno() == -1
+    return listener.closed
+
+
+def _accept_in_process(listener):
+    if not isinstance(listener, socket.socket):
+        return listener.accept()
+    sock, _ = listener.accept()
+    try:
+        return messaging.JsonIOStream.from_socket(sock, "Client")
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _serve_in_process(listener):
     global _in_process_listener
     try:
-        with listener:
-            while True:
-                try:
-                    sock, _ = listener.accept()
-                except ConnectionAbortedError:
-                    log.info("Client disconnected before in-process accept completed.")
-                    continue
-                except OSError:
-                    if listener.fileno() == -1:
-                        return
-                    raise
-                with sock:
-                    stream = messaging.JsonIOStream.from_socket(sock, "Client")
-                    try:
-                        adapter = Adapter(stream, in_process=True)
-                        # Do not share the tracer with a new client until EOF cleanup.
-                        channel = adapter.channel
-                        assert channel is not None
-                        channel.wait()
-                    finally:
-                        stream.close()
+        while True:
+            try:
+                stream = _accept_in_process(listener)
+            except ConnectionAbortedError:
+                log.info("Client disconnected before in-process accept completed.")
+                continue
+            except OSError:
+                if _in_process_listener_closed(listener):
+                    return
+                raise
+            try:
+                adapter = Adapter(stream, in_process=True)
+                # Do not share the tracer with a new client until EOF cleanup.
+                channel = adapter.channel
+                assert channel is not None
+                channel.wait()
+            finally:
+                stream.close()
     except Exception:
         log.reraise_exception("In-process debug adapter listener failed:")
     finally:
-        with _startup_lock:
-            if _in_process_listener is listener:
-                _in_process_listener = None
+        try:
+            listener.close()
+        finally:
+            with _startup_lock:
+                if _in_process_listener is listener:
+                    _in_process_listener = None
 
 
 def _listen_in_process(host, port):
-    global _in_process_listener
     if host == "":
         host = "0.0.0.0"  # socket.bind treats an empty IPv4 host as a wildcard.
     sockets.enforce_listen_policy("debugpy.listen()", host, has_access_token=False)
     listener = sockets.create_server(host, port)
     try:
         address = sockets.get_address(listener)
+    except BaseException:
+        listener.close()
+        raise
+    _start_in_process_listener(listener)
+    log.info("In-process debug adapter listening at {0}:{1}", *address)
+    return address
+
+
+def _start_in_process_listener(listener):
+    global _in_process_listener
+    try:
         _ensure_settrace_on_this_thread()
         # Register _shutdown_adapter_on_exit before listener.close and any user
         # atexit handlers even under PEP 810 lazy imports.
@@ -801,16 +834,18 @@ def _listen_in_process(host, port):
             _in_process_listener = None
         raise
     atexit.register(listener.close)
-    log.info("In-process debug adapter listening at {0}:{1}", *address)
-    return address
 
 
-@partial(_starts_debugging, reloader_replay=True)
+@partial(_starts_debugging, reloader_replay=True, allow_local_path=True)
 def listen(address, settrace_kwargs, in_process_debug_adapter=False):
     # Errors below are logged with level="info", because the caller might be catching
     # and handling exceptions, and we don't want to spam their stderr unnecessarily.
 
     if in_process_debug_adapter:
+        if isinstance(address, str):
+            _start_in_process_listener(_local_listener.create(address))
+            log.info("In-process debug adapter listening at {0!r}", address)
+            return address
         return _listen_in_process(*address)
 
     import subprocess
@@ -1017,7 +1052,7 @@ def connect(
 def get_debugger_endpoint() -> tuple[str, int] | None:
     with _startup_lock:
         if _in_process_listener is not None:
-            if _in_process_listener.fileno() != -1:
+            if not _in_process_listener_closed(_in_process_listener):
                 return _startup_endpoint
         elif _startup_adapter is not None and not _startup_adapter.channel._closed:
             # A DAP disconnect can clear Adapter.instance but leave this

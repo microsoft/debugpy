@@ -1062,9 +1062,42 @@ authentication and IDE attachment. If the TCP attempt times out, `connect()`
 raises `TimeoutError`, closes the attempt's socket, and leaves no active debug
 session. You can retry `connect()` in the same process.
 
+### Attaching locally without TCP
+
+Use the in-process adapter and pass a local endpoint instead of a port.
+On Linux and macOS, use an absolute Unix socket path in a directory that
+only your user can access. On Windows, use a local named pipe.
+
+```python
+import os
+from pathlib import Path
+import tempfile
+import uuid
+
+import debugpy
+
+if os.name == "nt":
+    endpoint = rf"\\.\pipe\debugpy-{uuid.uuid4().hex}"
+else:
+    directory = Path(tempfile.mkdtemp(prefix="dpy-")).resolve()
+    endpoint = str(directory / "debug.sock")
+
+print(debugpy.listen(endpoint, in_process_debug_adapter=True), flush=True)
+debugpy.wait_for_client()
+```
+
+The client must run as your user and support the local transport. Use a short
+Unix socket path because the operating system limits its length. Debugpy does
+not replace an existing path and does not remove a directory you create. A
+forced exit can leave a stale Unix socket. Use a new path in that case.
+On macOS, debugpy rejects directories with access control entries that grant
+additional permissions. On Windows, debugpy rejects remote pipe clients and
+clients with a lower integrity level than the debuggee.
+This mode supports one debuggee and does not attach to its subprocesses.
+
 ### Reading the active debugger endpoint
 
-Call `debugpy.get_debugger_endpoint()` to retrieve the active `(host, port)`
+Call `debugpy.get_debugger_endpoint()` to retrieve the active TCP `(host, port)`
 without keeping the startup return value. After `listen()`, it returns the
 address clients can connect to, including the port assigned for `listen(0)`.
 After `connect()`, it returns the destination address. It never includes an
