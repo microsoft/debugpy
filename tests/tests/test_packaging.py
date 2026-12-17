@@ -16,6 +16,8 @@ source-distribution and wheel builds.
 from email.parser import BytesParser
 from importlib.metadata import version
 from importlib.machinery import EXTENSION_SUFFIXES
+import importlib.util
+import json
 import os
 import pathlib
 import shutil
@@ -416,6 +418,137 @@ def test_linux_build_has_hardening_flags():
     script = (_INJECTION / "posix" / "build_linux.sh").read_text(encoding="utf-8")
     for flag in ("-D_FORTIFY_SOURCE=2", "-fstack-protector-strong"):
         assert flag in script, f"missing {flag} in build_linux.sh"
+
+
+def _load_module_from_path(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_versioneer_source_keywords_and_gitattributes():
+    gitattributes = (_REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    active_lines = [
+        line.strip()
+        for line in gitattributes.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert "src/debugpy/_version.py export-subst" in active_lines
+
+    source_version = _load_module_from_path(
+        "_debugpy_source_version", _REPO_ROOT / "src" / "debugpy" / "_version.py"
+    )
+    assert source_version.get_keywords() == {
+        "refnames": "$Format:%d$",
+        "full": "$Format:%H$",
+        "date": "$Format:%ci$",
+    }
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="Requires git")
+def test_versioneer_computes_git_and_archive_versions(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src" / "debugpy").mkdir(parents=True)
+    for rel in (
+        ".gitattributes",
+        "setup.cfg",
+        "versioneer.py",
+        "src/debugpy/_version.py",
+    ):
+        shutil.copy2(_REPO_ROOT / rel, repo / rel)
+
+    git_env = os.environ.copy()
+    git_env.pop("GIT_DIR", None)
+    git_env.pop("GIT_WORK_TREE", None)
+    git_env.update(
+        {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+    )
+
+    def run_git(*args, **kwargs):
+        return subprocess.run(
+            [
+                "git",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgSign=false",
+                *args,
+            ],
+            cwd=repo,
+            env=git_env,
+            check=True,
+            capture_output=True,
+            **kwargs,
+        )
+
+    def run_versioneer():
+        out = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import json, versioneer; print(json.dumps(versioneer.get_versions()))",
+            ],
+            cwd=repo,
+            env=git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return json.loads(out)
+
+    run_git("init")
+    run_git("config", "core.abbrev", "7")
+    run_git("add", ".")
+    run_git("commit", "-m", "Initial commit")
+    head_sha = run_git("rev-parse", "HEAD", text=True).stdout.strip()
+
+    repo_version = _load_module_from_path(
+        "_debugpy_repo_version", repo / "src" / "debugpy" / "_version.py"
+    )
+    for untagged in (repo_version.get_versions(), run_versioneer()):
+        assert untagged["error"] is None, untagged
+        assert untagged["dirty"] is False, untagged
+        assert untagged["full-revisionid"] == head_sha
+        assert untagged["version"] == f"0+untagged.1.g{head_sha[:7]}"
+
+    run_git("tag", "v2.0.0a1")
+    for tagged in (repo_version.get_versions(), run_versioneer()):
+        assert tagged["error"] is None, tagged
+        assert tagged["dirty"] is False, tagged
+        assert tagged["full-revisionid"] == head_sha
+        assert tagged["version"] == "2.0.0a1"
+
+    archive_tar = tmp_path / "export.tar"
+    run_git("archive", "--format=tar", f"--output={archive_tar}", "HEAD")
+    exported = tmp_path / "exported"
+    with tarfile.open(archive_tar) as tf:
+        tf.extractall(exported)
+
+    exported_version = _load_module_from_path(
+        "_debugpy_exported_version", exported / "src" / "debugpy" / "_version.py"
+    )
+    archived = exported_version.get_versions()
+    assert archived["error"] is None, archived
+    assert archived["dirty"] is False, archived
+    assert archived["full-revisionid"] == head_sha
+    assert archived["version"] == "2.0.0a1"
+
+    (repo / "README.txt").write_text("next\n", encoding="utf-8")
+    run_git("add", "README.txt")
+    run_git("commit", "-m", "Post-tag commit")
+    next_sha = run_git("rev-parse", "HEAD", text=True).stdout.strip()
+    for post_tag in (repo_version.get_versions(), run_versioneer()):
+        assert post_tag["error"] is None, post_tag
+        assert post_tag["dirty"] is False, post_tag
+        assert post_tag["full-revisionid"] == next_sha
+        assert post_tag["version"] == f"2.0.0a1+1.g{next_sha[:7]}"
 
 
 def test_mac_build_has_hardening_flags():
