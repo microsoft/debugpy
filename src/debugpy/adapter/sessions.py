@@ -2,9 +2,12 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import ctypes
 import itertools
 import os
 import signal
+import subprocess
+import sys
 import threading
 import time
 from typing import Union
@@ -17,6 +20,159 @@ from debugpy.adapter import components, launchers, servers
 _lock = threading.RLock()
 _sessions = set()
 _sessions_changed = threading.Event()
+_MAX_ANCESTOR_DEPTH = 64
+
+
+def _get_parent_pid_linux(pid: int) -> Union[int, None]:
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    rparen = stat.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat[rparen + 1 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return int(fields[1])
+    except ValueError:
+        return None
+
+
+def _get_ppid_map_windows() -> dict[int, int]:
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(PROCESSENTRY32W),
+    ]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(PROCESSENTRY32W),
+    ]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+        return {}
+
+    ppid_map: dict[int, int] = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            while True:
+                ppid_map[entry.th32ProcessID] = entry.th32ParentProcessID
+                if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return ppid_map
+
+
+def _get_ppid_map_ps() -> dict[int, int]:
+    try:
+        output = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid="], text=True, timeout=5
+        )
+    except Exception:
+        return {}
+    ppid_map: dict[int, int] = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            ppid_map[int(parts[0])] = int(parts[1])
+        except ValueError:
+            continue
+    return ppid_map
+
+
+def is_descendant_pid(pid: int, ancestor_pids: set[int]) -> bool:
+    """Returns True if pid is in ancestor_pids or is an OS process-tree descendant."""
+    roots = {p for p in ancestor_pids if isinstance(p, int) and p > 0}
+    if not isinstance(pid, int) or pid <= 0 or not roots:
+        return False
+    if pid in roots:
+        return True
+
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        current: Union[int, None] = pid
+        visited: set[int] = set()
+        for _ in range(_MAX_ANCESTOR_DEPTH):
+            if current is None or current <= 1 or current in visited:
+                return False
+            visited.add(current)
+            ppid = _get_parent_pid_linux(current)
+            if ppid is None or ppid <= 0:
+                return False
+            if ppid in roots:
+                return True
+            current = ppid
+        return False
+
+    ppid_map = (
+        _get_ppid_map_windows() if sys.platform == "win32" else _get_ppid_map_ps()
+    )
+    current = pid
+    visited = set()
+    for _ in range(_MAX_ANCESTOR_DEPTH):
+        if current <= 0 or current in visited:
+            return False
+        visited.add(current)
+        ppid = ppid_map.get(current)
+        if ppid is None or ppid <= 0:
+            return False
+        if ppid in roots:
+            return True
+        current = ppid
+    return False
+
+
+def has_launcher() -> bool:
+    with _lock:
+        return any(bool(session.launcher) for session in _sessions)
+
+
+def launch_root_pids() -> set[int]:
+    with _lock:
+        return {
+            session.launcher.pid
+            for session in _sessions
+            if session.launcher
+            and isinstance(session.launcher.pid, int)
+            and session.launcher.pid > 0
+        }
+
+
+def is_launch_descendant(pid: int) -> bool:
+    return is_descendant_pid(pid, launch_root_pids())
 
 
 class Session(util.Observable):
@@ -245,30 +401,57 @@ class Session(util.Observable):
                 and not (self.server and self.server.connection.process_replaced)
             ):
                 servers.stop_serving()
-                log.info(
-                    '"launch" session ended - killing remaining debuggee processes.'
-                )
+                if terminate_debuggee:
+                    log.info(
+                        '"launch" session ended - killing remaining debuggee processes.'
+                    )
 
-                pids_killed = set()
-                if self.launcher and self.launcher.pid is not None:
-                    # Already killed above.
-                    pids_killed.add(self.launcher.pid)
+                    pids_killed = set()
+                    root_pids: set[int] = set()
+                    if (
+                        self.launcher
+                        and isinstance(self.launcher.pid, int)
+                        and self.launcher.pid > 0
+                    ):
+                        # Already killed above.
+                        pids_killed.add(self.launcher.pid)
+                        root_pids.add(self.launcher.pid)
 
-                while True:
-                    conns = [
-                        conn
-                        for conn in servers.connections()
-                        if conn.pid not in pids_killed
-                    ]
-                    if not len(conns):
-                        break
-                    for conn in conns:
-                        log.info("Killing {0}", conn)
-                        try:
-                            os.kill(conn.pid, signal.SIGTERM)
-                        except Exception:
-                            log.swallow_exception("Failed to kill {0}", conn)
-                        pids_killed.add(conn.pid)
+                    while True:
+                        conns = [
+                            conn
+                            for conn in servers.connections()
+                            if conn.pid not in pids_killed
+                        ]
+                        if not len(conns):
+                            break
+                        for conn in conns:
+                            pids_killed.add(conn.pid)
+                            if conn.pid is None or conn.pid <= 0:
+                                log.warning(
+                                    "Refusing to kill {0} with invalid PID.", conn
+                                )
+                                continue
+                            if (
+                                not conn.is_verified_launch_descendant
+                                and not is_descendant_pid(conn.pid, root_pids)
+                            ):
+                                log.warning(
+                                    "Refusing to kill {0}: PID is not a verified "
+                                    "descendant of {1}.",
+                                    conn,
+                                    self,
+                                )
+                                try:
+                                    conn.channel.close()
+                                except Exception:
+                                    log.swallow_exception()
+                                continue
+                            log.info("Killing {0}", conn)
+                            try:
+                                os.kill(conn.pid, signal.SIGTERM)
+                            except Exception:
+                                log.swallow_exception("Failed to kill {0}", conn)
 
 
 def get(pid):

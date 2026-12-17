@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import socket
 import subprocess
@@ -60,6 +61,8 @@ class Connection(object):
 
     ppid: int | None
 
+    is_verified_launch_descendant: bool
+
     channel: messaging.JsonMessageChannel
 
     def __init__(self, sock: socket.socket):
@@ -72,6 +75,8 @@ class Connection(object):
         self.server = None
 
         self.pid = None
+
+        self.is_verified_launch_descendant = False
 
         stream = messaging.JsonIOStream.from_socket(sock, str(self))
         self.channel = messaging.JsonMessageChannel(stream, self)
@@ -86,8 +91,10 @@ class Connection(object):
             assert not isinstance(info, Exception)
             process_info: Callable[..., int] = cast(Callable[..., int], info("process", json.object()))
             self.pid = process_info("pid", int)
+            if self.pid <= 0:
+                raise ValueError(f"Invalid server PID: {self.pid}")
             self.ppid = process_info("ppid", int, optional=True)
-            if self.ppid == ():
+            if self.ppid == () or (self.ppid is not None and self.ppid <= 0):
                 self.ppid = None
             self.channel.name = stream.name = str(self)
 
@@ -111,6 +118,8 @@ class Connection(object):
                 is_first_server = len(_connections) == 0
                 _connections.append(self)
                 _connections_changed.set()
+
+            self.refresh_launch_descendant()
 
         except Exception:
             log.swallow_exception("Failed to accept incoming server connection:")
@@ -177,9 +186,22 @@ class Connection(object):
         except Exception:
             log.swallow_exception("Failed to unblock orphaned subprocess:")
             self.channel.close()
+        else:
+            if sessions.has_launcher():
+                self.channel.close()
 
     def __str__(self):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
+
+    def refresh_launch_descendant(self):
+        if self.is_verified_launch_descendant:
+            return
+        if (
+            self.pid is not None
+            and self.pid > 0
+            and sessions.is_launch_descendant(self.pid)
+        ):
+            self.is_verified_launch_descendant = True
 
     def authenticate(self):
         if access_token is None and adapter.access_token is None:
@@ -187,12 +209,25 @@ class Connection(object):
         auth = self.channel.request(
             "pydevdAuthorize", {"debugServerAccessToken": access_token}
         )
-        # Fail closed: if the authorization request didn't yield a normal result,
+        # Fail closed: if the authorization request didn't yield a normal dict result,
         # treat the server as unauthorized rather than skipping the token check.
         if isinstance(auth, Exception):
             self.channel.close()
             raise RuntimeError("Failed to authorize with debug server.") from auth
-        if auth["clientAccessToken"] != adapter.access_token:
+        if not isinstance(auth, dict):
+            self.channel.close()
+            raise RuntimeError("Invalid authorization response from debug server.")
+        client_access_token = auth.get("clientAccessToken")
+        if adapter.access_token is not None:
+            if not isinstance(client_access_token, str) or not hmac.compare_digest(
+                client_access_token.encode("utf-8"),
+                adapter.access_token.encode("utf-8"),
+            ):
+                self.channel.close()
+                raise RuntimeError(
+                    'Mismatched "clientAccessToken"; server not authorized.'
+                )
+        elif client_access_token is not None:
             self.channel.close()
             raise RuntimeError('Mismatched "clientAccessToken"; server not authorized.')
 
@@ -225,6 +260,7 @@ class Connection(object):
         Raises ValueError if the server already belongs to some session.
         """
 
+        self.refresh_launch_descendant()
         with _lock:
             if self.server is not None:
                 raise ValueError
@@ -509,15 +545,18 @@ def inject(pid, debugpy_args, on_output):
         "--connect",
         host + ":" + str(port),
     ]
-    if adapter.access_token is not None:
-        cmdline += ["--adapter-access-token", adapter.access_token]
     cmdline += debugpy_args
     cmdline += ["--pid", str(pid)]
+
+    env = os.environ.copy()
+    if adapter.access_token is not None:
+        env["DEBUGPY_ADAPTER_ACCESS_TOKEN"] = adapter.access_token
 
     log.info("Spawning attach-to-PID debugger injector: {0!r}", cmdline)
     try:
         injector = subprocess.Popen(
             cmdline,
+            env=env,
             bufsize=0,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

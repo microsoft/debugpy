@@ -38,13 +38,26 @@ def describe():
     return f"Debuggee[PID={process.pid if process is not None else 0}]"
 
 
+_REDACTED_ENV_KEYS = frozenset(
+    {
+        "DEBUGPY_ADAPTER_ACCESS_TOKEN",
+        "DEBUGPY_LAUNCHER_ACCESS_TOKEN",
+        "DEBUGPY_SERVER_ACCESS_TOKEN",
+    }
+)
+
+
 def spawn(process_name, cmdline, env, redirect_output):
+    logged_env = {
+        k: ("<redacted>" if k.upper() in _REDACTED_ENV_KEYS else v)
+        for k, v in env.items()
+    }
     log.info(
         "Spawning debuggee process:\n\n"
         "Command line: {0!r}\n\n"
         "Environment variables: {1!r}\n\n",
         cmdline,
-        env,
+        logged_env,
     )
 
     close_fds = set()

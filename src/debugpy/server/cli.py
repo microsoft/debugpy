@@ -55,7 +55,7 @@ class Options(object):
     target: Union[str, None] = None
     target_kind: Union[TargetKind, None] = None
     wait_for_client = False
-    adapter_access_token = None
+    adapter_access_token: Union[str, None] = None
     config: Dict[str, Any] = {}
     parent_session_pid: Union[int, None] = None
     disable_sys_remote_exec = False
@@ -233,6 +233,10 @@ def parse_args():
 
     parse_args_from_command_line(seen)
     parse_args_from_environment(seen)
+
+    env_adapter_access_token = os.environ.pop("DEBUGPY_ADAPTER_ACCESS_TOKEN", None)
+    if options.adapter_access_token is None and env_adapter_access_token:
+        options.adapter_access_token = env_adapter_access_token
 
     # if the target is not set, or is empty, this is an error
     if options.target is None or options.target == "":
@@ -511,7 +515,7 @@ attach_pid_injected.attach(setup);
                 e=e,
             )
 
-    log.info("Code to be injected: \n{0}", python_code.replace(";", ";\n"))
+    log.info("Injecting debugpy attach script into PID={0}.", pid)
 
     # pydevd restriction on characters in injected code.
     assert not (

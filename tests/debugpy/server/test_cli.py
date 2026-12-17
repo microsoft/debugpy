@@ -2,6 +2,7 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import json
 import os
 import pickle
 import pytest
@@ -440,3 +441,75 @@ def test_run_code_runs_as_main(monkeypatch):
     assert result.is_main
     assert result.unpickled
     assert sys.modules["__main__"] is original_main
+
+
+def test_adapter_access_token_from_environment(pyfile):
+    @pyfile
+    def runner():
+        import json
+        import os
+        from debugpy.server import cli
+
+        cli.parse_args()
+        print(
+            json.dumps(
+                {
+                    "token": cli.options.adapter_access_token,
+                    "env_present": "DEBUGPY_ADAPTER_ACCESS_TOKEN" in os.environ,
+                }
+            )
+        )
+
+    env = os.environ.copy()
+    env["DEBUGPY_ADAPTER_ACCESS_TOKEN"] = "secret-env-token"
+    output = subprocess.check_output(
+        [sys.executable, runner.strpath, "--connect", "127.0.0.1:5678", "spam.py"],
+        env=env,
+        text=True,
+    )
+    data = json.loads(output)
+    assert data == {"token": "secret-env-token", "env_present": False}
+
+
+def test_adapter_access_token_cli_overrides_environment(pyfile):
+    @pyfile
+    def runner():
+        import json
+        import os
+        from debugpy.server import cli
+
+        cli.parse_args()
+        print(
+            json.dumps(
+                {
+                    "token": cli.options.adapter_access_token,
+                    "env_present": "DEBUGPY_ADAPTER_ACCESS_TOKEN" in os.environ,
+                }
+            )
+        )
+
+    env = os.environ.copy()
+    env["DEBUGPY_ADAPTER_ACCESS_TOKEN"] = "secret-env-token"
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            runner.strpath,
+            "--connect",
+            "127.0.0.1:5678",
+            "--adapter-access-token",
+            "cli-token",
+            "spam.py",
+        ],
+        env=env,
+        text=True,
+    )
+    data = json.loads(output)
+    assert data == {"token": "cli-token", "env_present": False}
+
+
+def test_adapter_access_token_from_environment_requires_connect(cli):
+    with pytest.raises(ValueError, match="--adapter-access-token requires --connect"):
+        with mock.patch.dict(
+            os.environ, {"DEBUGPY_ADAPTER_ACCESS_TOKEN": "secret-env-token"}
+        ):
+            cli(["--listen", "8888", "spam.py"])

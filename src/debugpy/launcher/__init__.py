@@ -13,7 +13,7 @@ channel = None
 """DAP message channel to the adapter."""
 
 
-def connect(host, port):
+def connect(host, port, access_token=None):
     from debugpy.common import log, messaging, sockets
     from debugpy.launcher import handlers
 
@@ -26,6 +26,20 @@ def connect(host, port):
     ipv6 = host.count(":") > 1
     sock = sockets.create_client(ipv6)
     sock.connect((host, port))
+    if access_token is not None:
+        try:
+            sock.sendall(access_token.encode("ascii") + b"\n")
+            response = bytearray()
+            while len(response) < 16:
+                chunk = sock.recv(1)
+                if not chunk or chunk == b"\n":
+                    break
+                response.extend(chunk)
+            if response != b"OK":
+                raise RuntimeError("Launcher failed to authenticate with adapter.")
+        except Exception:
+            sockets.close_socket(sock)
+            raise
     adapter_host = host
 
     stream = messaging.JsonIOStream.from_socket(sock, "Adapter")

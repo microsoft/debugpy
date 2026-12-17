@@ -5,6 +5,7 @@
 __all__ = ["main"]
 
 import locale
+import os
 import signal
 import sys
 
@@ -38,14 +39,30 @@ def main():
     # The first argument specifies the host/port on which the adapter is waiting
     # for launcher to connect. It's either host:port, or just port.
     adapter = launcher_argv[0]
+    token_file = None
+    i = 1
+    while i < len(launcher_argv):
+        if launcher_argv[i] == "--token-file" and i + 1 < len(launcher_argv):
+            token_file = launcher_argv[i + 1]
+            i += 2
+        else:
+            raise ValueError(f"Unrecognized launcher argument: {launcher_argv[i]!r}")
+
+    access_token = os.environ.pop("DEBUGPY_LAUNCHER_ACCESS_TOKEN", None)
+    if token_file is not None:
+        with open(token_file, "r", encoding="utf-8") as f:
+            access_token = f.read().strip()
+        if not access_token:
+            raise ValueError("Launcher token file is empty.")
+
     host, sep, port = adapter.rpartition(":")
-    host.strip("[]")
+    host = host.strip("[]")
     if not sep:
         host = sockets.get_default_localhost()
         port = adapter
     port = int(port)
 
-    launcher.connect(host, port)
+    launcher.connect(host, port, access_token=access_token)
     launcher.channel.wait()
 
     if debuggee.process is not None:

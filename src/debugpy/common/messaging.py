@@ -170,10 +170,42 @@ class JsonIOStream(object):
         except Exception:  # pragma: no cover
             log.reraise_exception("Error while closing {0} message stream", self.name)
 
+    _REDACTED_LOG_KEYS = frozenset(
+        {"adapterAccessToken", "debugServerAccessToken", "clientAccessToken"}
+    )
+    _REDACTED_LOG_ENV_KEYS = frozenset(
+        {
+            "DEBUGPY_ADAPTER_ACCESS_TOKEN",
+            "DEBUGPY_LAUNCHER_ACCESS_TOKEN",
+            "DEBUGPY_SERVER_ACCESS_TOKEN",
+        }
+    )
+
+    @classmethod
+    def _redact_for_log(cls, value):
+        if not isinstance(value, dict):
+            return value
+        redacted = None
+        for key, item in value.items():
+            if item is not None and (
+                key in cls._REDACTED_LOG_KEYS
+                or (isinstance(key, str) and key.upper() in cls._REDACTED_LOG_ENV_KEYS)
+            ):
+                if redacted is None:
+                    redacted = dict(value)
+                redacted[key] = "<redacted>"
+            elif isinstance(item, dict) and key in ("arguments", "body", "env"):
+                sub = cls._redact_for_log(item)
+                if sub is not item:
+                    if redacted is None:
+                        redacted = dict(value)
+                    redacted[key] = sub
+        return value if redacted is None else redacted
+
     def _log_message(
         self, dir, data, logger: Callable[..., Union[str, None]] = log.debug
     ):
-        return logger("{0} {1} {2}", self.name, dir, data)
+        return logger("{0} {1} {2}", self.name, dir, self._redact_for_log(data))
 
     def _read_line(self, reader: Union[io.RawIOBase, BinaryIO]) -> bytes:
         line: bytes = b""

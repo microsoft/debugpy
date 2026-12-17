@@ -69,7 +69,10 @@ def attach(setup) -> None:
 
         if setup["log_to"] is not None:
             debugpy.log_to(setup["log_to"])
-        log.info("Configuring injected debugpy: {0}", json.repr(setup))
+        logged_setup = dict(setup)
+        if logged_setup.get("adapter_access_token") is not None:
+            logged_setup["adapter_access_token"] = "<redacted>"
+        log.info("Configuring injected debugpy: {0}", json.repr(logged_setup))
 
         if setup["mode"] == "listen":
             debugpy.listen(setup["address"])

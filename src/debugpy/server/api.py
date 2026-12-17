@@ -39,8 +39,20 @@ _config_valid_values = {
 _adapter_process = None
 
 
+_REDACTED_KWARGS = frozenset({"access_token", "client_access_token"})
+
+
+def _redact_kwargs(kwargs):
+    if not any(k in _REDACTED_KWARGS and kwargs[k] is not None for k in kwargs):
+        return kwargs
+    return {
+        k: ("<redacted>" if k in _REDACTED_KWARGS and v is not None else v)
+        for k, v in kwargs.items()
+    }
+
+
 def _settrace(*args, **kwargs):
-    log.debug("pydevd.settrace(*{0!r}, **{1!r})", args, kwargs)
+    log.debug("pydevd.settrace(*{0!r}, **{1!r})", args, _redact_kwargs(kwargs))
     # The stdin in notification is not acted upon in debugpy, so, disable it.
     kwargs.setdefault("notify_stdin", False)
     return pydevd.settrace(*args, **kwargs)
@@ -112,7 +124,7 @@ def _starts_debugging(func):
             raise ValueError("invalid port number")
 
         ensure_logging()
-        log.debug("{0}({1!r}, **{2!r})", func.__name__, address, kwargs)
+        log.debug("{0}({1!r}, **{2!r})", func.__name__, address, _redact_kwargs(kwargs))
         log.info("Initial debug configuration: {0}", json.repr(_config))
 
         qt_mode = _config.get("qt", "none")
@@ -199,8 +211,6 @@ def listen(address, settrace_kwargs, in_process_debug_adapter=False):
             host,
             "--port",
             str(port),
-            "--server-access-token",
-            server_access_token,
         ]
         if log.log_dir is not None:
             adapter_args += ["--log-dir", log.log_dir]
@@ -216,8 +226,8 @@ def listen(address, settrace_kwargs, in_process_debug_adapter=False):
         # On embedded applications, environment variables might not contain
         # Python environment settings.
         python_env = _config.get("pythonEnv")
-        if not bool(python_env):
-            python_env = None
+        adapter_env = dict(python_env) if python_env else os.environ.copy()
+        adapter_env["DEBUGPY_SERVER_ACCESS_TOKEN"] = server_access_token
 
         # Adapter will outlive this process, so we shouldn't wait for it. However, we
         # need to ensure that the Popen instance for it doesn't get garbage-collected
@@ -229,7 +239,7 @@ def listen(address, settrace_kwargs, in_process_debug_adapter=False):
                 adapter_args,
                 close_fds=True,
                 creationflags=creationflags,
-                env=python_env,
+                env=adapter_env,
             )
             if os.name == "posix":
                 # It's going to fork again to daemonize, so we need to wait on it to

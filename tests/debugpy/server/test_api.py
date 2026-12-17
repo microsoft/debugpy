@@ -4,6 +4,8 @@
 
 """Unit tests for debugpy.server.api behaviors that don't require a live session."""
 
+import json
+import os
 import subprocess
 
 import pytest
@@ -94,3 +96,36 @@ def test_log_to_after_configure_raises(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match=r"call log_to\(\) before configure\(\)"):
         api.log_to(str(tmp_path))
     assert api.log.log_dir is None
+
+
+def test_listen_passes_server_access_token_via_env(monkeypatch):
+    captured = {}
+
+    def fake_popen(args, **kwargs):
+        captured["args"] = list(args)
+        captured["env"] = dict(kwargs["env"])
+        return _FakeAdapterProcess()
+
+    endpoints_payload = json.dumps(
+        {
+            "server": {"host": "127.0.0.1", "port": 5679},
+            "client": {"host": "127.0.0.1", "port": 5678},
+        }
+    ).encode("utf-8")
+    _stub_listen_environment(monkeypatch, endpoints_payload)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    settrace_kwargs = {}
+    monkeypatch.setattr(
+        api, "_settrace", lambda *a, **kw: settrace_kwargs.update(kw)
+    )
+    monkeypatch.setattr(api, "_config", dict(api._config))
+
+    assert "DEBUGPY_SERVER_ACCESS_TOKEN" not in os.environ
+    api.listen(("127.0.0.1", 0))
+
+    assert "--server-access-token" not in captured["args"]
+    token = captured["env"].get("DEBUGPY_SERVER_ACCESS_TOKEN")
+    assert isinstance(token, str) and len(token) == 64
+    assert settrace_kwargs["access_token"] == token
+    assert "DEBUGPY_SERVER_ACCESS_TOKEN" not in os.environ

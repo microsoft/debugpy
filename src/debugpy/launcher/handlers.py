@@ -37,6 +37,7 @@ def launch_request(request):
 
     python = request("python", json.array(str, size=(1,)))
     cmdline = list(python)
+    adapter_access_token = None
 
     if not request("noDebug", json.default(False)):
         # see https://github.com/microsoft/debugpy/issues/861
@@ -61,9 +62,9 @@ def launch_request(request):
         )
         cmdline += ["--configure-qt", qt_mode]
 
-        adapter_access_token = request("adapterAccessToken", str, optional=True)
-        if adapter_access_token != ():
-            cmdline += ["--adapter-access-token", adapter_access_token]
+        raw_adapter_access_token = request("adapterAccessToken", str, optional=True)
+        if isinstance(raw_adapter_access_token, str):
+            adapter_access_token = raw_adapter_access_token
 
         debugpy_args = request("debugpyArgs", json.array(str))
         cmdline += debugpy_args
@@ -103,6 +104,9 @@ def launch_request(request):
 
     if request("gevent", False):
         env["GEVENT_SUPPORT"] = "True"
+
+    if adapter_access_token is not None:
+        env["DEBUGPY_ADAPTER_ACCESS_TOKEN"] = adapter_access_token
 
     console = request(
         "console",
