@@ -593,8 +593,6 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         if not client_mappings_supplied:
             path_mappings = api._config["pathMappings"]
         remote_root = api.session_remote_root()
-        if remote_root and not path_mappings and not client_mappings_supplied:
-            path_mappings = [{"localRoot": os.getcwd(), "remoteRoot": "."}]
         client_os = request("clientOS", str, optional=True)
         if client_os == ():
             client_os = self._debugger_properties.client_os
@@ -624,8 +622,12 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._tracer.configure_debugger_properties(properties)
         if not resolve_symlinks:
             self._source_paths = SourcePaths(path_mapper)
+        # A server root alone does not identify a path the client can open.
         self._sources = SourceRegistry(
-            path_mapper, self._source_paths, self._template_sources
+            path_mapper,
+            self._source_paths,
+            self._template_sources,
+            remote_sources=bool(remote_root),
         )
         self._rich_repl_formatter = (
             load_rich_formatter()

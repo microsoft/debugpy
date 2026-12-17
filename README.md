@@ -788,7 +788,7 @@ python -m debugpy --listen 5678 --configure-redirectOutput true --configure-maxE
 | `rules` | List of rule objects | `[]` | Include or exclude files/modules from stepping, displayed stacks, and exception stops. |
 | `maxExceptionStackFrames` | Signed integer | `0` | Limit the formatted stack in `exceptionInfo.details.stackTrace`. |
 | `pathMappings` | List of `{localRoot, remoteRoot}` objects | `[]` | Map client source paths to debuggee paths, including when the executed file is outside the debuggee's working directory. |
-| `remoteRoot` | String | `""` | Declare the debuggee's source root for client mappings that use `"."`, or map the working directory when the client provides no mappings. |
+| `remoteRoot` | String | `""` | Declare the debuggee's source root for client mappings that use `"."`. |
 
 An explicit DAP launch/attach property overrides the configured startup default,
 which overrides the built-in default. Explicit `False`, `0`, and `[]` are
@@ -824,10 +824,15 @@ environment also accepts `DEBUGPY_REMOTE_ROOT` or the compatibility spelling
 `PYDEVD_REMOTE_ROOT`; an explicit non-empty API/CLI value takes precedence.
 With VS Code's usual `{"localRoot": "...", "remoteRoot": "."}` mapping, `"."`
 resolves to the configured sandbox rather than to the debuggee's working
-directory. If the client omits mappings, the server maps its working directory
-to the sandbox. Explicit client mappings to other roots, and an explicit empty
+directory. If the client omits mappings, a full server-side `pathMappings`
+entry can supply the client root. A standalone `remoteRoot` does not assume
+that the debuggee's working directory is a client path. Without a known client
+root, sources are available through the debugger rather than being presented
+as local files. Explicit client mappings to other roots, and an explicit empty
 list, still take precedence; a server root does not override those choices.
 Relative `remoteRoot` values resolve against the working directory at attach.
+API and CLI path defaults are inherited by automatically attached subprocesses;
+explicit client mappings still take precedence there.
 
 Each startup rule requires a Boolean `include` and a non-empty string `path`
 or `module`; other keys are rejected. If both selectors are present, `path`

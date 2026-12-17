@@ -98,6 +98,7 @@ def test_server_path_mappings_with_separate_cwd(
     project = long_tmpdir.mkdir("project")
     sandbox = long_tmpdir.mkdir("sandbox")
     override = long_tmpdir.mkdir("override")
+    cwd = long_tmpdir.mkdir("cwd")
     project_file = project / "code_to_debug.py"
     sandbox_file = sandbox / "code_to_debug.py"
     code_to_debug.copy(project_file)
@@ -134,7 +135,7 @@ debugpy.configure({startup!r})
 debugpy.listen(("127.0.0.1", 0))
 debugpy.wait_for_client()
 """
-            session.spawn_debuggee([sandbox_file], cwd=project, setup=setup)
+            session.spawn_debuggee([sandbox_file], cwd=cwd, setup=setup)
         else:
             (name, value), = startup.items()
             session.spawn_debuggee(
@@ -147,7 +148,7 @@ debugpy.wait_for_client()
                     json.dumps(value) if isinstance(value, list) else value,
                     sandbox_file,
                 ],
-                cwd=project,
+                cwd=cwd,
             )
         session.expect_server_socket()
         host, port = session.wait_for_adapter_socket()
@@ -157,7 +158,9 @@ debugpy.wait_for_client()
             assert ("pathMappings" in session.config) == (client_mapping != "omitted")
             if client_mapping == "explicit":
                 breakpoint_path = override / "code_to_debug.py"
-            elif client_mapping == "empty":
+            elif client_mapping == "empty" or (
+                client_mapping == "omitted" and server_setting == "remoteRoot"
+            ):
                 breakpoint_path = sandbox_file
             else:
                 breakpoint_path = project_file
@@ -165,13 +168,20 @@ debugpy.wait_for_client()
             assert bp["verified"]
             assert some.path(bp["source"]["path"]) == breakpoint_path
 
-        assert some.path(backchannel.receive()) == project
+        assert some.path(backchannel.receive()) == cwd
         assert some.path(backchannel.receive()) == sandbox_file
         stop = session.wait_for_stop("breakpoint")
         assert stop.frames[0]["line"] == line
         assert some.path(stop.frames[0]["source"]["path"]) == breakpoint_path
-        if client_mapping != "empty":
+        if client_mapping in ("explicit", "dot") or (
+            client_mapping == "omitted" and server_setting == "pathMappings"
+        ):
             assert stop.frames[0]["source"]["sourceReference"] == 0
+        elif server_setting == "remoteRoot":
+            reference = stop.frames[0]["source"]["sourceReference"]
+            assert reference > 0
+            content = session.request("source", {"sourceReference": reference})["content"]
+            assert 'print("sandbox")' in content
         session.request_continue()
 
 
@@ -198,6 +208,85 @@ def test_attach_without_server_or_client_path_mappings(pyfile, long_tmpdir):
         stop = session.wait_for_stop("breakpoint")
         assert some.path(stop.frames[0]["source"]["path"]) == source
         session.request_continue()
+
+
+@pytest.mark.parametrize("method", ["api", "cli"])
+@pytest.mark.parametrize("setting", ["pathMappings", "remoteRoot", "override"])
+def test_server_path_defaults_reach_automatic_subprocess(
+    pyfile, long_tmpdir, method, setting, tracing_backend
+):
+    @pyfile
+    def code_to_debug():
+        import os
+        import subprocess
+        import sys
+
+        import debuggee
+
+        def stop():
+            print("sandbox")  # @bp
+
+        if sys.argv[1:] == ["child"]:
+            from debuggee import backchannel
+
+            backchannel.send(os.getpid())
+            stop()
+        else:
+            debuggee.setup()
+            stop()
+            subprocess.Popen([sys.executable, __file__, "child"]).wait()
+
+    project = long_tmpdir.mkdir("project")
+    sandbox = long_tmpdir.mkdir("sandbox")
+    override = long_tmpdir.mkdir("override")
+    project_file = project / "code_to_debug.py"
+    sandbox_file = sandbox / "code_to_debug.py"
+    code_to_debug.copy(project_file)
+    code_to_debug.copy(sandbox_file)
+    line = code_to_debug.lines["bp"]
+    if setting == "remoteRoot":
+        startup = {"remoteRoot": str(sandbox)}
+    else:
+        local = override if setting == "override" else project
+        startup = {"pathMappings": [{"localRoot": str(local), "remoteRoot": str(sandbox)}]}
+
+    with debug.Session() as parent:
+        parent.config["subProcess"] = True
+        if setting == "remoteRoot":
+            parent.config["pathMappings"] = [
+                {"localRoot": str(project), "remoteRoot": "."}
+            ]
+        elif setting == "override":
+            parent.config["pathMappings"] = [
+                {"localRoot": str(project), "remoteRoot": str(sandbox)}
+            ]
+        backchannel = parent.open_backchannel()
+        with runners.attach_connect[method](
+            parent, targets.Program(sandbox_file), startup_config=startup
+        ):
+            (bp,) = parent.set_breakpoints(project_file, [line])
+            assert bp["verified"]
+
+        parent_stop = parent.wait_for_stop("breakpoint")
+        assert some.path(parent_stop.frames[0]["source"]["path"]) == project_file
+        assert parent_stop.frames[0]["source"]["sourceReference"] == 0
+        parent.request_continue()
+
+        child_config = parent.wait_for_next_event("debugpyAttach")
+        assert ("pathMappings" in child_config) == (setting != "pathMappings")
+        parent.proceed()
+        with debug.Session(child_config) as child:
+            with child.start():
+                (bp,) = child.set_breakpoints(project_file, [line])
+                assert bp["verified"]
+                assert some.path(bp["source"]["path"]) == project_file
+
+            assert backchannel.receive() == child_config["subProcessId"]
+            child_stop = child.wait_for_stop("breakpoint")
+            assert child_stop.frames[0]["line"] == line
+            assert some.path(child_stop.frames[0]["source"]["path"]) == project_file
+            assert child_stop.frames[0]["source"]["sourceReference"] == 0
+            child.request_continue()
 
 
 @pytest.mark.parametrize("run", runners.all_attach_socket)

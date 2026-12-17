@@ -135,9 +135,10 @@ def configure(__properties: dict[str, typing.Any] | None = None, **kwargs) -> No
 
     "remoteRoot" (str, default "") declares the debuggee's source root.
     It replaces "." in client or startup mappings, without requiring the
-    client to know the sandbox path. If no mappings are supplied, it maps
-    the debuggee's working directory to that root. The server environment
+    client to know the sandbox path. Without a known client root, sources
+    are available through the debugger instead. The server environment
     variables DEBUGPY_REMOTE_ROOT and PYDEVD_REMOTE_ROOT are fallbacks.
+    These path defaults are inherited by automatically attached children.
 
     The exception limit applies only to formatted exception tracebacks:
     0 is unlimited, positive N selects the first N frames (outermost
