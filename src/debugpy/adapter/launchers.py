@@ -2,48 +2,16 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
-from __future__ import annotations
-
-import codecs
-import hmac
 import os
 import socket
 import subprocess
 import sys
-import tempfile
-import threading
-import time
 
 from debugpy import adapter, common
 from debugpy.common import log, messaging, sockets
-from debugpy.common.util import hide_thread_from_debugger
 from debugpy.adapter import components, servers, sessions
 
 listener = None
-_LAUNCHER_AUTH_TIMEOUT = 5.0
-_MAX_LAUNCHER_TOKEN_LINE = 256
-_MAX_CONCURRENT_LAUNCHER_AUTH = 16
-
-
-def _read_line_limited(
-    sock: socket.socket,
-    max_len: int = _MAX_LAUNCHER_TOKEN_LINE,
-    timeout: float = _LAUNCHER_AUTH_TIMEOUT,
-) -> bytes:
-    deadline = time.monotonic() + timeout
-    buf = bytearray()
-    while len(buf) < max_len:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise socket.timeout("Timed out waiting for launcher authentication.")
-        sock.settimeout(remaining)
-        chunk = sock.recv(1)
-        if not chunk:
-            raise EOFError("Connection closed before authentication completed.")
-        if chunk == b"\n":
-            return bytes(buf)
-        buf.extend(chunk)
-    raise ValueError("Authentication line exceeded maximum length.")
 
 
 class Launcher(components.Component):
@@ -128,78 +96,16 @@ def spawn_debuggee(
         _, arguments["port"] = sockets.get_address(servers.listener)
         arguments["adapterAccessToken"] = adapter.access_token
 
-    launcher_access_token = codecs.encode(os.urandom(32), "hex").decode("ascii")
-    auth_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_LAUNCHER_AUTH)
-    cancelled = False
-    token_file_path = None
-
-    def remove_token_file():
-        nonlocal token_file_path
-        if token_file_path is not None:
-            path = token_file_path
-            token_file_path = None
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-
-    def authenticate_launcher(sock: socket.socket):
-        global listener
-        try:
-            received = _read_line_limited(sock).decode("ascii", errors="strict")
-            if not hmac.compare_digest(
-                received.encode("ascii"), launcher_access_token.encode("ascii")
-            ):
-                log.warning("Rejected unauthorized launcher connection.")
-                sockets.close_socket(sock)
-                return
-
-            # Synchronize on `session` (the same RLock held by spawn_debuggee's caller)
-            # to avoid lock-ordering deadlocks with `Launcher(session, stream)`.
-            with session:
-                if cancelled or session.launcher:
-                    sockets.close_socket(sock)
-                    return
-                sock.settimeout(_LAUNCHER_AUTH_TIMEOUT)
-                sock.sendall(b"OK\n")
-                sock.settimeout(None)
-                if listener is not None:
-                    cur_listener = listener
-                    listener = None
-                    cur_listener.close()
-                stream = messaging.JsonIOStream.from_socket(sock)
-                Launcher(session, stream)
-        except Exception:
-            log.swallow_exception(
-                "Failed to authenticate launcher connection:", level="warning"
-            )
-            sockets.close_socket(sock)
-        finally:
-            auth_slots.release()
-
     def on_launcher_connected(sock: socket.socket):
-        if not auth_slots.acquire(blocking=False):
-            log.warning("Too many concurrent launcher authentication attempts.")
-            sockets.close_socket(sock)
-            return
-        try:
-            thread = threading.Thread(
-                target=authenticate_launcher,
-                args=(sock,),
-                name="Launcher auth",
-                daemon=True,
-            )
-            hide_thread_from_debugger(thread)
-            thread.start()
-        except Exception:
-            auth_slots.release()
-            log.swallow_exception(
-                "Failed to start launcher auth thread:", level="warning"
-            )
-            sockets.close_socket(sock)
+        if listener is not None:
+            listener.close()
+        stream = messaging.JsonIOStream.from_socket(sock)
+        Launcher(session, stream)
 
     try:
-        listener = sockets.serve("Launcher", on_launcher_connected, adapter_host)
+        listener = sockets.serve(
+            "Launcher", on_launcher_connected, adapter_host, backlog=1
+        )
     except Exception as exc:
         raise start_request.cant_handle(
             "{0} couldn't create listener socket for launcher: {1}", session, exc
@@ -214,7 +120,8 @@ def spawn_debuggee(
             if launcher_host == localhost
             else f"{launcher_host}:{launcher_port}"
         )
-        cmdline += [str(launcher_addr)]
+        cmdline += [str(launcher_addr), "--"]
+        cmdline += args
 
         if log.log_dir is not None:
             env[str("DEBUGPY_LOG_DIR")] = log.log_dir
@@ -222,9 +129,6 @@ def spawn_debuggee(
             env[str("DEBUGPY_LOG_STDERR")] = str(" ".join(log.stderr.levels))
 
         if console == "internalConsole":
-            cmdline += ["--"]
-            cmdline += args
-            env[str("DEBUGPY_LAUNCHER_ACCESS_TOKEN")] = launcher_access_token
             log.info("{0} spawning launcher: {1!r}", session, cmdline)
             try:
                 # If we are talking to the client over stdio, sys.stdin and sys.stdout
@@ -241,24 +145,6 @@ def spawn_debuggee(
             except Exception as exc:
                 raise start_request.cant_handle("Failed to spawn launcher: {0}", exc)
         else:
-            if adapter_host in ("127.0.0.1", "::1", "localhost"):
-                # Deliver the launcher token through a private temp file rather than
-                # runInTerminal's env dict, because terminal clients (such as VS Code)
-                # render runInTerminal env entries directly onto the shell command line.
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    prefix="debugpy-launcher-",
-                    delete=False,
-                ) as token_file:
-                    token_file_path = token_file.name
-                    token_file.write(launcher_access_token)
-                cmdline += ["--token-file", token_file_path, "--"]
-            else:
-                env[str("DEBUGPY_LAUNCHER_ACCESS_TOKEN")] = launcher_access_token
-                cmdline += ["--"]
-            cmdline += args
-
             log.info('{0} spawning launcher via "runInTerminal" request.', session)
             session.client.capabilities.require("supportsRunInTerminalRequest")
             kinds = {"integratedTerminal": "integrated", "externalTerminal": "external"}
@@ -305,8 +191,6 @@ def spawn_debuggee(
         ):
             raise start_request.cant_handle("Timed out waiting for launcher to connect")
 
-        remove_token_file()
-
         try:
             session.launcher.channel.request(start_request.command, arguments)
         except messaging.MessageHandlingError as exc:
@@ -329,14 +213,18 @@ def spawn_debuggee(
             session, lambda conn: True, timeout=common.PROCESS_SPAWN_TIMEOUT
         )
         if conn is None:
-            raise start_request.cant_handle("Timed out waiting for debuggee to spawn")
+            message = "Timed out waiting for debuggee to spawn"
+            if servers.missing_client_access_token:
+                message += (
+                    ". A debug server connected without an access token; if "
+                    '"python" is a wrapper (such as sudo, docker, ssh, or wsl), '
+                    "make sure that it forwards the DEBUGPY_ADAPTER_ACCESS_TOKEN "
+                    "environment variable"
+                )
+            raise start_request.cant_handle(message)
         conn.attach_to_session(session)
 
     finally:
-        remove_token_file()
-        with session:
-            cancelled = True
-            if listener is not None:
-                listener.close()
-                listener = None
+        listener.close()
+        listener = None
         sessions.report_sockets()

@@ -132,7 +132,7 @@ def test_safe_sys_path_modes(pyfile, tmpdir, target_kind, python_flag):
 
 
 @pytest.mark.parametrize("run", runners.all_launch)
-def test_launch_keeps_internal_tokens_out_of_cmdline_and_user_env(pyfile, target, run):
+def test_launch_keeps_adapter_access_token_out_of_cmdline_and_env(pyfile, target, run):
     @pyfile
     def code_to_debug():
         import os
@@ -147,40 +147,20 @@ def test_launch_keeps_internal_tokens_out_of_cmdline_and_user_env(pyfile, target
         backchannel.send(
             {
                 "cmdline": psutil.Process(os.getpid()).cmdline(),
-                "has_adapter_token_env": "DEBUGPY_ADAPTER_ACCESS_TOKEN" in os.environ,
-                "has_launcher_token_env": "DEBUGPY_LAUNCHER_ACCESS_TOKEN" in os.environ,
+                "has_token_env": "DEBUGPY_ADAPTER_ACCESS_TOKEN" in os.environ,
                 "cli_token": cli_opts.adapter_access_token if cli_opts else None,
             }
         )
 
-    captured_token_files = []
-    captured_terminal_envs = []
-
-    class Session(debug.Session):
-        def _process_request(self, request):
-            if request.command == "runInTerminal":
-                req_args = list(request.arguments.get("args", []))
-                captured_terminal_envs.append(dict(request.arguments.get("env", {})))
-                if "--token-file" in req_args:
-                    idx = req_args.index("--token-file")
-                    if idx + 1 < len(req_args):
-                        captured_token_files.append(req_args[idx + 1])
-            return super()._process_request(request)
-
-    with Session() as session:
+    with debug.Session() as session:
         backchannel = session.open_backchannel()
         with run(session, target(code_to_debug)):
             pass
         info = backchannel.receive()
 
-    assert "--adapter-access-token" not in info["cmdline"]
+    # The debuggee received the token, but it is neither on its command line (where
+    # other users could read it) nor left in the environment for its subprocesses.
     assert isinstance(info["cli_token"], str) and len(info["cli_token"]) == 64
+    assert "--adapter-access-token" not in info["cmdline"]
     assert all(info["cli_token"] not in arg for arg in info["cmdline"])
-    assert not info["has_adapter_token_env"]
-    assert not info["has_launcher_token_env"]
-    expected_token_files = 0 if run.console == "internalConsole" else 1
-    assert len(captured_token_files) == expected_token_files
-    for token_file in captured_token_files:
-        assert not os.path.exists(token_file)
-    for term_env in captured_terminal_envs:
-        assert "DEBUGPY_LAUNCHER_ACCESS_TOKEN" not in term_env
+    assert not info["has_token_env"]

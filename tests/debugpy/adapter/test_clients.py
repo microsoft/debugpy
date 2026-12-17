@@ -6,9 +6,8 @@
 
 import pytest
 
-from debugpy import adapter
 from debugpy.common import json, messaging
-from debugpy.adapter import clients, servers
+from debugpy.adapter import clients
 
 
 class _MemoryStream(object):
@@ -181,47 +180,3 @@ def test_evaluate_request_that_cannot_be_propagated_is_rejected():
         "command": "evaluate",
         "message": '"evaluate" could not be propagated to the debug server',
     }
-
-
-@pytest.mark.parametrize("explicit", [True, False])
-def test_attach_listen_preserves_explicit_access_token(monkeypatch, explicit):
-    stream = _MemoryStream()
-    channel = messaging.JsonMessageChannel(stream, None)
-
-    client = clients.Client.__new__(clients.Client)
-    client.session = _FakeSession()
-    client.channel = channel
-    client.start_request = None
-    client.has_started = False
-    client._forward_terminate_request = False
-    client._initialize_request = messaging.Request(
-        channel, 1, "initialize", messaging.MessageDict(None, {})
-    )
-
-    monkeypatch.setattr(adapter, "access_token", "configured-token")
-    monkeypatch.setattr(adapter, "access_token_explicit", explicit)
-    monkeypatch.setattr(servers, "is_serving", lambda: False)
-    monkeypatch.setattr(servers, "serve", lambda host, port: (host, port))
-    monkeypatch.setattr(servers, "wait_for_connection", lambda *_a, **_kw: None)
-
-    request = messaging.Request(
-        channel,
-        2,
-        "attach",
-        messaging.MessageDict(
-            None,
-            {
-                "listen": messaging.MessageDict(
-                    None, {"host": "127.0.0.1", "port": 5678}
-                )
-            },
-        ),
-    )
-
-    with pytest.raises(messaging.MessageHandlingError):
-        clients.Client.attach_request(client, request)
-
-    if explicit:
-        assert adapter.access_token == "configured-token"
-    else:
-        assert adapter.access_token is None

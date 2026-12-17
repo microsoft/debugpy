@@ -41,7 +41,6 @@ def describe():
 _REDACTED_ENV_KEYS = frozenset(
     {
         "DEBUGPY_ADAPTER_ACCESS_TOKEN",
-        "DEBUGPY_LAUNCHER_ACCESS_TOKEN",
         "DEBUGPY_SERVER_ACCESS_TOKEN",
     }
 )

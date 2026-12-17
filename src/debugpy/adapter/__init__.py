@@ -12,6 +12,3 @@ __all__ = []
 
 access_token = None
 """Access token used to authenticate with this adapter."""
-
-access_token_explicit = False
-"""Whether access_token was explicitly configured via CLI arguments."""

@@ -98,7 +98,11 @@ def _get_ppid_map_windows() -> dict[int, int]:
 def _get_ppid_map_ps() -> dict[int, int]:
     try:
         output = subprocess.check_output(
-            ["ps", "-axo", "pid=,ppid="], text=True, timeout=5
+            ["ps", "-axo", "pid=,ppid="],
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
         )
     except Exception:
         return {}
@@ -115,49 +119,46 @@ def _get_ppid_map_ps() -> dict[int, int]:
 
 
 def is_descendant_pid(pid: int, ancestor_pids: set[int]) -> bool:
-    """Returns True if pid is in ancestor_pids or is an OS process-tree descendant."""
+    """Returns True if pid is in ancestor_pids or is an OS process-tree descendant
+    of one of them, and False if that can't be determined.
+    """
     roots = {p for p in ancestor_pids if isinstance(p, int) and p > 0}
     if not isinstance(pid, int) or pid <= 0 or not roots:
         return False
     if pid in roots:
         return True
 
-    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
-        current: Union[int, None] = pid
+    try:
+        if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+            get_parent_pid = _get_parent_pid_linux
+        else:
+            ppid_map = (
+                _get_ppid_map_windows()
+                if sys.platform == "win32"
+                else _get_ppid_map_ps()
+            )
+            get_parent_pid = ppid_map.get
+
+        current = pid
         visited: set[int] = set()
         for _ in range(_MAX_ANCESTOR_DEPTH):
-            if current is None or current <= 1 or current in visited:
+            if current <= 1 or current in visited:
                 return False
             visited.add(current)
-            ppid = _get_parent_pid_linux(current)
+            ppid = get_parent_pid(current)
             if ppid is None or ppid <= 0:
                 return False
             if ppid in roots:
                 return True
             current = ppid
-        return False
-
-    ppid_map = (
-        _get_ppid_map_windows() if sys.platform == "win32" else _get_ppid_map_ps()
-    )
-    current = pid
-    visited = set()
-    for _ in range(_MAX_ANCESTOR_DEPTH):
-        if current <= 0 or current in visited:
-            return False
-        visited.add(current)
-        ppid = ppid_map.get(current)
-        if ppid is None or ppid <= 0:
-            return False
-        if ppid in roots:
-            return True
-        current = ppid
+    except Exception:
+        log.swallow_exception(
+            "Failed to determine whether PID={0} is a descendant of {1}:",
+            pid,
+            sorted(roots),
+            level="warning",
+        )
     return False
-
-
-def has_launcher() -> bool:
-    with _lock:
-        return any(bool(session.launcher) for session in _sessions)
 
 
 def launch_root_pids() -> set[int]:
@@ -401,57 +402,48 @@ class Session(util.Observable):
                 and not (self.server and self.server.connection.process_replaced)
             ):
                 servers.stop_serving()
-                if terminate_debuggee:
-                    log.info(
-                        '"launch" session ended - killing remaining debuggee processes.'
-                    )
+                log.info(
+                    '"launch" session ended - killing remaining debuggee processes.'
+                )
 
-                    pids_killed = set()
-                    root_pids: set[int] = set()
-                    if (
-                        self.launcher
-                        and isinstance(self.launcher.pid, int)
-                        and self.launcher.pid > 0
-                    ):
-                        # Already killed above.
-                        pids_killed.add(self.launcher.pid)
-                        root_pids.add(self.launcher.pid)
+                pids_killed = set()
+                root_pids: set[int] = set()
+                if self.launcher and self.launcher.pid is not None:
+                    # Already killed above.
+                    pids_killed.add(self.launcher.pid)
+                    root_pids.add(self.launcher.pid)
 
-                    while True:
-                        conns = [
-                            conn
-                            for conn in servers.connections()
-                            if conn.pid not in pids_killed
-                        ]
-                        if not len(conns):
-                            break
-                        for conn in conns:
-                            pids_killed.add(conn.pid)
-                            if conn.pid is None or conn.pid <= 0:
-                                log.warning(
-                                    "Refusing to kill {0} with invalid PID.", conn
-                                )
-                                continue
-                            if (
-                                not conn.is_verified_launch_descendant
-                                and not is_descendant_pid(conn.pid, root_pids)
-                            ):
-                                log.warning(
-                                    "Refusing to kill {0}: PID is not a verified "
-                                    "descendant of {1}.",
-                                    conn,
-                                    self,
-                                )
-                                try:
-                                    conn.channel.close()
-                                except Exception:
-                                    log.swallow_exception()
-                                continue
-                            log.info("Killing {0}", conn)
+                while True:
+                    conns = [
+                        conn
+                        for conn in servers.connections()
+                        if conn.pid not in pids_killed
+                    ]
+                    if not len(conns):
+                        break
+                    for conn in conns:
+                        pids_killed.add(conn.pid)
+                        # The PID is self-reported by the debug server, so only signal
+                        # processes that are verifiably part of the debuggee's tree.
+                        if not (
+                            conn.is_verified_launch_descendant
+                            or is_descendant_pid(conn.pid, root_pids)
+                        ):
+                            log.warning(
+                                "Not killing {0}: it is not a known descendant of "
+                                "the debuggee.",
+                                conn,
+                            )
                             try:
-                                os.kill(conn.pid, signal.SIGTERM)
+                                conn.channel.close()
                             except Exception:
-                                log.swallow_exception("Failed to kill {0}", conn)
+                                log.swallow_exception()
+                            continue
+                        log.info("Killing {0}", conn)
+                        try:
+                            os.kill(conn.pid, signal.SIGTERM)
+                        except Exception:
+                            log.swallow_exception("Failed to kill {0}", conn)
 
 
 def get(pid):

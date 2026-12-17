@@ -23,6 +23,13 @@ import io
 access_token = None
 """Access token used to authenticate with the servers."""
 
+missing_client_access_token = False
+"""Whether a debug server has tried to connect without presenting an access token.
+
+Used to make "launch" timeouts more actionable when a custom "python" wrapper drops
+the environment variable that carries the token to the debuggee.
+"""
+
 listener: Union[socket.socket, None] = None
 """Listener socket that accepts server connections."""
 
@@ -186,9 +193,6 @@ class Connection(object):
         except Exception:
             log.swallow_exception("Failed to unblock orphaned subprocess:")
             self.channel.close()
-        else:
-            if sessions.has_launcher():
-                self.channel.close()
 
     def __str__(self):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
@@ -204,6 +208,8 @@ class Connection(object):
             self.is_verified_launch_descendant = True
 
     def authenticate(self):
+        global missing_client_access_token
+
         if access_token is None and adapter.access_token is None:
             return
         auth = self.channel.request(
@@ -219,6 +225,13 @@ class Connection(object):
             raise RuntimeError("Invalid authorization response from debug server.")
         client_access_token = auth.get("clientAccessToken")
         if adapter.access_token is not None:
+            if client_access_token is None:
+                missing_client_access_token = True
+                self.channel.close()
+                raise RuntimeError(
+                    'Debug server did not provide "clientAccessToken"; '
+                    "server not authorized."
+                )
             if not isinstance(client_access_token, str) or not hmac.compare_digest(
                 client_access_token.encode("utf-8"),
                 adapter.access_token.encode("utf-8"),

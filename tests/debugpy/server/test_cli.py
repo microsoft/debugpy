@@ -507,9 +507,30 @@ def test_adapter_access_token_cli_overrides_environment(pyfile):
     assert data == {"token": "cli-token", "env_present": False}
 
 
-def test_adapter_access_token_from_environment_requires_connect(cli):
-    with pytest.raises(ValueError, match="--adapter-access-token requires --connect"):
-        with mock.patch.dict(
-            os.environ, {"DEBUGPY_ADAPTER_ACCESS_TOKEN": "secret-env-token"}
-        ):
-            cli(["--listen", "8888", "spam.py"])
+def test_adapter_access_token_from_environment_ignored_without_connect(pyfile):
+    # The token is only meaningful for --connect; a stray environment variable must
+    # neither break --listen nor be inherited by the debuggee's own subprocesses.
+    @pyfile
+    def runner():
+        import json
+        import os
+        from debugpy.server import cli
+
+        cli.parse_args()
+        print(
+            json.dumps(
+                {
+                    "token": cli.options.adapter_access_token,
+                    "env_present": "DEBUGPY_ADAPTER_ACCESS_TOKEN" in os.environ,
+                }
+            )
+        )
+
+    env = os.environ.copy()
+    env["DEBUGPY_ADAPTER_ACCESS_TOKEN"] = "secret-env-token"
+    output = subprocess.check_output(
+        [sys.executable, runner.strpath, "--listen", "8888", "spam.py"],
+        env=env,
+        text=True,
+    )
+    assert json.loads(output) == {"token": None, "env_present": False}

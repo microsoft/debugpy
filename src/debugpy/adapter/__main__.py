@@ -52,18 +52,16 @@ def main():
     log.to_file(prefix="debugpy.adapter")
     log.describe_environment("debugpy.adapter startup environment:")
 
+    # The debug server access token is passed via the environment rather than the
+    # command line, so that it isn't visible to other users of the machine.
     env_server_access_token = os.environ.pop("DEBUGPY_SERVER_ACCESS_TOKEN", None)
     servers.access_token = (
         args.server_access_token
         if args.server_access_token is not None
         else (env_server_access_token or None)
     )
-    if args.access_token is not None:
-        adapter.access_token = args.access_token
-        adapter.access_token_explicit = True
-    elif args.for_server is None:
+    if args.for_server is None:
         adapter.access_token = codecs.encode(os.urandom(32), "hex").decode("ascii")
-        adapter.access_token_explicit = False
 
     endpoints: dict[str, Any] = {}
     try:
@@ -195,11 +193,6 @@ def _parse_argv(argv):
     )
 
     args = parser.parse_args(argv[1:])
-
-    if args.access_token == "":
-        parser.error("--access-token must not be empty")
-    if args.server_access_token == "":
-        parser.error("--server-access-token must not be empty")
 
     if args.port is None:
         if args.log_stderr:

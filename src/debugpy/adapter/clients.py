@@ -487,8 +487,7 @@ class Client(components.Component):
                 )
             host = listen("host", localhost)
             port = listen("port", int)
-            if not adapter.access_token_explicit:
-                adapter.access_token = None
+            adapter.access_token = None
             self.restart_requested = request("restart", False)
             host, port = servers.serve(host, port)
         else:

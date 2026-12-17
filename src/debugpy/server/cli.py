@@ -234,8 +234,15 @@ def parse_args():
     parse_args_from_command_line(seen)
     parse_args_from_environment(seen)
 
+    # The adapter passes its access token via the environment rather than the command
+    # line, so that it isn't visible to other users of the machine. Remove it from the
+    # environment so that it isn't inherited by processes spawned by the debuggee.
     env_adapter_access_token = os.environ.pop("DEBUGPY_ADAPTER_ACCESS_TOKEN", None)
-    if options.adapter_access_token is None and env_adapter_access_token:
+    if (
+        options.adapter_access_token is None
+        and env_adapter_access_token
+        and options.mode == "connect"
+    ):
         options.adapter_access_token = env_adapter_access_token
 
     # if the target is not set, or is empty, this is an error
@@ -457,6 +464,9 @@ def attach_to_pid():
         "log_to": options.log_to,
         "adapter_access_token": options.adapter_access_token,
     }
+    redacted_setup = dict(setup)
+    if redacted_setup["adapter_access_token"] is not None:
+        redacted_setup["adapter_access_token"] = "<redacted>"
     setup = encode(json.dumps(setup))
 
     # __import__ rather than an import statement, which PEP 810 lazy imports could
@@ -515,7 +525,12 @@ attach_pid_injected.attach(setup);
                 e=e,
             )
 
-    log.info("Injecting debugpy attach script into PID={0}.", pid)
+    log.info(
+        "Code to be injected: \n{0}",
+        python_code.replace(str(setup), str(encode(json.dumps(redacted_setup)))).replace(
+            ";", ";\n"
+        ),
+    )
 
     # pydevd restriction on characters in injected code.
     assert not (
