@@ -45,3 +45,13 @@ question remains unanswered.
   relevant captured log or traceback only if the short failure is insufficient.
 - For Git inspection, prefer targeted status, branch, or diff summaries over
   dumping all branches or full diffs when only a specific fact is needed.
+
+### Ruff formatting
+
+- Do not blindly run `ruff format` on a whole changed file: existing formatting
+  drift can produce unrelated edits that then have to be reviewed and undone.
+- Preview with `ruff format --diff <file>`. For a pre-existing unformatted file,
+  use `ruff format --range=START-END <file>` on the changed lines (one file at
+  a time), or format manually. Whole-file formatting is appropriate when the
+  baseline is already clean or a whole-file change is explicitly requested.
+- Keep `ruff check` separate: it is linting, not a formatting check.
