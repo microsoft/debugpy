@@ -40,9 +40,11 @@ local observations or unverified hypotheses as such.
 - On CPython 3.10–3.11, `threading.settrace()` only affects future threads.
   Setting `frame.f_trace` on an existing worker is insufficient: its interpreter
   dispatch must also be armed. The legacy helper installs the standard trace
-  trampoline on existing non-hidden worker states under the GIL; the main thread
-  retains its pending-call path. Python 3.12+ uses `settrace_all_threads` when
-  settrace is forced, and `sys.monitoring` remains unchanged.
+  trampoline on existing non-hidden worker states. Take the frame snapshot
+  inside the same scheduling guard as the thread-state walk: a worker can change
+  its top frame before the guard takes effect. The main thread retains its
+  pending-call path. Python 3.12+ uses `settrace_all_threads` when settrace is
+  forced, and `sys.monitoring` remains unchanged.
 - Observed on Windows 11 x64: before the fix, workers started before
   `debugpy.listen()` ran their breakpoint lines without stopping on 3.10 and
   3.11; workers started after listen stopped normally. The DAP regression checks

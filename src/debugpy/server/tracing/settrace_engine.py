@@ -214,19 +214,20 @@ class _LegacyThreadTrace:
         # The main thread has its own pending-call path, including when it is
         # blocked in native code; hidden debugger threads must remain untraced.
         main = threading.main_thread().ident
-        eligible = {
-            id(frame)
-            for ident, frame in sys._current_frames().items()
-            if ident != main and not _is_hidden_thread(ident)
-        }
-        if not eligible:
-            return
 
-        # Keep the linked thread-state list stable while traversing it. The GIL
-        # is held throughout; prevent automatic switching between ctypes calls.
+        # Take the snapshot under the same scheduling guard as the thread-state
+        # walk. Otherwise a worker can change frames before the walk even starts.
         interval = sys.getswitchinterval()
         try:
             sys.setswitchinterval(max(interval, 60.0))
+            eligible = {
+                id(frame)
+                for ident, frame in sys._current_frames().items()
+                if ident != main and not _is_hidden_thread(ident)
+            }
+            if not eligible:
+                return
+
             state = self._head(self._interpreter())
             while state:
                 following = self._next(state)

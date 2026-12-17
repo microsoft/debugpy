@@ -30,6 +30,8 @@ def test_breakpoints_in_threads_started_before_listen(pyfile, tracing_backend):
         queues = [queue.Queue() for _ in range(10)]
         ready = [threading.Event() for _ in queues]
         threads = []
+        change_frame = object()
+        frame_changed = queue.Queue()
 
         def worker(index):
             ready[index].set()
@@ -37,6 +39,9 @@ def test_breakpoints_in_threads_started_before_listen(pyfile, tracing_backend):
                 value = queues[index].get()
                 if value is None:
                     return
+                if value is change_frame:
+                    frame_changed.put(None)
+                    continue
                 observed = value  # @bp
                 backchannel.send(["ran", index, observed])
 
@@ -50,13 +55,39 @@ def test_breakpoints_in_threads_started_before_listen(pyfile, tracing_backend):
 
         for index in range(5):
             start(index)
-        debugpy.listen((sys.argv[1], int(sys.argv[2])))
-        for index in range(5, 10):
-            start(index)
-        backchannel.send("ready")
-        for _ in queues:
-            index = backchannel.receive()
-            queues[index].put(index)
+        legacy_cpython = sys.implementation.name == "cpython" and not hasattr(
+            threading, "settrace_all_threads"
+        )
+        original_setswitchinterval = sys.setswitchinterval
+        original_interval = sys.getswitchinterval()
+        frame_changes = []
+
+        def setswitchinterval(interval):
+            if interval > original_interval:
+                # Force a real worker frame change before the scheduling guard
+                # takes effect, rather than relying on a particular timeslice.
+                ident = threads[0].ident
+                assert ident is not None
+                previous = sys._current_frames()[ident]
+                queues[0].put(change_frame)
+                frame_changed.get(timeout=10)
+                assert sys._current_frames()[ident] is not previous
+                frame_changes.append(True)
+            original_setswitchinterval(interval)
+
+        if legacy_cpython:
+            sys.setswitchinterval = setswitchinterval
+        try:
+            debugpy.listen((sys.argv[1], int(sys.argv[2])))
+            for index in range(5, 10):
+                start(index)
+            backchannel.send("ready")
+            for _ in queues:
+                index = backchannel.receive()
+                queues[index].put(index)
+        finally:
+            sys.setswitchinterval = original_setswitchinterval
+        assert not legacy_cpython or frame_changes
         assert backchannel.receive() == "finish"
         for work_queue in queues:
             work_queue.put(None)
