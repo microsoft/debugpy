@@ -122,11 +122,11 @@ def test_step_in_targets(pyfile, run, target):
         session.request_continue()
 
 
-def test_step_in_with_target(pyfile, run, target):
-    """Test stepIn with a specific targetId."""
-    
+def test_step_in_with_target(pyfile, run, target, tracing_backend):
     @pyfile
     def code_to_debug():
+        import sys
+
         import debuggee
 
         debuggee.setup()
@@ -134,42 +134,54 @@ def test_step_in_with_target(pyfile, run, target):
         def foo():
             return 1  # @in_foo
 
-        def bar():
-            return 2  # @in_bar
+        def bar(warmup=False):
+            if warmup and getattr(sys, "_is_gil_enabled", lambda: True)():  # @in_bar
+                assert sys._getframe().f_trace is None
+            return 2
 
-        _x = foo() + bar()  # @call_line
+        assert bar(warmup=True) == 2
+        monitoring = getattr(sys, "monitoring", None)
+        if (
+            monitoring is not None
+            and monitoring.get_tool(monitoring.DEBUGGER_ID) == "debugpy"
+        ):
+            assert (
+                monitoring.get_local_events(monitoring.DEBUGGER_ID, bar.__code__) == 0
+            )
+        result = foo() + bar()  # @call_line
+        assert result == 3  # @after_call
 
     with debug.Session() as session:
+        session.config["showReturnValue"] = True
         with run(session, target(code_to_debug)):
             session.set_breakpoints(code_to_debug, ["call_line"])
 
         stop = session.wait_for_stop(
             expected_frames=[some.dap.frame(code_to_debug, "call_line")]
         )
-        
-        # Get the frame ID from the stop
-        stack = session.request(
-            "stackTrace", {"threadId": stop.thread_id}
-        )
-        frame_id = stack["stackFrames"][0]["id"]
-        
-        # Request stepInTargets 
-        response = session.request("stepInTargets", {"frameId": frame_id})
-        targets = response["targets"]
-        
-        target_to_use = next(target for target in targets if target["label"] == "bar()")
-        
-        # Step in with the specific target
+        response = session.request("stepInTargets", {"frameId": stop.frame_id})
+        bar_target = next(t for t in response["targets"] if t["label"] == "bar()")
         session.request(
             "stepIn",
-            {"threadId": stop.thread_id, "targetId": target_to_use["id"]}
+            {"threadId": stop.thread_id, "targetId": bar_target["id"]},
         )
-        
         stop = session.wait_for_stop(
             "step",
             expected_frames=[some.dap.frame(code_to_debug, "in_bar", name="bar")],
         )
-        
+
+        session.request("stepOut", {"threadId": stop.thread_id})
+        stop = session.wait_for_stop(
+            "step", expected_frames=[some.dap.frame(code_to_debug, "after_call")]
+        )
+        scopes = session.request("scopes", {"frameId": stop.frame_id})["scopes"]
+        variables = session.request(
+            "variables", {"variablesReference": scopes[0]["variablesReference"]}
+        )["variables"]
+        assert any(
+            variable["name"] == "(return) bar" and variable["value"] == "2"
+            for variable in variables
+        )
         session.request_continue()
 
 
