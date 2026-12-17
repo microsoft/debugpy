@@ -5,6 +5,7 @@
 from collections import defaultdict
 import sys
 import sysconfig
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,108 @@ import pytest
 from tests import debug, timeline
 from tests.debug import runners, targets
 from tests.patterns import some
+
+
+def test_breakpoints_in_threads_started_before_listen(pyfile, tracing_backend):
+    @pyfile
+    def code_to_debug():
+        import queue
+        import sys
+        import threading
+
+        import debuggee
+        import debugpy
+        from debuggee import backchannel
+
+        debuggee.setup()
+        queues = [queue.Queue() for _ in range(10)]
+        ready = [threading.Event() for _ in queues]
+        threads = []
+
+        def worker(index):
+            ready[index].set()
+            while True:
+                value = queues[index].get()
+                if value is None:
+                    return
+                observed = value  # @bp
+                backchannel.send(["ran", index, observed])
+
+        def start(index):
+            thread = threading.Thread(
+                target=worker, args=(index,), name=f"worker-{index}"
+            )
+            threads.append(thread)
+            thread.start()
+            assert ready[index].wait(20)
+
+        for index in range(5):
+            start(index)
+        debugpy.listen((sys.argv[1], int(sys.argv[2])))
+        for index in range(5, 10):
+            start(index)
+        backchannel.send("ready")
+        for _ in queues:
+            index = backchannel.receive()
+            queues[index].put(index)
+        assert backchannel.receive() == "finish"
+        for work_queue in queues:
+            work_queue.put(None)
+        for thread in threads:
+            thread.join()
+
+    with debug.Session() as session:
+        session.exit_code_unavailable = "API attach does not own the entry point."
+        session.config.update(
+            {"connect": {"host": "127.0.0.1", "port": 0}, "subProcess": False}
+        )
+        session.spawn_debuggee.env["DEBUGPY_USE_SETTRACE"] = (
+            "1" if tracing_backend == "settrace" else "0"
+        )
+        backchannel = session.open_backchannel()
+        session.spawn_debuggee([code_to_debug, "127.0.0.1", 0])
+        host, port = session.wait_for_adapter_socket()
+        session.config["connect"] = {"host": host, "port": port}
+        assert backchannel.receive() == "ready"
+        session.expect_server_socket()
+        session.connect_to_adapter((host, port))
+        with session.request_attach():
+            (bp,) = session.set_breakpoints(code_to_debug, ["bp"])
+            assert bp["verified"]
+
+        for index in range(10):
+            marker = f"worker-ran-{index}"
+            messages = []
+
+            def receive_marker():
+                messages.append(backchannel.receive())
+                session.timeline.mark(marker, block=False)
+
+            reader = threading.Thread(target=receive_marker, daemon=True)
+            reader.start()
+            backchannel.send(index)
+            first = session.timeline.wait_for_next(
+                timeline.Event("stopped") | timeline.Mark(marker),
+                freeze=False,
+                observe=False,
+            )
+            assert first != timeline.Mark(marker), (
+                f"worker-{index} ran without stopping: {messages}"
+            )
+            stop = session.wait_for_stop(
+                "breakpoint", expected_frames=[some.dap.frame(code_to_debug, "bp")]
+            )
+            assert stop.body["hitBreakpointIds"] == [bp["id"]]
+            assert session.request(
+                "evaluate", {"expression": "index", "frameId": stop.frame_id}
+            )["result"] == str(index)
+            session.request_continue()
+            reader.join(timeout=10)
+            assert not reader.is_alive()
+            assert messages == [["ran", index, index]]
+
+        backchannel.send("finish")
+        session.wait_for_exit()
 
 
 @pytest.mark.parametrize("backend", ["monitoring", "settrace"])

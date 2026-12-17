@@ -35,6 +35,22 @@ local observations or unverified hypotheses as such.
   [registry regressions](tests/tests/test_thread_registry.py), and
   [pause/bootstrap regressions](tests/tests/test_tracer_pause.py).
 
+## Legacy CPython must arm already-running worker thread states (2026-12-17)
+
+- On CPython 3.10–3.11, `threading.settrace()` only affects future threads.
+  Setting `frame.f_trace` on an existing worker is insufficient: its interpreter
+  dispatch must also be armed. The legacy helper installs the standard trace
+  trampoline on existing non-hidden worker states under the GIL; the main thread
+  retains its pending-call path. Python 3.12+ uses `settrace_all_threads` when
+  settrace is forced, and `sys.monitoring` remains unchanged.
+- Observed on Windows 11 x64: before the fix, workers started before
+  `debugpy.listen()` ran their breakpoint lines without stopping on 3.10 and
+  3.11; workers started after listen stopped normally. The DAP regression checks
+  both groups, and the unit test also verifies hidden workers stay untraced.
+- Evidence: [legacy thread tracing](src/debugpy/server/tracing/settrace_engine.py),
+  [helper regression](tests/tests/test_settrace_engine.py), and
+  [attach regression](tests/debugpy/test_attach_startup.py).
+
 ## Attach readiness includes startup publication and tracing the waiting caller (2026-11-10)
 
 - A connected socket or `initialize` response is not a configured session.

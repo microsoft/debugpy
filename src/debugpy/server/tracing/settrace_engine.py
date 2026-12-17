@@ -182,9 +182,82 @@ class _MainThreadTrace:
         return 0
 
 
+class _LegacyThreadTrace:
+    """Install the standard trace trampoline on already-running CPython threads."""
+
+    def __init__(self):
+        import ctypes
+
+        api = ctypes.pythonapi
+        self._get = api.PyThreadState_Get
+        self._swap = api.PyThreadState_Swap
+        self._interpreter = api.PyInterpreterState_Get
+        self._head = api.PyInterpreterState_ThreadHead
+        self._next = api.PyThreadState_Next
+        self._frame = api.PyThreadState_GetFrame
+        self._decref = api.Py_DecRef
+        for function in (
+            self._get,
+            self._swap,
+            self._interpreter,
+            self._head,
+            self._next,
+            self._frame,
+        ):
+            function.restype = ctypes.c_void_p
+        for function in (self._swap, self._head, self._next, self._frame, self._decref):
+            function.argtypes = [ctypes.c_void_p]
+        self._decref.restype = None
+
+    def set_trace(self, callback):
+        current = self._get()
+        # The main thread has its own pending-call path, including when it is
+        # blocked in native code; hidden debugger threads must remain untraced.
+        main = threading.main_thread().ident
+        eligible = {
+            id(frame)
+            for ident, frame in sys._current_frames().items()
+            if ident != main and not _is_hidden_thread(ident)
+        }
+        if not eligible:
+            return
+
+        # Keep the linked thread-state list stable while traversing it. The GIL
+        # is held throughout; prevent automatic switching between ctypes calls.
+        interval = sys.getswitchinterval()
+        try:
+            sys.setswitchinterval(max(interval, 60.0))
+            state = self._head(self._interpreter())
+            while state:
+                following = self._next(state)
+                if state != current:
+                    frame = self._frame(state)
+                    if frame:
+                        try:
+                            if frame in eligible:
+                                previous = self._swap(state)
+                                try:
+                                    # frame.f_trace alone does not enable interpreter
+                                    # dispatch on a thread that was already running.
+                                    sys.settrace(callback)
+                                finally:
+                                    self._swap(previous)
+                        finally:
+                            self._decref(frame)
+                state = following
+        finally:
+            sys.setswitchinterval(interval)
+
+
 # The callback must outlive every queued request, including a cancelled install.
 _legacy_main_thread_trace = (
     _MainThreadTrace()
+    if sys.implementation.name == "cpython"
+    and not hasattr(threading, "settrace_all_threads")
+    else None
+)
+_legacy_thread_trace = (
+    _LegacyThreadTrace()
     if sys.implementation.name == "cpython"
     and not hasattr(threading, "settrace_all_threads")
     else None
@@ -266,6 +339,8 @@ class SettraceEngine(TracingEngine):
                 threading.settrace(self._trace_callback)
                 if _legacy_main_thread_trace is not None:
                     _legacy_main_thread_trace.set_trace(self._trace_callback)
+                if _legacy_thread_trace is not None:
+                    _legacy_thread_trace.set_trace(self._trace_callback)
 
             if not current_hidden:
                 frame = sys._getframe().f_back
@@ -292,6 +367,8 @@ class SettraceEngine(TracingEngine):
             threading.settrace(None)
             if _legacy_main_thread_trace is not None:
                 _legacy_main_thread_trace.set_trace(None)
+            if _legacy_thread_trace is not None:
+                _legacy_thread_trace.set_trace(None)
 
     @override
     def disable_inherited_tracing(self) -> None:
