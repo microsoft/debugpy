@@ -8,9 +8,11 @@ import psutil
 import pytest
 import sys
 import threading
+import time
 
 import debugpy
 import tests
+from debugpy.common import messaging
 from tests import debug, log, timeline, watchdog
 from tests.debug import runners, targets
 from tests.patterns import some
@@ -1353,6 +1355,169 @@ def test_subprocess_replace(pyfile, target, run):
             child_pid = backchannel.receive()
             assert child_pid == child_config["subProcessId"]
             assert str(child_pid) in child_config["name"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.exec() is specific to POSIX")
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "early-ack",
+        "claimed-reject",
+        "late-rejection",
+        "reject",
+        "reject-launch",
+        "reject-stalled",
+        "disconnect",
+    ],
+)
+def test_exec_replacement_handoff(pyfile, tmp_path, policy):
+    @pyfile
+    def original():
+        import debuggee
+        import os
+        import sys
+
+        debuggee.setup()
+        os.execl(sys.executable, sys.executable, "-Xfrozen_modules=off", *sys.argv[1:])
+
+    @pyfile
+    def replacement():
+        import os
+        import sys
+        from pathlib import Path
+
+        Path(sys.argv[1]).write_text(str(os.getpid()))  # @replacement
+
+    terminated = threading.Event()
+
+    class DeferredStartSession(debug.Session):
+        def _process_request(self, request):
+            if request.command == "startDebugging":
+                self.timeline.record_request(request, block=False)
+                return messaging.NO_RESPONSE
+            return super()._process_request(request)
+
+        def _process_event(self, event):
+            super()._process_event(event)
+            if event.event == "terminated":
+                terminated.set()
+
+    marker = tmp_path / "replacement-ran"
+    with DeferredStartSession() as old:
+        old.capabilities["supportsStartDebuggingRequest"] = True
+        old.config["subProcess"] = True
+        launch = policy == "reject-launch"
+        if launch:
+            old.spawn_adapter.env["DEBUGPY_LAUNCHER_DISCONNECT_TIMEOUT"] = "3"
+            run = runners.launch["externalTerminal"]
+        else:
+            old.exit_code_unavailable = "The original is replaced, not exited."
+            run = runners.attach_connect["cli"]
+        target = targets.Program(original, args=[replacement, str(marker)])
+        with run(old, target):
+            pass
+
+        offer = old.timeline.wait_until_realized(timeline.Request("startDebugging"))
+        assert offer.arguments["request"] == "attach"
+        config = dict(offer.arguments["configuration"], request="attach")
+        (process,) = old.all_events("process")
+        assert config["subProcessId"] == process["systemProcessId"]
+        old.proceed()
+        assert not marker.exists()
+
+        if policy in ("early-ack", "claimed-reject", "late-rejection"):
+            if policy == "early-ack":
+                offer.message.respond({})
+            time.sleep(2)
+            with old.timeline.frozen():
+                assert not old.all_events("terminated")
+            with debug.Session(config) as new:
+                with new.start():
+                    new.set_breakpoints(replacement, ["replacement"])
+                    if policy == "claimed-reject":
+                        offer.message.cant_handle(
+                            "Client rejected the offer", silent=True
+                        )
+                        # A request behind the offer reply fences its adapter callback.
+                        old.request("threads", raise_if_failed=False, freeze=False)
+                    with old.timeline.frozen():
+                        assert not old.all_events("terminated")
+                old.wait_for_terminated()
+                if policy == "late-rejection":
+                    offer.message.cant_handle("Client rejected the offer", silent=True)
+                new.wait_for_stop("breakpoint")
+                assert not marker.exists()
+                new.request_continue()
+        elif policy in ("reject", "reject-launch"):
+            offer.message.cant_handle("Client rejected the offer", silent=True)
+            old.wait_for_terminated()
+        elif policy == "reject-stalled":
+            # Keep the replacement connected but unable to answer bootstrap requests.
+            old.debuggee.suspend()
+            try:
+                deadline = time.monotonic() + 5
+                while old.debuggee.status() != psutil.STATUS_STOPPED:
+                    assert time.monotonic() < deadline, "Replacement did not stop"
+                    time.sleep(0.01)
+                offer.message.cant_handle("Client rejected the offer", silent=True)
+                assert terminated.wait(10), (
+                    "Old session waited for the stalled replacement"
+                )
+            finally:
+                old.debuggee.resume()
+            old.wait_for_terminated()
+        else:
+            old.disconnect()
+
+        if launch:
+            assert old.wait_for_exit() == 0
+        else:
+            assert old.debuggee.wait(timeout=5) == 0
+        assert marker.read_text() == str(config["subProcessId"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.exec() is specific to POSIX")
+def test_reattach_after_failed_exec(pyfile, tmp_path):
+    @pyfile
+    def program():
+        import os
+        import sys
+
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+        try:
+            os.execl(sys.argv[1], sys.argv[1])
+        except FileNotFoundError:
+            backchannel.send(os.getpid())
+        backchannel.receive()
+        marker = True  # @reattached
+        assert marker
+
+    with debug.Session() as old:
+        old.config["subProcess"] = True
+        old.spawn_debuggee.env["DEBUGPY_PROCESS_SPAWN_TIMEOUT"] = "8"
+        old.expected_exit_code = None
+        backchannel = old.open_backchannel()
+        target = targets.Program(program, args=[str(tmp_path / "does-not-exist")])
+        with runners.attach_connect["cli"](old, target):
+            pass
+        assert backchannel.receive() == old.debuggee.pid
+        old.disconnect()
+
+        with debug.Session() as new:
+            address = old.config["connect"]
+            new.expect_server_socket()
+            new.connect_to_adapter((address["host"], address["port"]))
+            with new.request_attach():
+                new.set_breakpoints(program, ["reattached"])
+            backchannel.send("continue")
+            new.wait_for_stop(
+                "breakpoint", expected_frames=[some.dap.frame(program, "reattached")]
+            )
+            new.request_continue()
+        assert old.debuggee.wait(timeout=5) == 0
 
 
 @pytest.mark.parametrize("run", runners.all_launch)

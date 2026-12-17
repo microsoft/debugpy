@@ -19,7 +19,7 @@ import os
 import sys
 import threading
 
-from debugpy.common import log
+from debugpy.common import log, messaging
 from debugpy.common._real_threading import _real_rlock, reset_after_fork
 
 _original_funcs = {}
@@ -400,8 +400,18 @@ def _forkserver_serve_one_wrapper(*args, **kwargs):
 
 def _make_exec_wrapper(name, original):
     def wrapper(*args, **kwargs):
-        _notify_process_replaced()
-        return original(*args, **kwargs)
+        channel = _notify_process_replaced()
+        try:
+            return original(*args, **kwargs)
+        finally:
+            # A successful exec never returns here. Balance each notice, including
+            # when an exec convenience function calls another patched exec function.
+            if channel is not None:
+                try:
+                    channel.send_event("debugpyProcessReplaceFailed")
+                except messaging.JsonIOError:
+                    log.swallow_exception("Failed to report unsuccessful exec")
+
     wrapper.__name__ = name
     wrapper.__qualname__ = f"os.{name}"
     return wrapper
@@ -414,13 +424,16 @@ def _notify_process_replaced():
     try:
         adapter = Adapter.instance
         if adapter is not None and adapter.channel is not None:
+            channel = adapter.channel
             log.info("Notifying adapter of process replacement (exec).")
-            adapter.channel.send_event(
+            channel.send_event(
                 "exited",
                 {"exitCode": 0, "debugpyReason": "processReplaced"},
             )
+            return channel
     except Exception:
         log.swallow_exception("Failed to notify adapter of process replacement")
+    return None
 
 
 def _fork_wrapper():

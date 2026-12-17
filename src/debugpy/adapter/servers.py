@@ -9,6 +9,7 @@ import sys
 import textwrap
 import threading
 import time
+from typing import Literal
 
 from debugpy import adapter, common
 from debugpy.common import capabilities, json, log, messaging, pid_attach, sockets
@@ -33,6 +34,8 @@ _connections = []
 
 _connections_changed = threading.Event()
 _pid_attach_requests = {}
+
+_ORPHAN_RECOVERY_TIMEOUT = 5
 
 
 def _validate_pid_attach(candidate):
@@ -80,11 +83,8 @@ class Connection(object):
 
     disconnected = False
     _subprocess_starting = False
-
-    process_replaced: bool
-    """Whether this is a connection to a process that is being replaced in situ
-    by another process, e.g. via exec().
-    """
+    replaces: Connection | None = None
+    _replacement: Connection | None = None
 
     server: Server | None
     """The Server component, if this debug server belongs to Session.
@@ -104,7 +104,9 @@ class Connection(object):
     def __init__(self, sock):
         self.disconnected = False
 
-        self.process_replaced = False
+        self._pending_execs = 0
+        self._replacement_done = threading.Event()
+        self._orphan_recovery: Literal["pending", "complete"] | None = None
 
         self.server = None
         self._was_attached = False
@@ -161,6 +163,11 @@ class Connection(object):
                     raise KeyError(f"{self} is already connected to this adapter")
 
                 is_first_server = not _connections and not self._subprocess_bootstrap
+                for previous in reversed(_connections):
+                    if previous.pid == self.pid and previous.process_replaced:
+                        self.replaces = previous
+                        previous._replacement = self
+                        break
                 self._subprocess_starting = self._subprocess_bootstrap
                 _connections.append(self)
                 if self.pid_attach is None:
@@ -203,29 +210,44 @@ class Connection(object):
 
         if self._notify_parent(is_first_server, accepting=True) or is_first_server:
             return
+        self.cancel_unclaimed_replacement()
         if self._unblock_orphaned_subprocess():
             # A parent may have attached while the child was not yet available.
             self._notify_parent(False)
+
+    @property
+    def process_replaced(self) -> bool:
+        """Whether this connection has an exec attempt that has not failed."""
+        return self._pending_execs > 0
 
     @property
     def can_attach(self):
         return (
             self.receipt_complete
             and not self.disconnected
+            and not self.process_replaced
             and not self._subprocess_starting
+            and self._orphan_recovery != "pending"
         )
 
     def allow_attach(self):
-        # Only the accept worker changes this flag. Publishing under the parent's
-        # session lock must not also acquire the server registry lock.
+        # Publishing the offer under the parent's session lock must not also
+        # acquire the server registry lock.
         if self._subprocess_starting:
             self._subprocess_starting = False
             _connections_changed.set()
 
     def _notify_parent(self, is_first_server, *, accepting=False):
-        parent_session = _find_parent_session(self.ppid, is_first_server)
-        if parent_session is None:
-            parent_session = sessions.get(self.pid)
+        previous = self.replaces
+        if previous is None:
+            parent_session = _find_parent_session(self.ppid, is_first_server)
+            if parent_session is None:
+                parent_session = sessions.get(self.pid)
+        else:
+            previous_server = previous.server
+            parent_session = (
+                None if previous_server is None else previous_server.session
+            )
         if parent_session is None:
             if accepting:
                 log.info("No active debug session for parent process of {0}.", self)
@@ -241,6 +263,14 @@ class Connection(object):
                     log.error("{0} is not expecting replacement.", parent_session)
                     self.channel.close()
                     return True
+                # The session can outlive its registry entry. Without that exact
+                # predecessor, no handoff worker owns recovery for this connection.
+                if (
+                    previous is not parent_server.connection
+                    or previous not in _connections
+                ):
+                    log.info("No registered predecessor for same-PID offer: {0}.", self)
+                    return False
 
         try:
             notified = parent_session.require_client().notify_of_subprocess(
@@ -254,22 +284,53 @@ class Connection(object):
 
     def _unblock_orphaned_subprocess(self):
         with _lock:
-            if self.server is not None or self.disconnected:
+            if (
+                self.server is not None
+                or self.disconnected
+                or self._orphan_recovery is not None
+                or (self.replaces is not None and self._was_attached)
+            ):
                 return False
-            self._subprocess_starting = True
+            # An accept worker can clear _subprocess_starting while reporting the
+            # offer. Keep the reservation independent of that publication.
+            self._orphan_recovery = "pending"
 
         log.info("No clients to wait for - unblocking {0}.", self)
+        deadline = time.monotonic() + _ORPHAN_RECOVERY_TIMEOUT
+
+        def request(command: str, arguments: dict[str, object] | None = None) -> None:
+            response_ready = threading.Event()
+            outgoing = self.channel.send_request(command, arguments)
+            outgoing.on_response(lambda _: response_ready.set())
+            if not response_ready.wait(deadline - time.monotonic()):
+                raise TimeoutError(f"Orphan recovery timed out waiting for {command}")
+            outgoing.wait_for_response()
+
         try:
-            self.channel.request("initialize", {"adapterID": "debugpy"})
-            self.channel.request("attach", {"subProcessId": self.pid})
-            self.channel.request("configurationDone")
-            self.channel.request("disconnect")
-        except (messaging.JsonIOError, messaging.MessageHandlingError):
+            request("initialize", {"adapterID": "debugpy"})
+            request("attach", {"subProcessId": self.pid})
+            request("configurationDone")
+            request("disconnect")
+        except (messaging.JsonIOError, messaging.MessageHandlingError, TimeoutError):
             log.swallow_exception("Failed to unblock orphaned subprocess:")
             self.channel.close()
             return False
-        self.allow_attach()
+        with _lock:
+            self._subprocess_starting = False
+            self._orphan_recovery = "complete"
+            _connections_changed.set()
         return True
+
+    def finish_replacement(self):
+        previous = self.replaces
+        if previous is not None:
+            previous._replacement_done.set()
+
+    def cancel_unclaimed_replacement(self):
+        # Once claimed, only configuration or teardown may complete the handoff.
+        with _lock:
+            if not self._was_attached:
+                self.finish_replacement()
 
     def __str__(self):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
@@ -292,20 +353,38 @@ class Connection(object):
     def event(self, event):
         pass
 
+    def exited_event(self, event):
+        if event("debugpyReason", str, optional=True) == "processReplaced":
+            with _lock:
+                if not self.process_replaced:
+                    self._replacement_done = threading.Event()
+                self._pending_execs += 1
+
+    def debugpyProcessReplaceFailed_event(self, event):
+        with _lock:
+            if self.process_replaced:
+                self._pending_execs -= 1
+                if not self.process_replaced:
+                    _connections_changed.set()
+
     def terminated_event(self, event):
         self.channel.close()
 
     def disconnect(self):
         with _lock:
             self.disconnected = True
-            if self.server is not None:
-                # If the disconnect happened while Server was being instantiated,
-                # we need to tell it, so that it can clean up via Session.finalize().
-                # It will also take care of deregistering the connection in that case.
-                self.server.disconnect()
-            elif self in _connections:
+            server = self.server
+            replacement = self._replacement
+            if server is None and self in _connections:
                 _connections.remove(self)
                 _connections_changed.set()
+        self.finish_replacement()
+        # The channel may have picked this handler just before ownership changed.
+        # Server.disconnect can wait, so never call it with the registry locked.
+        if server is not None:
+            server.disconnect()
+        elif replacement is not None:
+            replacement._unblock_orphaned_subprocess()
 
     def attach_to_session(self, session, *, pid_attach=None, request=None):
         """Attaches this server to the specified Session as a Server component.
@@ -330,6 +409,8 @@ class Connection(object):
                 log.info("Attaching {0} to {1}", self, session)
                 self.server = Server(session, self)
                 self._was_attached = True
+                if self.replaces is not None:
+                    session._replacement_attach_done = self.replaces._replacement_done
 
 
 class Server(components.Component):
@@ -455,16 +536,19 @@ class Server(components.Component):
     @message_handler
     def exited_event(self, event: messaging.Event):
         if event("debugpyReason", str, optional=True) == "processReplaced":
-            # The parent process used some API like exec() that replaced it with another
-            # process in situ. The connection will shut down immediately afterwards, but
-            # we need to keep the corresponding session alive long enough to report the
-            # subprocess to it.
-            self.connection.process_replaced = True
+            self.connection.exited_event(event)
+            self.session._replacement_wait_done = self.connection._replacement_done
         else:
             profile = self.session.profile
             assert profile is not None
             if not profile.requires_launcher:
                 self.client.propagate_after_start(event)
+
+    @message_handler
+    def debugpyProcessReplaceFailed_event(self, event):
+        self.connection.debugpyProcessReplaceFailed_event(event)
+        if not self.connection.process_replaced:
+            self.session._replacement_wait_done = None
 
     @message_handler
     def terminated_event(self, event):
@@ -502,30 +586,24 @@ class Server(components.Component):
 
     @override
     def disconnect(self):
-        if self.connection.process_replaced:
-            # Wait for the replacement server to connect to the adapter, and to report
-            # itself to the client for this session if there is one.
+        connection = self.connection
+        connection.finish_replacement()
+        if connection.process_replaced:
+            # Only the replacement's attach or cancellation ends the handoff;
+            # an offer (even one the client acknowledges) is not attachment.
             log.info("{0} is waiting for replacement subprocess.", self)
-            session = self.session
-            if not session.client or not session.client.is_connected:
-                wait_for_connection(
-                    session, lambda conn: conn.pid == self.pid, timeout=30
-                )
-            else:
-                self.wait_for(
-                    lambda: (
-                        not session.client
-                        or not session.client.is_connected
-                        or any(
-                            conn.pid == self.pid
-                            for conn in session.client.known_subprocesses
-                        )
-                    ),
-                    timeout=30,
-                )
+            connection._replacement_done.wait(timeout=30)
         with _lock:
-            _connections.remove(self.connection)
-            _connections_changed.set()
+            connection.disconnected = True
+            replacement = connection._replacement
+            connection.replaces = None
+            if connection in _connections:
+                _connections.remove(connection)
+                _connections_changed.set()
+        # The launcher may wait for this same PID to finish. Release its bootstrap
+        # before finalization waits for the launcher.
+        if replacement is not None:
+            replacement._unblock_orphaned_subprocess()
         super().disconnect()
 
 

@@ -250,6 +250,16 @@ These are enforced in CI by **import-linter** (`[tool.importlinter]` in
   and detaches it before making it available for a later attach. Subprocess startup
   remembers completed configuration across a DAP disconnect; transport loss before
   configuration also releases the bootstrap, without signaling debugger readiness.
+  A same-PID `exec` handoff retains the old DAP session until the specific
+  replacement completes its attach, the handoff is canceled, or the existing
+  wait expires. A missed or rejected offer does not end a handoff already
+  claimed by another session. On cancellation, release an unclaimed
+  replacement's bootstrap before waiting for the original launcher. A replacement
+  that registers after its predecessor leaves the server registry cannot use the
+  old session's PID entry to bypass orphan recovery. Orphan recovery has a
+  separate five-second response budget; if it stalls, close the unclaimed
+  transport so the bootstrap can unwind on EOF. If `exec` fails, the still-live
+  connection remains eligible for reattach.
 - **Thread lifecycle** — callback registration never checks other threads'
   liveness. The tracer's hidden daemon housekeeper and thread-list requests prune
   from tracing-suppressed debugger contexts: snapshot under `_cvar`, check

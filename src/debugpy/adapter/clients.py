@@ -702,6 +702,7 @@ class Client(components.Component):
                 'or an "attach" request'
             )
 
+        configured = False
         try:
             self.has_started = True
             try:
@@ -722,11 +723,14 @@ class Client(components.Component):
                 return
             else:
                 request.respond(result)
+                configured = True
         except messaging.MessageHandlingError as exc:
             self.start_request.cant_handle(str(exc))
         finally:
             if self.start_request.response is None:
                 self.start_request.respond({})
+                if configured:
+                    self.session.finish_replacement_attach()
                 self._propagate_deferred_events()
 
         # Notify the client of any child processes of the debuggee that aren't already
@@ -953,9 +957,16 @@ class Client(components.Component):
             # Keep the offer ordered before session termination without waiting
             # for the IDE's response on the accept worker.
             if self.capabilities["supportsStartDebuggingRequest"]:
-                self.channel.send_request(
+                offer = self.channel.send_request(
                     "startDebugging", {"request": "attach", "configuration": body}
                 )
+                if conn.replaces is not None:
+
+                    def finish_rejected_offer(response):
+                        if not response.success:
+                            conn.cancel_unclaimed_replacement()
+
+                    offer.on_response(finish_rejected_offer)
             else:
                 body["request"] = "attach"
                 self.channel.send_event("debugpyAttach", body)

@@ -1721,7 +1721,8 @@ def test_server_eof_drains_continued_before_termination(monkeypatch, shutdown):
     connection = servers.Connection.__new__(servers.Connection)
     connection.pid, connection.ppid = 123456789, None
     connection.server = None
-    connection.process_replaced = connection.disconnected = False
+    connection._pending_execs = 0
+    connection.disconnected = False
     channel = connection.channel = messaging.JsonMessageChannel(stream, connection)
     connection.server = servers.Server(session, connection)
     monkeypatch.setattr(servers, "_connections", [connection])
@@ -1939,24 +1940,30 @@ def test_automatic_subprocess_waits_for_orphan_handshake_before_attach(monkeypat
     attach_session.select_profile(sessions.SessionProfile.DEBUG_ATTACH)
     requests = []
 
-    def request(command, arguments=None):
+    channel.request = Mock(
+        return_value=_FakeMessage(
+            {
+                "process": _FakeMessage({"pid": child_pid, "ppid": client.session.pid}),
+                "subprocessBootstrap": True,
+            }
+        )
+    )
+
+    def send_request(command, arguments=None):
         requests.append(command)
-        if command == "debugpyServerInfo":
-            return _FakeMessage(
-                {
-                    "process": _FakeMessage(
-                        {"pid": child_pid, "ppid": client.session.pid}
-                    ),
-                    "subprocessBootstrap": True,
-                }
-            )
-        assert servers.wait_for_connection(attach_session, lambda conn: True, 0) is None
         (connection,) = servers.connections()
+        # A late offer can finish publishing while orphan recovery is in progress.
+        connection.allow_attach()
+        assert servers.wait_for_connection(attach_session, lambda conn: True, 0) is None
         with pytest.raises(ValueError):
             connection.attach_to_session(attach_session)
         assert attach_session.server is None
+        return SimpleNamespace(
+            on_response=lambda callback: callback(None),
+            wait_for_response=lambda: {},
+        )
 
-    channel.request = request
+    channel.send_request = send_request
     monkeypatch.setattr(servers.adapter, "access_token", None)
     monkeypatch.setattr(servers, "access_token", None)
     monkeypatch.setattr(servers, "_connections", [])
@@ -1971,8 +1978,10 @@ def test_automatic_subprocess_waits_for_orphan_handshake_before_attach(monkeypat
 
     connection = servers.Connection(object())
 
+    channel.request.assert_called_once_with(
+        "debugpyServerInfo", {"pidAttachVersion": 1}
+    )
     assert requests == [
-        "debugpyServerInfo",
         "initialize",
         "attach",
         "configurationDone",
@@ -1981,6 +1990,114 @@ def test_automatic_subprocess_waits_for_orphan_handshake_before_attach(monkeypat
     assert client.channel.events == []
     ready = servers.wait_for_connection(attach_session, lambda conn: True, 0)
     assert ready is connection
+
+
+def test_exec_offer_skipped_after_replacement_claim_does_not_finish_handoff(
+    monkeypatch,
+):
+    client = _make_client()
+    client.session.pid = pid = 1234
+    done = threading.Event()
+    previous = SimpleNamespace(
+        pid=pid,
+        process_replaced=True,
+        _replacement_done=done,
+        server=SimpleNamespace(session=client.session),
+    )
+    client.session.server = previous.server
+    client.session.server.connection = previous
+    stream = _FakeStream()
+    channel = _FakeServerChannel(stream, pid)
+    channel.request = Mock(
+        return_value=_FakeMessage(
+            {"process": _FakeMessage({"pid": pid}), "subprocessBootstrap": True}
+        )
+    )
+    replacement_session = sessions.Session()
+    replacement_session.select_profile(sessions.SessionProfile.DEBUG_ATTACH)
+    allow_attach = servers.Connection.allow_attach
+
+    def claim_after_publish(connection):
+        allow_attach(connection)
+        # Force the other session's claim before notify_of_subprocess checks availability.
+        connection.attach_to_session(replacement_session)
+
+    monkeypatch.setattr(servers.adapter, "access_token", None)
+    monkeypatch.setattr(servers, "access_token", None)
+    monkeypatch.setattr(servers, "_connections", [previous])
+    monkeypatch.setattr(servers, "_connections_changed", threading.Event())
+    monkeypatch.setattr(messaging.JsonIOStream, "from_socket", lambda *_: stream)
+    monkeypatch.setattr(messaging, "JsonMessageChannel", lambda *_: channel)
+    monkeypatch.setattr(servers.Connection, "allow_attach", claim_after_publish)
+
+    replacement = servers.Connection(object())
+
+    assert replacement.server is replacement_session.server
+    assert not done.is_set()
+    channel.request.assert_called_once_with(
+        "debugpyServerInfo", {"pidAttachVersion": 1}
+    )
+    replacement_session.finish_replacement_attach()
+    assert done.is_set()
+
+
+def test_exec_replacement_arriving_after_expiry_uses_orphan_recovery(monkeypatch):
+    client = _make_client()
+    client.session.pid = pid = 1234
+    client.start_request = _FakeRequest(
+        {"connect": {"host": "127.0.0.1", "port": 5678}}, command="attach"
+    )
+    previous = servers.Connection.__new__(servers.Connection)
+    previous.pid = pid
+    previous._pending_execs = 1
+    previous._replacement_done = Mock(spec=threading.Event)
+    previous._replacement_done.wait.return_value = False
+    server = servers.Server.__new__(servers.Server)
+    server.connection = previous
+    server.session = client.session
+    previous.server = client.session.server = server
+
+    stream = _FakeStream()
+    channel = _FakeServerChannel(stream, pid)
+    channel.request = Mock(
+        return_value=_FakeMessage(
+            {"process": _FakeMessage({"pid": pid}), "subprocessBootstrap": True}
+        )
+    )
+    channel.send_request = Mock(
+        return_value=SimpleNamespace(
+            on_response=lambda callback: callback(None),
+            wait_for_response=lambda: {},
+        )
+    )
+    monkeypatch.setattr(servers.adapter, "access_token", None)
+    monkeypatch.setattr(servers, "access_token", None)
+    monkeypatch.setattr(servers, "_connections", [previous])
+    monkeypatch.setattr(servers, "_connections_changed", threading.Event())
+    monkeypatch.setattr(messaging.JsonIOStream, "from_socket", lambda *_: stream)
+    monkeypatch.setattr(messaging, "JsonMessageChannel", lambda *_: channel)
+    monkeypatch.setattr(
+        sessions, "get", lambda candidate: client.session if candidate == pid else None
+    )
+
+    def accept_before_finalization(component):
+        assert component is server
+        previous._replacement_done.wait.assert_called_once_with(timeout=30)
+        assert previous not in servers.connections()
+        assert not client.session.is_finalizing
+        replacement = servers.Connection(object())
+        assert replacement.replaces is None
+        assert client.channel.events == []
+        assert [call.args[0] for call in channel.send_request.call_args_list] == [
+            "initialize",
+            "attach",
+            "configurationDone",
+            "disconnect",
+        ]
+        assert replacement.can_attach
+
+    monkeypatch.setattr(components.Component, "disconnect", accept_before_finalization)
+    server.disconnect()
 
 
 def test_first_server_early_disconnect_unblocks_wait_until_disconnected(monkeypatch):
@@ -2072,7 +2189,7 @@ def test_secondary_server_early_disconnect_keeps_wait_until_disconnected_waiting
     existing = servers.Connection.__new__(servers.Connection)
     existing.pid = 100
     existing.server = None
-    existing.process_replaced = False
+    existing._pending_execs = 0
     existing.disconnected = False
 
     stream = _FakeStream()

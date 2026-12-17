@@ -106,6 +106,8 @@ def test_stale_same_session_request_cannot_publish_or_change_handlers(monkeypatc
         with pytest.raises(RuntimeError, match="no longer owns"):
             servers._validate_pid_attach(candidate)
         connection = object.__new__(servers.Connection)
+        connection._pending_execs = 0
+        connection._orphan_recovery = None
         handlers = object()
         connection.channel = SimpleNamespace(handlers=handlers, close=Mock())
         connection.pid = os.getpid()

@@ -79,6 +79,8 @@ class Session(util.Observable):
         """Whether finalize() has been invoked."""
         self.pid_attach_attempt = None
         self.pid_attach_request = None
+        self._replacement_wait_done: threading.Event | None = None
+        self._replacement_attach_done: threading.Event | None = None
 
         self.observers += [lambda *_: self.notify_changed()]
 
@@ -256,6 +258,9 @@ class Session(util.Observable):
         if self.is_finalizing:
             return
         self.is_finalizing = True
+        if self._replacement_wait_done is not None:
+            self._replacement_wait_done.set()
+        self.finish_replacement_attach()
         if self.pid_attach_attempt is not None:
             self.pid_attach_attempt.cancel()
         log.info("{0}; finalizing {1}.", why, self)
@@ -272,6 +277,11 @@ class Session(util.Observable):
             os._exit(1)
 
         log.info("{0} finalized.", self)
+
+    def finish_replacement_attach(self):
+        if self._replacement_attach_done is not None:
+            self._replacement_attach_done.set()
+            self._replacement_attach_done = None
 
     def _finalize(self, why, terminate_debuggee):
         # The main thread may still be blocked waiting for the first server connection.
