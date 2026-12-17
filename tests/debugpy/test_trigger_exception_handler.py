@@ -5,6 +5,7 @@
 import pytest
 
 from tests import debug
+from tests.debug import runners, targets
 from tests.patterns import some
 from tests.timeline import Event
 
@@ -299,3 +300,72 @@ def test_trigger_exception_handler_preserves_exception_local(
 
         session.wait_for_stop("exception")
         session.request_continue()
+
+
+@pytest.mark.parametrize("run", [runners.launch["internalConsole"]])
+@pytest.mark.parametrize(
+    "enabled, failure",
+    [
+        pytest.param(True, "assertion", id="opt-in-failure"),
+        pytest.param(True, "helper", id="opt-in-pytest-fail"),
+        pytest.param(False, "assertion", id="default-failure"),
+        pytest.param(True, None, id="opt-in-success"),
+    ],
+)
+def test_pytest_failure_stop(pyfile, tmp_path, run, enabled, failure):
+    @pyfile
+    def test_suite():
+        import os
+
+        import pytest
+
+        def test_outcome():
+            try:
+                raise LookupError("expected and caught")
+            except LookupError:
+                result = "caught"
+
+            failure = os.environ["PYTEST_FAILURE_MODE"]
+            if failure == "helper":
+                pytest.fail("explicit failure")  # @helper_failure
+            expected = "wrong" if failure == "assertion" else "caught"
+            assert result == expected  # @assertion_failure
+
+        @pytest.mark.xfail(reason="expected failure")
+        def test_expected_failure():
+            raise ValueError("expected by pytest")
+
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\n", encoding="utf-8")
+    args = ["-q", "-c", str(config), "--noconftest", str(test_suite)]
+    if enabled:
+        args += ["-p", "debugpy.pytest_plugin"]
+
+    fails = failure is not None
+    with debug.Session() as session:
+        session.expected_exit_code = some.int
+        session.config["redirectOutput"] = True
+        session.config.env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        session.config.env["PYTEST_ADDOPTS"] = ""
+        session.config.env["PYTEST_FAILURE_MODE"] = failure or ""
+        with run(session, targets.Module(name="pytest", args=args)):
+            session.request("setExceptionBreakpoints", {"filters": []})
+
+        if enabled and fails:
+            stop = session.wait_for_stop(
+                "exception",
+                expected_frames=[
+                    some.dap.frame(
+                        test_suite, line=f"{failure}_failure", name="test_outcome"
+                    )
+                ],
+            )
+            assert session.get_variable("result", stop.frame_id)["value"] == "'caught'"
+            session.request_continue()
+
+        occurrence = session.wait_for_next(Event("stopped") | Event("terminated"))
+        assert occurrence.event == "terminated"
+        assert session.exit_code == (1 if fails else 0)
+        stdout = session.output("stdout")
+        assert ("1 failed" if fails else "1 passed") in stdout
+        assert "1 xfailed" in stdout

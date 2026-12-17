@@ -454,6 +454,23 @@ Post-mortem frames support inspection and evaluation, but they have already
 unwound and cannot be stepped through. The function does nothing if no client
 is connected or the exception has no traceback.
 
+#### Stop on pytest failures
+
+When debugging the `pytest` module, add `-p debugpy.pytest_plugin` to its
+arguments. For example, with the debugpy CLI and an attached DAP client:
+
+```sh
+python -m debugpy --listen 5678 --wait-for-client -m pytest -p debugpy.pytest_plugin
+```
+
+The plugin stops at the innermost failure frame that pytest does not hide, so
+you can inspect its locals. For `pytest.fail()`, this is the call site rather
+than pytest's helper. The plugin does not stop on exceptions that tests handle
+normally, and it does not need any exception breakpoints enabled. On continue,
+pytest reports the failure and returns its usual exit code. Use this instead
+of pytest's `--pdb` if you want the stop in your DAP client rather than in a
+terminal.
+
 ### Multi-process & Frameworks
 
 | Feature | Status | Notes |
