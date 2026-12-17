@@ -16,6 +16,14 @@ debugpy v1 / vendored `pydevd` architecture applies here.
   relevant entries before changing debugger behavior; preserve their stated
   Python-version, platform, tracing-backend, and installation-layout limits.
 
+## Investigating problems
+
+Before implementing, investigate the problem beyond the initial description.
+Identify what would change your diagnosis, then actively look for evidence that
+could confirm or challenge it. Follow relevant references and look for related
+discussions or prior fixes. If an important assumption remains unverified, say
+so rather than treating it as fact.
+
 ## Code and test boundaries
 
 - `src/debugpy/public_api.py` is the public API facade. Keep server imports lazy.
