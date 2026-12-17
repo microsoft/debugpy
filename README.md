@@ -1138,6 +1138,16 @@ inner stop, debugpy sends the `evaluate` response and then re-emits a `stopped`
 event to restore client focus to the outer stop. Disconnect releases all stops
 and resets the option to `false` for subsequent reattachments.
 
+### Debugger diagnostic language
+
+The DAP client's `initialize.locale` selects the language of supported debugger
+diagnostics for that session. For an invalid `variablesReference` in a
+`variables` request, Japanese locales such as `ja-JP` receive
+`Invalid message: 無効な "variablesReference": -1`; missing or unsupported locales
+receive `Invalid message: Invalid "variablesReference": -1`. The `Invalid message:`
+prefix and DAP response fields are unchanged. This does not translate other
+diagnostics or text from the debugged program.
+
 ## Debugger Logging
 
 To enable debugger internal logging via CLI, the `--log-to` switch can be used:

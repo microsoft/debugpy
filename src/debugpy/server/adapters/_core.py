@@ -531,6 +531,10 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._client_id = request("clientID", "")
         self._capabilities = self.Capabilities(None, request)
         self._expectations = self.Expectations(None, request)
+        locale = request.arguments.get("locale")
+        self._client_language = (
+            locale.partition("-")[0].lower() if isinstance(locale, str) else ""
+        )
         with _cvar:
             memory = getattr(self, "_memory", None)
             if memory is not None:
@@ -888,6 +892,7 @@ class Adapter(_BreakpointsHandlers, _ExecutionControlHandlers, _InspectionHandle
         self._interrupt_requested = False
         self._send_telemetry = False
         self._client_id = None
+        self._client_language = ""
         self._capabilities = None
         self._expectations = None
         self._redirect_output = False

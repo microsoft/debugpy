@@ -227,6 +227,7 @@ class _InspectionHandlers:
     _capabilities: Mapping[str, object] | None
     _rich_repl_formatter: ReplFormatter | None = None
     _variable_presentation: dict[str, object] | None = None
+    _client_language: str = ""
     _tracer: Tracer
 
     def memory_reference(self, frame: StackFrame | None, value: object) -> str | None:
@@ -616,6 +617,10 @@ class _InspectionHandlers:
         container_id = request("variablesReference", int)
         container = eval.VariableContainer.get(container_id)
         if container is None:
+            if self._client_language == "ja":
+                return request.isnt_valid(
+                    f'無効な "variablesReference": {container_id}'
+                )
             return request.isnt_valid(f'Invalid "variablesReference": {container_id}')
 
         timeout = _unblock_timeout("UNBLOCK_THREADS_ON_VARIABLES_TIMEOUT", 3.0)

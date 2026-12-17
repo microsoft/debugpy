@@ -9,7 +9,7 @@ import sysconfig
 
 from debugpy.common.messaging import InvalidMessageError, MessageHandlingError
 from tests import debug, timeline
-from tests.debug import runners
+from tests.debug import runners, targets
 from tests.patterns import some
 
 
@@ -2371,6 +2371,46 @@ def test_variables_preserve_safe_slotted_proxy_directory(pyfile, target, run):
             "field": "4",
             "property_value": "6",
         }
+        session.request_continue()
+
+
+@pytest.mark.parametrize(
+    "locale,detail",
+    [
+        pytest.param("JA-jp", '無効な "variablesReference": -1', id="japanese"),
+        pytest.param("zz-ZZ", 'Invalid "variablesReference": -1', id="unsupported"),
+        pytest.param(None, 'Invalid "variablesReference": -1', id="missing"),
+    ],
+)
+@pytest.mark.parametrize("run", [runners.launch, runners.attach_connect["api"]])
+def test_invalid_variables_reference_locale(pyfile, locale, detail, run):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+        value = 42
+        print(value)  # @bp
+
+    with debug.Session() as session:
+        if locale is not None:
+            session.capabilities["locale"] = locale
+        with run(session, targets.Program(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        request = session.send_request("variables", {"variablesReference": -1})
+        response = request.wait_for_response(raise_if_failed=False)
+        assert isinstance(response.body, InvalidMessageError)
+        assert response.message.json == {
+            "seq": some.int,
+            "type": "response",
+            "request_seq": request.message.seq,
+            "command": "variables",
+            "success": False,
+            "message": "Invalid message: " + detail,
+        }
+        assert session.get_variable("value", stop.frame_id)["value"] == "42"
         session.request_continue()
 
 
