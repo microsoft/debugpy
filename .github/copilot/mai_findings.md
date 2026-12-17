@@ -31,3 +31,17 @@ Validation included passing Python 3.13 tests for both tracing backends and a
 packaged install. Ruff passed on the changed files, and import-linter passed all
 three package contracts. Repository-wide Ruff reported an unrelated existing
 error in `tests/tests/test_source_references.py`.
+
+## MAI-specific guidance: prefer the smallest useful output
+
+Other models may not need this guidance. For MAI, start with the smallest
+output that answers the current question; fetch details only when a specific
+question remains unanswered.
+
+- For PR status, request only the head SHA, base branch, state, and a summary
+  of checks grouped by workflow. A full `gh pr checks` matrix can add tens of
+  kilobytes without answering anything beyond that summary.
+- For pytest failures, start with `-q --tb=short --show-capture=no`. Read the
+  relevant captured log or traceback only if the short failure is insufficient.
+- For Git inspection, prefer targeted status, branch, or diff summaries over
+  dumping all branches or full diffs when only a specific fact is needed.
