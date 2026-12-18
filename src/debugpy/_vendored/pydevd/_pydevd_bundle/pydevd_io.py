@@ -52,6 +52,15 @@ class IORedirector:
             if hasattr(r, "flush"):
                 r.flush()
 
+    # Special methods are looked up on the type, so, __getattr__ does not forward these.
+    def __enter__(self):
+        self._redirect_to[0].__enter__()
+        # Return self (not the original stream) so that writes done in the block are still redirected.
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self._redirect_to[0].__exit__(exc_type, exc_value, traceback)
+
     def __getattr__(self, name):
         for r in self._redirect_to:
             if hasattr(r, name):

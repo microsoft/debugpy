@@ -30,6 +30,25 @@ def test_io_redirector():
     assert not redirector.isatty()
 
 
+def test_io_redirector_context_manager():
+    from io import StringIO
+
+    original = StringIO()
+    redirect = StringIO()
+    redirector = IORedirector(original, redirect)
+
+    with redirector as stream:
+        # Writes done in the block must still go to both streams.
+        assert stream is redirector
+        stream.write("test")
+        assert original.getvalue() == "test"
+        assert redirect.getvalue() == "test"
+
+    # As with any other stream, leaving the block closes the original one.
+    assert original.closed
+    assert not redirect.closed
+
+
 class _DummyWriter(object):
     __slots__ = ["commands", "command_meanings"]
 
