@@ -770,6 +770,53 @@ This should only be done on secure networks, since anyone who can connect to the
 
 To pass arguments to the script, just specify them after the filename. This works the same as with Python itself — everything up to the filename is processed by debugpy, but everything after that becomes `sys.argv` of the running process.
 
+### Debugging from a terminal without an editor
+
+The debugpy CLI starts a debug adapter. It does not provide an interactive debugger prompt.
+You can attach [tdb](https://github.com/AlDanial/tdb/releases/tag/v0.3.2), a third-party
+Debug Adapter Protocol (DAP) client, from a second terminal. This is a best-effort
+example, verified with tdb 0.3.2 and CPython 3.13.12 on Windows.
+Debugpy does not bundle or officially support tdb.
+
+1. Install tdb in a separate Python environment from debugpy. The tdb environment
+   requires Python 3.11 or later.
+
+   ```console
+   python -m pip install textual-debugger==0.3.2
+   ```
+
+2. Save this example as `demo.py`.
+
+   ```python
+   def main():
+       total = 6 * 7
+       print(total)
+       input("Press Enter to exit: ")
+
+
+   main()
+   ```
+
+3. In the first terminal, use the Python environment that contains debugpy.
+   Start the script on loopback. `--wait-for-client` delays script execution
+   until the client attaches.
+
+   ```console
+   python -m debugpy --listen 127.0.0.1:5678 --wait-for-client demo.py
+   ```
+
+4. In the second terminal, use the tdb environment and the same working directory.
+   Attach to debugpy with a breakpoint on line 3.
+
+   ```console
+   tdb -r 127.0.0.1:5678 --no-pause-on-attach -k demo.py:3
+   ```
+
+5. When tdb stops at the breakpoint, check that the Variables pane shows `total = 42`.
+6. With the Code pane focused, press `c` to resume. The first terminal prints `42`.
+7. Press `Ctrl+Q` to quit tdb. The script stays active in the first terminal.
+   Press Enter in the first terminal to exit the script.
+
 ### Debugging a module
 To run a module, use the `-m` switch instead of filename:
 ```console
