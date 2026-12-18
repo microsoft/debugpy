@@ -13,6 +13,7 @@ import ast
 import gc
 import inspect
 import os
+import queue
 import sys
 import threading
 import weakref
@@ -21,6 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from debugpy.common.util import hide_thread_from_debugger
 from debugpy.server.tracing.settrace_engine import SettraceEngine
 from debugpy.server.tracing import frame_classification, settrace_engine
 from debugpy.server.tracing import tracer as global_tracer
@@ -455,6 +457,7 @@ def test_install_and_shutdown_cover_existing_threads(
     current_calls = []
     future_calls = []
     main_calls = []
+    legacy_calls = []
     with monkeypatch.context() as patch:
         patch.setattr(sys, "settrace", current_calls.append)
         patch.setattr(threading, "settrace", future_calls.append)
@@ -465,6 +468,12 @@ def test_install_and_shutdown_cover_existing_threads(
             settrace_engine,
             "_legacy_main_thread_trace",
             SimpleNamespace(set_trace=main_calls.append),
+            raising=False,
+        )
+        patch.setattr(
+            settrace_engine,
+            "_legacy_thread_trace",
+            SimpleNamespace(set_trace=legacy_calls.append),
             raising=False,
         )
         if all_threads:
@@ -481,14 +490,83 @@ def test_install_and_shutdown_cover_existing_threads(
         assert second.f_trace == (engine._trace_callback if gil_enabled else None)
         assert all_calls == [engine._trace_callback, None]
         assert not current_calls and not future_calls and not main_calls
+        assert not legacy_calls
     else:
         assert second.f_trace is None
         assert (
             current_calls
             == future_calls
             == main_calls
+            == legacy_calls
             == [engine._trace_callback, None]
         )
+
+
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython" or hasattr(threading, "settrace_all_threads"),
+    reason="Requires legacy CPython thread tracing",
+)
+def test_legacy_thread_trace_installs_on_existing_workers_but_not_hidden_threads():
+    helper = settrace_engine._legacy_thread_trace
+    assert helper is not None
+    queues = [queue.Queue(), queue.Queue()]
+    ready = [threading.Event(), threading.Event()]
+    done = queue.Queue()
+    events = []
+
+    def worker(index):
+        ready[index].set()
+        while True:
+            value = queues[index].get()
+            if value is None:
+                return
+            events.append((index, value))
+            done.put((index, value))
+
+    def trace(frame, event, arg):
+        if frame.f_code is worker.__code__ and event == "line":
+            events.append(("trace", frame.f_locals["index"]))
+        return trace
+
+    threads = [
+        threading.Thread(target=worker, args=(index,), name=f"worker-{index}")
+        for index in range(2)
+    ]
+    hide_thread_from_debugger(threads[1])
+    for thread in threads:
+        thread.start()
+    for event in ready:
+        assert event.wait(5)
+
+    try:
+        helper.set_trace(trace)
+        for ident, frame in sys._current_frames().items():
+            if ident not in {thread.ident for thread in threads}:
+                continue
+            while frame is not None and frame.f_code is not worker.__code__:
+                frame = frame.f_back
+            if frame is not None:
+                frame.f_trace = trace
+        for work_queue in queues:
+            work_queue.put("run")
+        assert {done.get(timeout=5) for _ in threads} == {(0, "run"), (1, "run")}
+        assert (0, "run") in events
+        assert (1, "run") in events
+        assert ("trace", 0) in events
+        assert ("trace", 1) not in events
+        events.clear()
+        helper.set_trace(None)
+        for work_queue in queues:
+            work_queue.put("again")
+        assert {done.get(timeout=5) for _ in threads} == {(0, "again"), (1, "again")}
+        assert len(events) == 2
+        assert set(events) == {(0, "again"), (1, "again")}
+    finally:
+        helper.set_trace(None)
+        for work_queue in queues:
+            work_queue.put(None)
+        for thread in threads:
+            thread.join(timeout=5)
 
 
 @pytest.mark.parametrize("implementation,version,bootstrap", [
