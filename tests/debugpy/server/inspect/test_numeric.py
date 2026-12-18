@@ -1,8 +1,15 @@
 import pytest
+from collections import ChainMap, UserDict, UserList, UserString, deque
+from collections.abc import Mapping, Sequence, Set
 from decimal import Decimal
 from fractions import Fraction
+from types import MappingProxyType
+from unittest.mock import Mock
+
+from debugpy.server import eval as server_eval
+from debugpy.server.errors import DebugpyServerError
 from debugpy.server.inspect import ValueFormat
-from debugpy.server.inspect.children import inspect_children
+from debugpy.server.inspect.children import IterableInspector, MappingInspector, inspect_children
 from debugpy.server.inspect.repr import formatted_repr
 
 
@@ -99,7 +106,6 @@ def test_inspect_children_dispatches_on_abc_not_concrete_type():
     # user-defined Mapping/Sequence subclasses).
     # See https://github.com/microsoft/debugpy/issues/1959.
     import types
-    from collections.abc import Mapping, Sequence
 
     # types.MappingProxyType (e.g. cls.__dict__) is a Mapping.
     proxy = types.MappingProxyType({"spam": 1, "eggs": 2})
@@ -140,3 +146,125 @@ def test_inspect_children_dispatches_on_abc_not_concrete_type():
 
     my_seq_indexed = list(inspect_children(MySequence([7, 8, 9])).indexed_children())
     assert [child.value for child in my_seq_indexed] == [7, 8, 9]
+
+
+@pytest.mark.parametrize(
+    "value,editable",
+    [
+        ({"a": 1}, True),
+        (UserDict({"a": 1}), True),
+        (MappingProxyType({"a": 1}), False),
+        (ChainMap({"a": 1}), True),
+    ],
+)
+def test_mapping_abc_children_keep_key_expressions(value, editable):
+    inspector = inspect_children(value)
+    assert isinstance(inspector, MappingInspector)
+    assert inspector.editable is editable
+    (child,) = inspector.indexed_children()
+    assert child.value == 1
+    assert child.expr("value") == "value['a']"
+    assert child.presentation_hint() == (
+        None if editable else {"attributes": ["readOnly"]}
+    )
+
+
+@pytest.mark.parametrize(
+    "value,editable",
+    [
+        ([1, 2], True),
+        ((1, 2), False),
+        (range(1, 3), False),
+        (deque([1, 2]), True),
+        (UserList([1, 2]), True),
+        (UserString("ab"), False),
+        (bytearray(b"ab"), True),
+    ],
+)
+def test_sequence_abc_children_keep_index_expressions(value, editable):
+    inspector = inspect_children(value)
+    assert isinstance(inspector, IterableInspector)
+    assert inspector.indexable
+    assert inspector.editable is editable
+    children = list(inspector.indexed_children())
+    assert [child.value for child in children] == list(value)
+    assert [child.expr("value") for child in children] == ["value[0]", "value[1]"]
+    assert all(
+        child.presentation_hint()
+        == (None if editable else {"attributes": ["readOnly"]})
+        for child in children
+    )
+
+
+class _CustomSet(Set):
+    def __init__(self, values):
+        self._values = set(values)
+
+    def __contains__(self, value):
+        return value in self._values
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {1, 2},
+        frozenset({1, 2}),
+        _CustomSet({1, 2}),
+        {"a": 1, "b": 2}.keys(),
+        {"a": 1, "b": 2}.values(),
+        {"a": 1, "b": 2}.items(),
+    ],
+)
+def test_non_indexable_collection_children_have_safe_expressions(value):
+    inspector = inspect_children(value)
+    assert isinstance(inspector, IterableInspector)
+    assert not inspector.indexable
+    children = list(inspector.indexed_children())
+    assert len(children) == len(value)
+    assert [child.value for child in children] == list(value)
+    for index, child in enumerate(children):
+        assert child.expr("value") == f"list(value)[{index}]"
+        assert eval(child.expr("value"), {"value": value}) == child.value
+        assert child.presentation_hint() == {"attributes": ["readOnly"]}
+
+
+def test_unsized_iterable_children_do_not_advertise_an_expression():
+    inspector = inspect_children(iter([1, 2]))
+    assert isinstance(inspector, IterableInspector)
+    child = next(iter(inspector.indexed_children()))
+    assert child.value == 1
+    assert child.expr("value") is None
+    assert child.presentation_hint() == {"attributes": ["readOnly"]}
+
+
+def test_non_indexable_collection_dap_children_are_read_only():
+    frame = Mock()
+    value = {"a": 1, "b": 2}.keys()
+    parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+    children = list(parent.variables({"indexed"}, ValueFormat(), ValueFormat()))
+    assert [child.evaluate_name for child in children] == [
+        "list(value)[0]",
+        "list(value)[1]",
+    ]
+    assert all(
+        child.presentation_hint == {"attributes": ["readOnly"]} for child in children
+    )
+    for name in ("[0]", "0x0"):
+        with pytest.raises(DebugpyServerError, match="read-only"):
+            parent.set_variable(name, "side_effect()", ValueFormat())
+    frame.evaluate.assert_not_called()
+
+
+def test_immutable_mapping_and_sequence_children_reject_assignment():
+    frame = Mock()
+    for value, name in [(MappingProxyType({"a": 1}), "['a']"), ((1, 2), "[0]")]:
+        parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+        with pytest.raises(DebugpyServerError, match="read-only"):
+            parent.set_variable(name, "side_effect()", ValueFormat())
+    frame.evaluate.assert_not_called()

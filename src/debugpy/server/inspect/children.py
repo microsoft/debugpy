@@ -10,7 +10,15 @@ import functools
 import itertools
 import math
 import types
-from collections.abc import Iterable, Mapping
+from collections.abc import (
+    Iterable,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    Sequence,
+    Set,
+    Sized,
+)
 from debugpy.common import log
 from debugpy.common.configuration import DictKeyOrder
 from debugpy.common.inspection import VariableInspector
@@ -220,11 +228,14 @@ class IndexedChildObject(ChildObject):
     key: object
     use_brackets: bool
 
-    def __init__(self, key: object, value: object, use_brackets: bool = True):
+    def __init__(
+        self, key: object, value: object, use_brackets: bool = True, *, read_only=False
+    ):
         super().__init__(value)
         self.key = key
         self.use_brackets = use_brackets
         self.indexer = None
+        self._read_only = read_only
 
     @override
     def accessor(self, format: ValueFormat) -> str:
@@ -255,10 +266,31 @@ class IndexedChildObject(ChildObject):
         accessor = self.accessor(ValueFormat())
         return f"{parent_expr}{accessor}"
 
+    @override
+    def presentation_hint(self) -> dict[str, object] | None:
+        return {"attributes": ["readOnly"]} if self._read_only else None
+
     def __eq__(self, other):
         if not isinstance(other, IndexedChildObject):
             return False
         return (self.key, self.value) == (other.key, other.value)
+
+
+class IterableChildObject(IndexedChildObject):
+    def __init__(
+        self, key: int, value: object, *, indexable: bool, sized: bool, editable: bool
+    ):
+        super().__init__(key, value, read_only=not editable)
+        self._indexable = indexable
+        self._sized = sized
+
+    @override
+    def expr(self, parent_expr: str) -> str | None:
+        if self._indexable:
+            return super().expr(parent_expr)
+        if self._sized:
+            return f"list({parent_expr})[{self.key}]"
+        return None
 
 
 def _child_category(name: str, value: object) -> str:
@@ -1134,6 +1166,12 @@ class _LengthIndexedInspector(ObjectInspector):
 class IterableInspector(_LengthIndexedInspector):
     value: Iterable
 
+    def __init__(self, value: Iterable, *, show_length: bool = True):
+        super().__init__(value, show_length=show_length)
+        self.indexable = isinstance(value, Sequence) and not isinstance(value, Set)
+        self.editable = self.indexable and isinstance(value, MutableSequence)
+        self._sized = isinstance(value, Sized)
+
     @override
     def indexed_children(self) -> Iterable[IndexedChildObject]:
         yield from super().indexed_children()
@@ -1149,7 +1187,9 @@ class IterableInspector(_LengthIndexedInspector):
             except BaseException:
                 log.exception("Error retrieving next item.")
                 break
-            yield IndexedChildObject(i, item)
+            yield IterableChildObject(
+                i, item, indexable=self.indexable, sized=self._sized, editable=self.editable
+            )
 
 
 class MappingInspector(_LengthIndexedInspector):
@@ -1166,6 +1206,7 @@ class MappingInspector(_LengthIndexedInspector):
         super().__init__(value, show_length=show_length)
         self._key_order: DictKeyOrder = key_order
         self._ordered_keys = ordered_keys
+        self.editable = isinstance(value, MutableMapping)
 
     def _iter_keys(self) -> Iterable[object]:
         try:
@@ -1186,7 +1227,7 @@ class MappingInspector(_LengthIndexedInspector):
             value = self.value[key]
         except BaseException as exc:
             value = exc
-        return IndexedChildObject(key, value, use_brackets=False)
+        return IndexedChildObject(key, value, use_brackets=False, read_only=not self.editable)
 
     def ordered_keys(self) -> tuple[object, ...]:
         if self._ordered_keys is None:

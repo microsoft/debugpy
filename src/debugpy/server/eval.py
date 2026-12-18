@@ -29,6 +29,7 @@ from debugpy.server.errors import DebugpyServerError
 from debugpy.server.inspect.children import (
     ChildObject,
     CustomInspector,
+    IterableInspector,
     MappingInspector,
     NumpyInspector,
     ObjectInspector,
@@ -590,6 +591,19 @@ class Value(VariableContainer):
             raise DebugpyServerError(
                 "Pandas inspection children are read-only; use an explicit expression."
             )
+        if (
+            isinstance(inspector, (IterableInspector, MappingInspector))
+            and not inspector.editable
+            and (
+                (name.startswith("[") and name.endswith("]"))
+                or (
+                    name.startswith("0x")
+                    and bool(name[2:])
+                    and all(char in "0123456789abcdefABCDEF" for char in name[2:])
+                )
+            )
+        ):
+            raise DebugpyServerError("Collection inspection children are read-only.")
         value = self.frame.evaluate(value_expr)
         if name.startswith("[") and name.endswith("]"):
             key_expr = name[1:-1]
