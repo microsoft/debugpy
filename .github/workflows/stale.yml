@@ -25,7 +25,7 @@ jobs:
       issues: write
 
     steps:
-      - uses: actions/stale@3c6b846feaf83b4021f133e36bcf68061f04e1dc # v11
+      - uses: actions/stale@152511bf5665b908729a0a084621a998f239e366 # v11
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           days-before-issue-stale: 30
