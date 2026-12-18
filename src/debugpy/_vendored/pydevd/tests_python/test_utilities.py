@@ -140,6 +140,13 @@ def test_convert_dap_log_message_to_expression():
 
     assert check_dap_log_message("a {{1: {1}}}", "'a %s' % ({1: {1}},)", "a {1: {1}}")
 
+    # A literal '%' is kept as is, with or without expressions.
+    assert check_dap_log_message("50% done", "'50% done'", "50% done")
+    assert check_dap_log_message("{a}% done", "'%s%% done' % (a,)", "42% done", {"a": 42})
+    assert check_dap_log_message("100% {a}", "'100%% %s' % (a,)", "100% 42", {"a": 42})
+    assert check_dap_log_message("{a} of 100%", "'%s of 100%%' % (a,)", "42 of 100%", {"a": 42})
+    assert check_dap_log_message("%d %s {a} %%", "'%%d %%s %s %%%%' % (a,)", "%d %s 42 %%", {"a": 42})
+
     # Error condition.
     assert check_dap_log_message("a {{22:22} {2}", "'Unbalanced braces in: a {{22:22} {2}'", "Unbalanced braces in: a {{22:22} {2}")
 

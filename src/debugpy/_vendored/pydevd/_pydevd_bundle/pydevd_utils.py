@@ -227,6 +227,9 @@ def _extract_expression_list(log_message):
             if expression_var:
                 expression.append("%s")
                 expression_vars.append(expression_var)
+        elif c == "%":
+            # The expression is used as a %-format string, so a literal '%' must be escaped.
+            expression.append("%%")
         else:
             expression.append(c)
 
@@ -240,7 +243,7 @@ def convert_dap_log_message_to_expression(log_message):
     except SyntaxError:
         return repr("Unbalanced braces in: %s" % (log_message))
     if not expression_vars:
-        return repr(expression)
+        return repr(expression % ())
     # Note: use '%' to be compatible with Python 2.6.
     return repr(expression) + " % (" + ", ".join(str(x) for x in expression_vars) + ",)"
 

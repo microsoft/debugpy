@@ -175,9 +175,10 @@ def test_error_in_condition(pyfile, target, run, error_name):
         assert len(occurrences) == 0
 
 
+@pytest.mark.parametrize("suffix", ["", "% done"])
 @pytest.mark.parametrize("condition", ["condition", ""])
 @pytest.mark.parametrize("target", targets.all_named)
-def test_log_point(pyfile, target, run, condition):
+def test_log_point(pyfile, target, run, condition, suffix):
     @pyfile
     def code_to_debug():
         import debuggee
@@ -194,7 +195,8 @@ def test_log_point(pyfile, target, run, condition):
         session.config["redirectOutput"] = True
 
         with run(session, target(code_to_debug)):
-            bp = {"line": lines["bp"], "logMessage": "{i}"}
+            # a literal '%' must be logged as is
+            bp = {"line": lines["bp"], "logMessage": "{i}" + suffix}
             if condition:
                 bp["condition"] = "i == 5"
             session.request(
@@ -217,10 +219,10 @@ def test_log_point(pyfile, target, run, condition):
         assert not session.captured_stdout()
 
     if condition:
-        expected_stdout = "5\r?\n"
+        expected_stdout = re.escape("5" + suffix) + "\r?\n"
     else:
         expected_stdout = "".join(
-            (r"{0}\r?\n".format(re.escape(str(i))) for i in range(0, 10))
+            (r"{0}\r?\n".format(re.escape(str(i) + suffix)) for i in range(0, 10))
         )
     expected_stderr = "".join(
         (r"{0}\r?\n".format(re.escape(str(i * 10))) for i in range(0, 10))
