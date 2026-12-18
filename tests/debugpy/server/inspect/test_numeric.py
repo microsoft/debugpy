@@ -9,7 +9,12 @@ from unittest.mock import Mock
 from debugpy.server import eval as server_eval
 from debugpy.server.errors import DebugpyServerError
 from debugpy.server.inspect import ValueFormat
-from debugpy.server.inspect.children import IterableInspector, MappingInspector, inspect_children
+from debugpy.server.inspect.children import (
+    IterableInspector,
+    MappingInspector,
+    StrInspector,
+    inspect_children,
+)
 from debugpy.server.inspect.repr import formatted_repr
 
 
@@ -268,3 +273,69 @@ def test_immutable_mapping_and_sequence_children_reject_assignment():
         with pytest.raises(DebugpyServerError, match="read-only"):
             parent.set_variable(name, "side_effect()", ValueFormat())
     frame.evaluate.assert_not_called()
+
+
+def test_immutable_mapping_rejects_displayed_key_but_preserves_named_attributes():
+    class ImmutableMapping(Mapping):
+        def __init__(self):
+            self._data = {"a": 1}
+            self.note = "old"
+
+        def __getitem__(self, key):
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self):
+            return len(self._data)
+
+    value = ImmutableMapping()
+    frame = Mock()
+    frame.evaluate.return_value = "new"
+    parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+    (child,) = parent.variables({"indexed"}, ValueFormat(), ValueFormat())
+    assert child.name == "'a'"
+    with pytest.raises(DebugpyServerError, match="read-only"):
+        parent.set_variable(child.name, "side_effect()", ValueFormat())
+    frame.evaluate.assert_not_called()
+    assert value._data == {"a": 1}
+    assert not hasattr(value, "'a'")
+
+    parent.set_variable("note", "'new'", ValueFormat())
+    assert value.note == "new"
+    frame.evaluate.assert_called_once_with("'new'")
+
+
+def test_mutable_mapping_accepts_displayed_key_names():
+    frame = Mock()
+    frame.evaluate.return_value = 2
+    value = {"a": 1}
+    parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+    (child,) = parent.variables({"indexed"}, ValueFormat(), ValueFormat())
+    assert child.name == "'a'"
+    parent.set_variable(child.name, "2", ValueFormat())
+    assert value == {"a": 2}
+    frame.evaluate.assert_called_once_with("2")
+
+
+def test_mapping_display_name_collision_is_rejected_before_assignment():
+    class SameRepr:
+        def __repr__(self):
+            return "same"
+
+    value = {SameRepr(): 1, SameRepr(): 2}
+    frame = Mock()
+    parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+    with pytest.raises(DebugpyServerError, match="Ambiguous"):
+        parent.set_variable("same", "side_effect()", ValueFormat())
+    frame.evaluate.assert_not_called()
+
+
+def test_string_inspector_children_are_read_only():
+    children = list(StrInspector("ab").indexed_children())
+    assert [child.value for child in children] == [ord("a"), ord("b")]
+    assert [child.expr("value") for child in children] == ["value[0]", "value[1]"]
+    assert all(
+        child.presentation_hint() == {"attributes": ["readOnly"]} for child in children
+    )

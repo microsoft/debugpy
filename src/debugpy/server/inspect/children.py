@@ -1222,12 +1222,31 @@ class MappingInspector(_LengthIndexedInspector):
             except BaseException:
                 break
 
+    def matching_keys(self, name: str, format: ValueFormat) -> list[object]:
+        formats = [format]
+        for alternative in (
+            dataclasses.replace(format, hex=not format.hex),
+            ValueFormat(),
+        ):
+            if alternative not in formats:
+                formats.append(alternative)
+        matches = []
+        for key in self._iter_keys():
+            child = IndexedChildObject(key, None, use_brackets=False)
+            if any(child.display_name(candidate) == name for candidate in formats):
+                matches.append(key)
+                if len(matches) == 2:
+                    break
+        return matches
+
     def _make_child(self, key: object) -> IndexedChildObject:
         try:
             value = self.value[key]
         except BaseException as exc:
             value = exc
-        return IndexedChildObject(key, value, use_brackets=False, read_only=not self.editable)
+        return IndexedChildObject(
+            key, value, use_brackets=False, read_only=not self.editable
+        )
 
     def ordered_keys(self) -> tuple[object, ...]:
         if self._ordered_keys is None:
@@ -1286,7 +1305,7 @@ class StrInspector(IterableInspector):
     @override
     def indexed_children(self) -> Iterable[IndexedChildObject]:
         for i, ch in enumerate(self.value):
-            yield IndexedChildObject(i, ord(ch))
+            yield IndexedChildObject(i, ord(ch), read_only=True)
 
 
 class PrimitiveInspector(ObjectInspector):
