@@ -15,6 +15,7 @@ add a new ADR that supersedes the old one rather than editing history.
 | [0004](0004-shared-capabilities-in-common.md) | Put the shared DAP capability contract in `common`, enforced by import-linter | Accepted |
 | [0005](0005-security-trust-model.md) | Security trust model for the debug transport and process attach | Accepted |
 | [0006](0006-adapter-session-profiles.md) | Make adapter component roles explicit with session profiles | Accepted |
+| [0007](0007-separate-adapter-and-test-session-lifecycles.md) | Keep adapter and test session lifecycles separate | Accepted |
 
 ## Writing a new ADR
 
