@@ -1,12 +1,10 @@
 # Neutral performance comparisons
 
 The standalone `benchmarks` package compares released debugpy, this checkout,
-and plain Python without importing either debugger's test harness. It implements
-the first useful comparison in
-[issue 11's incremental plan](https://github.com/microsoft/debugpy2/issues/11).
+and plain Python without importing either debugger's test harness.
 It does not change debugger behavior. The microbenchmark remains available as
-`benchmarks.compare`; `benchmarks.sessions` measures what a debugger user waits
-for across a complete session.
+`benchmarks.compare`. The `benchmarks.sessions` module measures the time a user
+waits during a complete debug session.
 
 ## Run in GitHub Actions
 

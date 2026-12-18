@@ -428,8 +428,8 @@ platform-specific corner of the codebase. The mechanism depends on version:
 Native injection remains the fallback when the remote-execution API is missing
 or scheduling raises. Set `DEBUGPY_USE_INJECTION=1` to force that backend without
 attempting remote execution. Adapter and foreground CLI requests use the same
-request-scoped owner in `common/pid_attach_session.py`; the pure #161 policy remains
-in `common/pid_attach.py`. Both candidate payloads load the stdlib-only
+request-scoped owner in `common/pid_attach_session.py`. The pure PID attach policy
+lives in `common/pid_attach.py`. Both candidate payloads load the stdlib-only
 `common/_pid_attach_gate.py` by path and claim before any debugger/native-bootstrap
 import. Withdrawal of remote generation 0 and selection of native generation 1
 are one locked transition. A consumed grant is never released, including when its

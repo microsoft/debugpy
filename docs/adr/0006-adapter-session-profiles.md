@@ -2,7 +2,6 @@
 
 - **Status:** Accepted
 - **Deciders:** debugpy v2 team
-- **Approval:** [issue #5 design approval](https://github.com/microsoft/debugpy2/issues/5#issuecomment-6820534308)
 - **Related:** [session coordination](../../src/debugpy/adapter/sessions.py),
   [component access](../../src/debugpy/adapter/components.py),
   [client startup](../../src/debugpy/adapter/clients.py),

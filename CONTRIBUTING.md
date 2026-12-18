@@ -1,9 +1,9 @@
 # Contributing to `debugpy` v2
 
-[![CI](https://github.com/microsoft/debugpy2/actions/workflows/ci.yml/badge.svg)](https://github.com/microsoft/debugpy2/actions/workflows/ci.yml)
+[![CI](https://github.com/microsoft/debugpy/actions/workflows/ci.yml/badge.svg)](https://github.com/microsoft/debugpy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 
-This guide describes development in `microsoft/debugpy2`. For an introduction to
+This guide describes development in `microsoft/debugpy`. For an introduction to
 the debugger, repository layout, and architecture, see the
 [onboarding guide](docs/onboarding.md), [CONTEXT.md](CONTEXT.md), and
 [architecture decisions](docs/adr/README.md).

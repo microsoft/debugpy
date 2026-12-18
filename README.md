@@ -2,10 +2,10 @@
 
 A from-scratch implementation of the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) for Python 3.10+, using [`sys.monitoring`](https://docs.python.org/3/library/sys.monitoring.html) (PEP 669) on Python 3.12+ for efficient, low-overhead debugging, with a `sys.settrace` fallback for Python 3.10–3.11.
 
-[![CI](https://github.com/microsoft/debugpy2/actions/workflows/ci.yml/badge.svg)](https://github.com/microsoft/debugpy2/actions/workflows/ci.yml)
+[![CI](https://github.com/microsoft/debugpy/actions/workflows/ci.yml/badge.svg)](https://github.com/microsoft/debugpy/actions/workflows/ci.yml)
 [![GitHub](https://img.shields.io/badge/license-MIT-brightgreen.svg)](LICENSE)
 
-> **Note:** This repository (`microsoft/debugpy2`) contains debugpy v2 — a ground-up
+> **Note:** This repository (`microsoft/debugpy`) contains debugpy v2, a ground-up
 > rewrite. The Python package and CLI module are still named `debugpy`. It requires
 > **Python 3.10 or later** and uses `sys.monitoring` (3.12+) or `sys.settrace`
 > (3.10–3.11) for tracing. It is not a drop-in replacement for debugpy v1.

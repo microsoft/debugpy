@@ -9,7 +9,7 @@ ASD-STE100 is a controlled-language standard built by the aerospace and defense 
 
 This skill applies that discipline to English that a person will read. Use it to make chat replies, explanations, procedures, and other human-facing text clear and direct. The goal is understanding, not shorter text.
 
-Use this skill only for content intended for a human reader. Do not apply it to agent-only prompts, tool descriptions, handoffs, or other text written only for another agent. Follow debugpy2's repository and formatting instructions. Preserve exact debugger terms, API names, command syntax, and version or platform qualifications.
+Use this skill only for content intended for a human reader. Do not apply it to agent-only prompts, tool descriptions, handoffs, or other text written only for another agent. Follow the repository's instructions and formatting rules. Preserve exact debugger terms, API names, command syntax, and version or platform qualifications.
 
 This skill was ported from [microsoft/pyrx at `2638a82785cf26c6490ca4cb163788981b282533`](https://github.com/microsoft/pyrx/tree/2638a82785cf26c6490ca4cb163788981b282533/.github/skills/asd-ste100). The Pyrx version adapts [danyuchn/asd-ste100-skill](https://github.com/danyuchn/asd-ste100-skill/tree/c5026c9e262e62bf8c500a46a195a92b2469765f) by Dustin Yuchen Teng. See the [MIT license](LICENSE).
 

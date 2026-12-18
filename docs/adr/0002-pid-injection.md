@@ -35,7 +35,7 @@ On Windows the supplied PID may be a *launcher stub* (e.g. a venv `python.exe`
 shim); injection resolves and returns the **actual** interpreter PID, which may
 differ from the input. On POSIX the input PID is always returned.
 
-### Coordinated recovery after remote scheduling (#163)
+### Coordinated recovery after remote scheduling
 
 The adapter request or foreground PID CLI owns one attempt, not a general retry
 service. `common.pid_attach` remains a pure policy seam. Its adjacent

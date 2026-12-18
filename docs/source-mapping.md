@@ -1,6 +1,6 @@
 # Generated-source mapping
 
-debugpy2 supports the **custom** `setSourceMap` request. It is not a standard DAP
+debugpy supports the **custom** `setSourceMap` request. It is not a standard DAP
 request, a launch option, or an automatically discovered source map. Clients and
 integrations must explicitly send it after the launch/attach `initialized` event,
 during configuration or while the session is running. Existing editor and

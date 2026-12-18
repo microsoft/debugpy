@@ -22,8 +22,8 @@ expressions entered in the console still return their value.
 
 Without a selected frame, evaluation uses the active `__main__` module's globals.
 Console imports and assignments persist there across requests, including
-assignments made before an error. This preserves debugpy2's no-frame console
-behavior; it does not select an arbitrary paused frame or its locals.
+assignments made before an error. This preserves the existing no-frame console
+behavior. Evaluation does not select an arbitrary paused frame or use its locals.
 
 ## Selected-frame execution context
 

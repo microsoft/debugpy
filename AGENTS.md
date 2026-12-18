@@ -2,7 +2,7 @@
 
 ## Repository context
 
-This is `microsoft/debugpy2`, the from-scratch debugpy v2 implementation. The
+This is `microsoft/debugpy`, the from-scratch debugpy v2 implementation. The
 Python package and CLI module are still named `debugpy`. Do not assume the
 debugpy v1 / vendored `pydevd` architecture applies here.
 

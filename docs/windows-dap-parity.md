@@ -1,20 +1,19 @@
 # Windows DAP behavior parity
 
-This is the bounded functional comparison from
-[issue 337](https://github.com/microsoft/debugpy2/issues/337). It compares
-observable DAP behavior, not timing or the public issue backlog.
+This comparison covers observable DAP behavior on Windows. It does not cover
+timing or the public issue backlog.
 
 ## Tested configuration
 
 - Windows 11 build 26300, AMD64; the same CPython 3.14.6 x64 (MSC v.1944)
   executable ran both debuggers.
-- Clean source checkouts: debugpy2 `0792b90c94ad51652b124594c543480709f7ae72`
+- Clean source checkouts: debugpy v2 `0792b90c94ad51652b124594c543480709f7ae72`
   (reports version `2`) and debugpy v1.8.22
   `e2208059db34fa1055c809ff0b303ae1cf1868d7`.
 - Both debuggers used their defaults, with `justMyCode: true` and
   `subProcess: false`. Live debuggee inspection confirmed the selected
-  interpreter and source package, debugpy2's `MonitoringEngine` with active
-  `debugpy` monitoring events, and upstream's active `pydevd` monitoring tool.
+  interpreter and source package, debugpy v2's `MonitoringEngine` with active
+  `debugpy` monitoring events, and debugpy v1's active `pydevd` monitoring tool.
 - Launch used `internalConsole`; socket attach used the debugger's native
   `listen(("127.0.0.1", 0))` followed by `wait_for_client()` in an owned process.
   No editor or attach-to-PID was involved.
@@ -154,14 +153,14 @@ raise_it()
 | Case | Classification | Observations on the tested pins |
 |---|---|---|
 | Launch, breakpoint, locals, continue | Equivalent | Verified line 4; same stopped frame, values, stdout, exit 0 and DAP shutdown. |
-| Native socket detach and reattach | Equivalent lifecycle; intentional wire and diagnostic differences | On both legs the same process stopped at lines 6 and 9 with `value` 7 and 12, survived the first disconnect, and printed `after reattach: 12` before exiting 0. debugpy2 additionally sent `continued` before `terminated` during detach; the [DAP protocol](https://microsoft.github.io/debug-adapter-protocol/specification#Events_Continued) does not require the redundant event when resumption is implied. Upstream also emitted its frozen-module warning on attach. |
-| Launch and socket attach, `next` then caught exception | Equivalent stops, live stack, locals, and exit; confirmed exception-details mismatch | Both landed at lines 4, 5 and 7 with the same caller, locals, exception type/message and normal output. Both delivered `terminated` on attach without a DAP `exited`; the owned process exited 0. `exceptionInfo.details.stackTrace` omits the fixture caller on debugpy2. |
-| Raised-only launch | Confirmed mismatch, [issue 348](https://github.com/microsoft/debugpy2/issues/348) | The live stack has `raise_it:3` and `<module>:8` on both pins. The debugpy2 exception details have only `raise_it:3`; upstream also has `<module>:8` and the trailing exception summary. Both printed `handled` and exited 0. |
+| Native socket detach and reattach | Equivalent lifecycle with intentional wire and diagnostic differences | In both runs, the debuggee stopped at lines 6 and 9 with `value` 7 and 12. It survived the first disconnect and printed `after reattach: 12` before exiting 0. During detach, debugpy v2 also sent `continued` before `terminated`. The [DAP protocol](https://microsoft.github.io/debug-adapter-protocol/specification#Events_Continued) does not require the redundant event when resumption is implied. On attach, debugpy v1 also emitted its frozen-module warning. |
+| Launch and socket attach, `next` then caught exception | Equivalent stops, live stack, locals, and exit with an exception-details mismatch | Both landed at lines 4, 5 and 7 with the same caller, locals, exception type/message and normal output. Both delivered `terminated` on attach without a DAP `exited` event. The owned process exited 0. In debugpy v2, `exceptionInfo.details.stackTrace` omitted the fixture caller. |
+| Raised-only launch | Confirmed mismatch | The live stack has `raise_it:3` and `<module>:8` on both pins. In debugpy v2, the exception details show only `raise_it:3`. In debugpy v1, they also show `<module>:8` and the trailing exception summary. Both printed `handled` and exited 0. |
 | Forced tracing backends, other interpreters/platforms, editor and PID attach | Not run | Outside this initial matrix. |
 
-During the caught exception stop, debugpy2's display text used
-`builtins.ValueError`, while upstream used `ValueError`; the `exceptionInfo`
-type and message agreed. Record the raw spelling, but compare the Python type
+During the caught exception stop, debugpy v2 displayed `builtins.ValueError`
+and debugpy v1 displayed `ValueError`. The `exceptionInfo` type and message agreed.
+Record the raw spelling, but compare the Python type
 separately. Compare breakpoint IDs only against the registration in their own
 session. Request IDs, process IDs, ports, and elapsed times are evidence, not
 parity assertions. All completed pairs verified owned cleanup. Keep raw DAP
@@ -169,15 +168,14 @@ transcripts, debugger logs, loaded paths, and host process receipts private.
 
 ### Raised-only follow-up after the caller-frame fix
 
-After [PR 357](https://github.com/microsoft/debugpy2/pull/357) fixed
-[issue 348](https://github.com/microsoft/debugpy2/issues/348), only the
-raised-only launch case was rerun. The debugpy2 pin was
-`2da3f0eea0aecf1835247dd44d856dca8ae2fa0b`; the reference pin, interpreter,
-default backends and fixture stayed the same. To replay this follow-up, use
-that debugpy2 pin with the raised-only recipe above.
+The follow-up covered only the raised-only launch case with debugpy v2 at
+`2da3f0eea0aecf1835247dd44d856dca8ae2fa0b`. The debugpy v1 pin, interpreter,
+default backends, and fixture stayed the same. To replay this follow-up, use
+the debugpy v2 pin with the raised-only recipe above.
 
 Both `exceptionInfo.details.stackTrace` responses include `<module>:8` and
-`raise_it:3`. debugpy2 lists the caller first; upstream lists the raising
-frame first and appends a final `ValueError: case:7` line that debugpy2 omits.
+`raise_it:3`. The debugpy v2 response lists the caller first. The debugpy v1
+response lists the raising frame first and includes a final `ValueError: case:7`
+line that debugpy v2 omits.
 Both report the same live stack and exception type/message, print `handled`,
 and exit 0. Owned cleanup was verified for both. No other case was rerun.

@@ -734,7 +734,13 @@ Two critical issues when injecting into Python processes on Windows:
 - Exclusivity is not a fast-restart mechanism: accepted connections and TCP shutdown state can prevent rebinding even after the listener closes. Close accepted sockets and their file wrappers, prefer fresh ephemeral ports for internal channels, and surface a bind error or use a bounded retry where appropriate without weakening exclusivity.
 - A process can still occupy an endpoint before debugpy starts. Exclusive binding makes debugpy fail on a conflicting exact endpoint rather than silently sharing it; it does not replace peer authentication.
 - Regression tests must bind debugpy to a nonzero fixed port and use a raw competing socket with `SO_REUSEADDR`, in both startup orders. Starting only on port `0` misses the original vulnerable branch; using a second `create_server()` can mask it because that socket also requests exclusivity.
-- For distinct-address same-port tests, do not substitute `0.0.0.0` for `127.0.0.2` on macOS: `0.0.0.0` overlaps all IPv4 interfaces, and XNU's ephemeral port allocation for `127.0.0.1:0` ignores flows on other interfaces while `0.0.0.0:<port>` rejects them in Skywalk (`netns_global_non_wild`) with intermittent `EADDRINUSE` (`#435`). Probe bindability of non-overlapping loopback addresses (`127.0.0.1`, `127.0.0.2`) and skip only that case when unavailable.
+- For distinct-address same-port tests on macOS, do not substitute `0.0.0.0`
+  for `127.0.0.2`. The wildcard `0.0.0.0` overlaps every IPv4 interface.
+  XNU's ephemeral port allocation for `127.0.0.1:0` ignores flows on other
+  interfaces. A bind to `0.0.0.0:<port>` checks those flows in Skywalk
+  (`netns_global_non_wild`) and can fail intermittently with `EADDRINUSE`.
+  Check whether both non-overlapping loopback addresses (`127.0.0.1` and
+  `127.0.0.2`) can bind. Skip only that case if either address is unavailable.
 - Reference: [Microsoft socket ownership and reuse guidance](https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse).
 
 ## Generator/Coroutine Stepping
