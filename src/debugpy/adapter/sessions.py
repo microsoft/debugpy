@@ -264,10 +264,16 @@ class Session(util.Observable):
                         break
                     for conn in conns:
                         if not conn.can_signal_reported_pid:
+                            # Close the connection instead, so that the adapter doesn't
+                            # keep waiting for it to disconnect before it can exit.
                             log.warning(
-                                "Not killing {0}, because it couldn't be verified that its process owns the server connection.",
+                                "Not killing {0}, because its PID couldn't be verified; closing the connection instead.",
                                 conn,
                             )
+                            try:
+                                conn.channel.close()
+                            except Exception:
+                                log.swallow_exception("Failed to close {0}", conn)
                             pids_killed.add(conn.pid)
                             continue
                         log.info("Killing {0}", conn)

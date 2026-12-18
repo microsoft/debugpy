@@ -198,12 +198,20 @@ def test_finalize_kills_only_processes_that_own_server_connection(
     monkeypatch.setattr(servers, "stop_serving", lambda: None)
     monkeypatch.setattr(servers, "dont_wait_for_first_connection", lambda: None)
 
+    class DummyChannel:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
     class DummyConn:
         can_signal_reported_pid = servers.Connection.can_signal_reported_pid
 
         def __init__(self, pid, peer_socket_inode):
             self.pid = pid
             self.peer_socket_inode = peer_socket_inode
+            self.channel = DummyChannel()
 
         def __str__(self):
             return f"Server[pid={self.pid}]"
@@ -227,8 +235,9 @@ def test_finalize_kills_only_processes_that_own_server_connection(
         DummyConn(4000, 444),
         # Its end of the connection couldn't be found.
         DummyConn(5000, None),
-        # Process groups.
+        # All processes of the user, and the adapter's own process group.
         DummyConn(-1, 666),
+        DummyConn(0, 777),
     ]
     monkeypatch.setattr(servers, "connections", lambda: conns)
 
@@ -238,9 +247,15 @@ def test_finalize_kills_only_processes_that_own_server_connection(
     session.finalize("test")
 
     if platform == "linux":
-        assert sorted(killed) == [2000, 3000]
+        expected_killed = [2000, 3000]
     elif platform in ("win32", "darwin"):
-        assert sorted(killed) == [-1, 2000, 3000, 4000, 5000]
+        expected_killed = [2000, 3000, 4000, 5000]
     else:
         # The reported PID can't be verified on other platforms.
-        assert killed == []
+        expected_killed = []
+    assert sorted(killed) == expected_killed
+    # Connections that weren't killed are closed, so that the adapter can exit
+    # without waiting for those processes to exit on their own.
+    assert sorted(conn.pid for conn in conns if conn.channel.closed) == sorted(
+        conn.pid for conn in conns if conn.pid not in expected_killed
+    )

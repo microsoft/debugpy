@@ -193,11 +193,15 @@ class Connection(object):
     def can_signal_reported_pid(self) -> bool:
         """Whether the adapter may send a signal to the PID reported by this server.
 
-        The PID is self-reported. On Windows and macOS, other users can't read the
-        access token from process command lines, so the token is enough to trust it.
-        Elsewhere, only trust it if that process is the one holding the server's end
-        of this connection, which can currently only be verified on Linux.
+        The PID is self-reported. Non-positive PIDs are never trusted, since they
+        designate process groups or all processes of the user. On Windows and macOS,
+        other users can't read the access token from process command lines, so the
+        token is enough to trust the PID. Elsewhere, only trust it if that process is
+        the one holding the server's end of this connection, which can currently
+        only be verified on Linux.
         """
+        if self.pid is None or self.pid <= 0:
+            return False
         if sys.platform in ("win32", "darwin"):
             return True
         return (
