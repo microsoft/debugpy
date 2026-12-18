@@ -8,6 +8,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 import pytest
 
@@ -119,64 +120,126 @@ def _proc_net_addr(host, port):
     return "".join("%08X" % w for w in words) + ":%04X" % port
 
 
+def _proc_net_entry(local, remote, st, uid, inode):
+    return "0: %s %s %s 0:0 0:0 0 %d 0 %d\n" % (
+        _proc_net_addr(*local),
+        _proc_net_addr(*remote),
+        st,
+        uid,
+        inode,
+    )
+
+
+_PROC_NET_HEADER = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+
+
+class FakePeerSocket:
+    def __init__(self, local, peer):
+        self.local = local
+        self.peer = peer
+
+    def getsockname(self):
+        return self.local
+
+    def getpeername(self):
+        return self.peer
+
+
+@pytest.mark.parametrize("peer_state", ["01", "05", "08"])
 @pytest.mark.parametrize("peer_family", ["ipv4", "ipv4_mapped"])
-def test_get_peer_socket_info_finds_other_end_of_connection(monkeypatch, peer_family):
+def test_get_peer_socket_info_finds_other_end_of_connection(
+    monkeypatch, peer_family, peer_state
+):
     server_addr = ("127.0.0.1", 5678)
     peer_addr = ("127.0.0.1", 40000)
-
-    def entry(local, remote, st, uid, inode):
-        return "0: %s %s %s 0:0 0:0 0 %d 0 %d\n" % (
-            _proc_net_addr(*local),
-            _proc_net_addr(*remote),
-            st,
-            uid,
-            inode,
-        )
-
-    header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
     files = {
-        "/proc/net/tcp": header
+        "/proc/net/tcp": _PROC_NET_HEADER
         # The adapter's own end of the connection.
-        + entry(server_addr, peer_addr, "01", 1000, 111)
+        + _proc_net_entry(server_addr, peer_addr, "01", 1000, 111)
         # A stale TIME_WAIT entry for the same endpoints.
-        + entry(peer_addr, server_addr, "06", 0, 0)
-        # The server's end of the connection.
-        + entry(peer_addr, server_addr, "01", 1001, 222),
-        "/proc/net/tcp6": header,
+        + _proc_net_entry(peer_addr, server_addr, "06", 0, 0)
+        # The server's end of the connection, which can also be closing already,
+        # e.g. after shutdown(SHUT_WR).
+        + _proc_net_entry(peer_addr, server_addr, peer_state, 1001, 222),
+        "/proc/net/tcp6": _PROC_NET_HEADER,
     }
-
-    class FakeSocket:
-        def getsockname(self):
-            if peer_family == "ipv4_mapped":
-                return ("::ffff:" + server_addr[0], server_addr[1], 0, 0)
-            return server_addr
-
-        def getpeername(self):
-            if peer_family == "ipv4_mapped":
-                return ("::ffff:" + peer_addr[0], peer_addr[1], 0, 0)
-            return peer_addr
+    if peer_family == "ipv4_mapped":
+        sock = FakePeerSocket(
+            ("::ffff:" + server_addr[0], server_addr[1], 0, 0),
+            ("::ffff:" + peer_addr[0], peer_addr[1], 0, 0),
+        )
+    else:
+        sock = FakePeerSocket(server_addr, peer_addr)
 
     monkeypatch.setattr(servers.sys, "platform", "linux")
     monkeypatch.setattr(
         servers, "open", lambda path: io.StringIO(files[path]), raising=False
     )
-    assert servers._get_peer_socket_info(FakeSocket()) == (222, 1001)
+    assert servers._get_peer_socket_info(sock) == (222, 1001)
+
+
+@pytest.mark.parametrize(
+    "peer_host, peer_entry, expected",
+    [
+        # No process holds the other end anymore, and its UID is then reported as 0.
+        ("127.0.0.1", ("05", 0, 0), (None, -1)),
+        # The other end of a loopback connection isn't listed.
+        ("127.0.0.1", None, (None, -1)),
+        # The other end of a non-loopback connection can be on another host.
+        ("192.0.2.1", None, (None, None)),
+    ],
+)
+def test_get_peer_socket_info_of_closed_or_missing_peer(
+    monkeypatch, peer_host, peer_entry, expected
+):
+    server_addr = ("127.0.0.1", 5678)
+    peer_addr = (peer_host, 40000)
+    tcp = _PROC_NET_HEADER + _proc_net_entry(server_addr, peer_addr, "08", 1000, 111)
+    if peer_entry is not None:
+        tcp += _proc_net_entry(peer_addr, server_addr, *peer_entry)
+    files = {"/proc/net/tcp": tcp, "/proc/net/tcp6": _PROC_NET_HEADER}
+
+    monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(
+        servers, "open", lambda path: io.StringIO(files[path]), raising=False
+    )
+    assert servers._get_peer_socket_info(FakePeerSocket(server_addr, peer_addr)) == expected
+
+
+def test_get_peer_socket_info_without_proc_net_tcp(monkeypatch):
+    # E.g. on WSL1, where /proc/net/tcp[6] are empty.
+    monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(
+        servers, "open", lambda path: io.StringIO(_PROC_NET_HEADER), raising=False
+    )
+    sock = FakePeerSocket(("127.0.0.1", 5678), ("127.0.0.1", 40000))
+    assert servers._get_peer_socket_info(sock) == (None, None)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
-def test_process_has_socket_of_real_connection():
+@pytest.mark.parametrize("client_action", ["none", "shutdown", "close"])
+def test_get_peer_socket_info_of_real_connection(client_action):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     client = socket.create_connection(listener.getsockname())
     sock, _ = listener.accept()
     try:
+        client_inode = os.fstat(client.fileno()).st_ino
+        if client_action == "shutdown":
+            client.shutdown(socket.SHUT_WR)
+        elif client_action == "close":
+            client.close()
+        time.sleep(0.1)
+
         inode, uid = servers._get_peer_socket_info(sock)
-        assert inode == os.fstat(client.fileno()).st_ino
-        assert uid == os.geteuid()
-        assert servers._process_has_socket(os.getpid(), inode)
-        assert not servers._process_has_socket(os.getppid(), inode)
-        assert not servers._process_has_socket(-1, inode)
+        if client_action == "close":
+            assert (inode, uid) == (None, -1)
+        else:
+            assert (inode, uid) == (client_inode, os.geteuid())
+            assert servers._process_has_socket(os.getpid(), inode)
+            assert not servers._process_has_socket(os.getppid(), inode)
+            assert not servers._process_has_socket(-1, inode)
     finally:
         sock.close()
         client.close()
@@ -206,7 +269,7 @@ def _connection_from(peer_uid, token):
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 @pytest.mark.parametrize("token", ["token", None])
-@pytest.mark.parametrize("peer_uid", [1000, 0, None, 1001])
+@pytest.mark.parametrize("peer_uid", [1000, 0, None, 1001, -1])
 def test_authenticate_rejects_servers_of_other_users(
     monkeypatch, platform, token, peer_uid
 ):
@@ -217,7 +280,7 @@ def test_authenticate_rejects_servers_of_other_users(
     monkeypatch.setattr(servers, "_injected_server_uids", set())
     conn = _connection_from(peer_uid, token)
 
-    if token is not None and platform == "linux" and peer_uid == 1001:
+    if token is not None and platform == "linux" and peer_uid in (1001, -1):
         # Rejected before anything is sent to the server.
         with pytest.raises(RuntimeError):
             conn.authenticate()

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import socket
 import struct
@@ -227,16 +228,18 @@ class Connection(object):
         # so also require a local server to run as the same user as the adapter, or as
         # root, or as the owner of a process that the adapter injected it into. Check
         # that before sending anything to the server.
-        if sys.platform == "linux" and self.peer_uid not in (
-            None,
-            0,
-            os.geteuid(),
-            *_injected_server_uids,
-        ):
-            self.channel.close()
-            raise RuntimeError(
-                f"Server runs as a different user (UID {self.peer_uid}); server not authorized."
-            )
+        if sys.platform == "linux" and self.peer_uid is not None:
+            with _lock:
+                allowed = (
+                    self.peer_uid in (0, os.geteuid())
+                    or self.peer_uid in _injected_server_uids
+                )
+            if not allowed:
+                self.channel.close()
+                user = "an unknown user" if self.peer_uid < 0 else f"UID {self.peer_uid}"
+                raise RuntimeError(
+                    f"Server runs as {user}, which isn't allowed; server not authorized."
+                )
         auth = self.channel.request(
             "pydevdAuthorize", {"debugServerAccessToken": access_token}
         )
@@ -469,7 +472,10 @@ class Server(components.Component):
 def _get_peer_socket_info(sock) -> tuple[int | None, int | None]:
     """On Linux, returns the inode and the owner UID of the socket at the other end
     of a local TCP connection, as recorded by the kernel in /proc/net/tcp[6].
-    Returns (None, None) if they can't be determined, or on other platforms.
+
+    Returns (None, None) if they can't be determined, or on other platforms. Returns
+    (None, -1) if the other end is on this host, but no process holds its socket
+    anymore, so whoever is behind it can't be identified.
     """
     if sys.platform != "linux":
         return None, None
@@ -498,26 +504,43 @@ def _get_peer_socket_info(sock) -> tuple[int | None, int | None]:
     try:
         local = from_sockaddr(sock.getsockname())
         peer = from_sockaddr(sock.getpeername())
-        found = set()
-        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-            try:
-                with open(path) as f:
-                    lines = f.readlines()[1:]
-            except OSError:
-                continue
-            for line in lines:
-                # sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
-                fields = line.split()
-                # Look for the other end of this connection: same endpoints, but
-                # swapped. Only consider established connections (st == 01).
-                if (
-                    len(fields) > 9
-                    and fields[3] == "01"
-                    and from_proc(fields[1]) == peer
-                    and from_proc(fields[2]) == local
-                ):
-                    found.add((int(fields[9]), int(fields[7])))
-        return found.pop() if len(found) == 1 else (None, None)
+        peer_is_loopback = ipaddress.ip_address(peer[0]).is_loopback
+        # Try twice, since /proc/net/tcp[6] isn't read atomically.
+        for _ in range(2):
+            listed = False
+            found = set()
+            for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+                try:
+                    with open(path) as f:
+                        lines = f.readlines()[1:]
+                except OSError:
+                    continue
+                for line in lines:
+                    # sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+                    fields = line.split()
+                    if len(fields) <= 9:
+                        continue
+                    listed = True
+                    # Look for the other end of this connection: same endpoints, but
+                    # swapped, in a state where it is connected or closing, but not yet
+                    # in TIME_WAIT: ESTABLISHED, FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT,
+                    # LAST_ACK or CLOSING.
+                    if (
+                        fields[3] in ("01", "04", "05", "08", "09", "0B")
+                        and from_proc(fields[1]) == peer
+                        and from_proc(fields[2]) == local
+                    ):
+                        found.add((int(fields[9]), int(fields[7])))
+            if len(found) == 1:
+                inode, uid = found.pop()
+                # An inode of 0 means that no process holds that socket anymore, and
+                # its UID is then not reliable.
+                return (inode, uid) if inode else (None, -1)
+            if not (listed and peer_is_loopback):
+                return None, None
+        # The other end of a loopback connection is on this host, and in the same
+        # network namespace, so it should have been listed if it were still open.
+        return None, -1
     except Exception:
         log.swallow_exception("Failed to find the peer socket of {0!r}", sock, level="info")
         return None, None
@@ -639,7 +662,9 @@ def inject(pid, debugpy_args, on_output):
                     if line.startswith("Uid:"):
                         # Real, effective, saved and filesystem UIDs. Sockets are owned
                         # by the latter.
-                        _injected_server_uids.add(int(line.split()[4]))
+                        with _lock:
+                            _injected_server_uids.add(int(line.split()[4]))
+                        break
         except Exception:
             log.swallow_exception("Failed to get the UID of process {0}", pid, level="info")
 
