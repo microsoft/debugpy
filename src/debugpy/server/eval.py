@@ -29,6 +29,7 @@ from debugpy.server.errors import DebugpyServerError
 from debugpy.server.inspect.children import (
     ChildObject,
     CustomInspector,
+    IterableInspector,
     MappingInspector,
     NumpyInspector,
     ObjectInspector,
@@ -205,6 +206,7 @@ class Value(VariableContainer):
         )
         self._show_length_override: bool | None = show_length
         self._mapping_keys_cache: tuple[DictKeyOrder, tuple[object, ...]] | None = None
+        self._mapping_name_format: ValueFormat | None = None
 
     def _dict_key_order(self) -> DictKeyOrder:
         if self._dict_key_order_override is not None:
@@ -391,6 +393,8 @@ class Value(VariableContainer):
         inspector = self._inspector(
             dict_key_order=dict_key_order, ordered_keys=cached_keys
         )
+        if isinstance(inspector, MappingInspector) and "indexed" in filter:
+            self._mapping_name_format = name_format
 
         def make_variable(child: ChildObject | range) -> Variable:
             if isinstance(child, range):
@@ -590,8 +594,44 @@ class Value(VariableContainer):
             raise DebugpyServerError(
                 "Pandas inspection children are read-only; use an explicit expression."
             )
+        bracketed = name.startswith("[") and name.endswith("]")
+        mapping_key = None
+        matched_mapping_key = False
+        if isinstance(inspector, MappingInspector) and not bracketed:
+            matches = inspector.matching_keys(
+                name, format, name_format=self._mapping_name_format
+            )
+            if matches:
+                if not inspector.editable:
+                    raise DebugpyServerError(
+                        "Collection inspection children are read-only."
+                    )
+                if len(matches) > 1:
+                    raise DebugpyServerError("Ambiguous mapping child name.")
+                mapping_key = matches[0]
+                matched_mapping_key = True
+        if (
+            isinstance(inspector, MappingInspector)
+            and not inspector.editable
+            and bracketed
+        ) or (
+            isinstance(inspector, IterableInspector)
+            and not inspector.editable
+            and (
+                bracketed
+                or (
+                    name.startswith("0x")
+                    and bool(name[2:])
+                    and all(char in "0123456789abcdefABCDEF" for char in name[2:])
+                )
+            )
+        ):
+            raise DebugpyServerError("Collection inspection children are read-only.")
         value = self.frame.evaluate(value_expr)
-        if name.startswith("[") and name.endswith("]"):
+        if matched_mapping_key:
+            self.value[mapping_key] = value
+            result = self.value[mapping_key]
+        elif bracketed:
             key_expr = name[1:-1]
             key = self.frame.evaluate(key_expr)
             self.value[key] = value

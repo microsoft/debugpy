@@ -239,6 +239,14 @@ frames. See [configuration, supported edits, and reload limits](docs/auto-reload
 | Source references | ✅ | Retrieve and set breakpoints in unmapped files and available in-memory Python |
 | Loaded sources | ✅ | Enumerate observed sources and refresh source availability |
 
+Collection inspection dispatches on `collections.abc.Mapping` and `Iterable`.
+Mappings expose their keys and values; sequences expose indexable children.
+Finite non-indexable collections, including sets and dictionary views, expose
+their elements as read-only children. Their evaluation expressions use
+`list(value)[index]`; unsized iterables do not advertise an evaluation expression.
+Immutable mappings and sequences remain read-only as well; `memoryview` children
+are editable only when the view is writable.
+
 #### Dictionary key ordering
 
 Launch and attach configurations accept `"dictKeyOrder"` with values
