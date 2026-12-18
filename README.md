@@ -752,6 +752,8 @@ To wait until the client attaches before running your code, use the `--wait-for-
 ```console
 python -m debugpy --listen localhost:5678 --wait-for-client myfile.py
 ```
+
+If you use uv, see [Debug Python programs that run with uv](docs/debug-with-uv.md).
 The hostname passed to `--listen` specifies the interface on which the debug adapter will be listening for connections from DAP clients. It can be omitted, with only the port number specified:
 ```console
 python -m debugpy --listen 5678 ...
