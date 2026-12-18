@@ -67,6 +67,9 @@ def log_to(__path: str | typing.TextIO) -> None:
 
     The directory must already exist. Several log files are generated,
     one for every process involved in the debug session.
+
+    Must be called before configure(), listen() or connect(), because
+    they start logging. Calling it afterwards raises RuntimeError.
     """
 
 

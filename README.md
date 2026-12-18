@@ -160,6 +160,7 @@ When using the API, the same can be done with `debugpy.log_to()`:
 debugpy.log_to('path/to/logs')
 debugpy.listen(...)
 ```
+`debugpy.log_to()` must be called before `debugpy.configure()`, `debugpy.listen()` or `debugpy.connect()`.
 
 In both cases, the environment variable `DEBUGPY_LOG_DIR` can also be set to the same effect.
 
