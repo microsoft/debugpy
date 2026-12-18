@@ -340,6 +340,9 @@ class Target:
             raise
 
     def alive(self):
+        return self.liveness_failure() is None
+
+    def liveness_failure(self):
         try:
             identity = (
                 windows_identity(self.kernel, self.handle)
@@ -350,9 +353,11 @@ class Target:
                     else process_identity(self.pid)
                 )
             )
-            return identity == self.identity
-        except (OSError, ValueError):
-            return False
+        except (OSError, ValueError) as exc:
+            return "{}: {}".format(type(exc).__name__, exc)
+        if identity != self.identity:
+            return "process identity changed"
+        return None
 
     def close(self):
         if self.handle is not None:

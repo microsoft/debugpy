@@ -50,7 +50,8 @@ def orchestration(monkeypatch, tmp_path, request):
         SimpleNamespace(mkstemp=partial(tempfile.mkstemp, dir=tmp_path)),
     )
     workers, initialized, descriptors = [], [], []
-    started = time.monotonic()
+    # Keep IPC deadlines near the real clock, but make whole-second offsets exact.
+    started = round(time.monotonic(), 0)
     clock = SimpleNamespace(now=started)
     state = SimpleNamespace(
         scenario="delayed",
@@ -341,7 +342,37 @@ def test_owned_cleanup_retries_delete_pending_within_remaining_budget(
     assert not script.exists()
 
 
-def test_target_death_drains_and_redacts_worker_output(orchestration, monkeypatch):
+@pytest.mark.parametrize(
+    "observed, error, expected",
+    [
+        (["linux", "123:456"], None, None),
+        (["linux", "321:456"], None, "process identity changed"),
+        (None, ProcessLookupError("PID attach target has exited"), "has exited"),
+        (None, FileNotFoundError("stat unavailable"), "stat unavailable"),
+    ],
+)
+def test_linux_target_liveness_diagnostic(monkeypatch, observed, error, expected):
+    target = object.__new__(gate.Target)
+    target.handle = None
+    target.directory = 1
+    target.identity = ["linux", "123:456"]
+    monkeypatch.setattr(
+        gate, "_linux_identity", Mock(return_value=observed, side_effect=error)
+    )
+
+    reason = target.liveness_failure()
+
+    assert target.alive() == (expected is None)
+    if expected is None:
+        assert reason is None
+    else:
+        assert expected in reason
+
+
+@pytest.mark.parametrize("linux_lldb", [False, True])
+def test_target_death_drains_and_redacts_worker_output(
+    orchestration, monkeypatch, linux_lldb
+):
     attachment = orchestration.attachment
     secret = "adapter-secret-token-for-redaction"
     attachment.setup["adapter_access_token"] = secret
@@ -369,7 +400,20 @@ def test_target_death_drains_and_redacts_worker_output(orchestration, monkeypatc
     monkeypatch.setattr(
         attachment, "_dispatch", lambda: setattr(attachment, "worker", worker)
     )
-    monkeypatch.setattr(attachment.attempt.target, "alive", lambda: False)
+    if linux_lldb:
+        attachment.attempt.owner = "adapter"
+        attachment.attempt.backend = "native"
+        attachment.linux_attach_prefer_lldb = True
+        monkeypatch.setattr(attach_to_pid, "sys", SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(
+            attachment.attempt.target,
+            "liveness_failure",
+            lambda: "identity read failed",
+        )
+        info = Mock(wraps=attach_to_pid.log.info)
+        monkeypatch.setattr(attach_to_pid.log, "info", info)
+    else:
+        monkeypatch.setattr(attachment.attempt.target, "alive", lambda: False)
 
     with pytest.raises(RuntimeError) as raised:
         attachment.run()
@@ -381,6 +425,16 @@ def test_target_death_drains_and_redacts_worker_output(orchestration, monkeypatc
     assert control_secret not in message
     assert message.count("PID attach helper output:") == 1
     assert len(polls) == 2
+    if linux_lldb:
+        diagnostic = next(
+            template.format(*args)
+            for (template, *args), _ in info.call_args_list
+            if template.startswith("Native LLDB attach PID")
+        )
+        assert "admitted=False, receipt confirmed=False" in diagnostic
+        assert "remaining budget (s)=15.0, liveness failure=identity read failed" in (
+            diagnostic
+        )
 
 
 def test_fixed_worker_preserves_explicit_caller_xoptions(monkeypatch):

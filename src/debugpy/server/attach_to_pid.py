@@ -503,13 +503,42 @@ class Attachment:
             self._record_worker_output()
 
     def run(self):
+        trace_lldb = (
+            self.attempt.owner == "adapter"
+            and sys.platform.startswith("linux")
+            and self.linux_attach_prefer_lldb
+        )
+        last_phase = None
         try:
             self._dispatch()
             while True:
                 state = self.attempt.snapshot()
                 if self._cancelled.is_set() or state["closed"]:
                     raise RuntimeError(self.attempt.cancel())
-                if not self.attempt.target.alive():
+                worker_state = state["workers"].get(self.attempt.backend, {})
+                result = worker_state.get("worker_result")
+                if trace_lldb and self.attempt.backend == "native":
+                    reason = self.attempt.target.liveness_failure()
+                    alive = reason is None
+                    phase = (
+                        result.get("ok") if result is not None else None,
+                        state["admitted"] is not None,
+                        state["confirmed"],
+                    )
+                    if phase != last_phase or not alive:
+                        log.info(
+                            "Native LLDB attach PID {0}: worker result ok={1}, "
+                            "admitted={2}, receipt confirmed={3}, "
+                            "remaining budget (s)={4}, liveness failure={5}",
+                            self.pid,
+                            *phase,
+                            self.attempt.remaining(),
+                            reason,
+                        )
+                        last_phase = phase
+                else:
+                    alive = self.attempt.target.alive()
+                if not alive:
                     self._drain_worker_output()
                     raise ProcessLookupError(
                         "PID attach target exited or changed identity"
@@ -527,8 +556,6 @@ class Attachment:
                         "{} connection.".format(self.attempt.backend)
                     )
                     return self.result
-                worker_state = state["workers"].get(self.attempt.backend, {})
-                result = worker_state.get("worker_result")
                 if self.worker.poll() and self._observed is None:
                     self._record_worker_output()
                     self._observed = result or {

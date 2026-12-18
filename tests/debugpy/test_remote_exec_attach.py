@@ -18,7 +18,7 @@ import venv
 import debugpy
 import pytest
 
-from debugpy.common import log
+from debugpy.common import log, messaging
 from tests import debug, timeline
 from tests.debug import targets
 from tests.patterns import some
@@ -693,8 +693,37 @@ def test_attach_pid_linux_lldb_breakpoint(pyfile, target, tmp_path, entry_point)
             session.spawn_adapter.env["DEBUGPY_USE_INJECTION"] = "1"
             session.spawn_adapter.env["PATH"] = str(lldb_only_bin)
 
-            with session.attach_pid(target(code_to_debug), wait=False):
-                session.set_breakpoints(code_to_debug, ["bp"])
+            try:
+                # Start the bounded loop only after attach and breakpoint setup.
+                with session.attach_pid(target(code_to_debug), wait=True):
+                    session.set_breakpoints(code_to_debug, ["bp"])
+            except messaging.MessageHandlingError:
+                # Observe the owned child without reaping it before Session cleanup.
+                pid = session.debuggee.pid
+                try:
+                    status = os.waitid(
+                        os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                    )
+                except OSError as exc:
+                    log.info(
+                        "LLDB target PID {0} exit status unavailable: {1}", pid, exc
+                    )
+                else:
+                    if status is None:
+                        log.info("LLDB target PID {0} has no pending exit status.", pid)
+                    elif status.si_code == os.CLD_EXITED:
+                        log.info(
+                            "LLDB target PID {0} exited with code {1}.",
+                            pid,
+                            status.si_status,
+                        )
+                    else:
+                        log.info(
+                            "LLDB target PID {0} exited by signal {1}.",
+                            pid,
+                            status.si_status,
+                        )
+                raise
 
             stop = session.wait_for_stop(
                 expected_frames=[some.dap.frame(code_to_debug, "bp")]

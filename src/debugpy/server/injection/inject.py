@@ -197,14 +197,17 @@ def _run_debugger(cmd, env, deadline, cancel_event=None):
         start_new_session=True,
     )
     output = b""
+    interrupt_diagnostic = ""
     try:
-        interrupted = False
+        interrupted = None
         while True:
             left = gate.remaining(deadline)
-            if (cancel_event is not None and cancel_event.is_set()) or (
-                left is not None and left <= 0.5
-            ):
-                interrupted = True
+            if cancel_event is not None and cancel_event.is_set():
+                interrupted = "owner cancellation"
+            elif left is not None and left <= 0.5:
+                interrupted = "budget reserved for native cleanup"
+            if interrupted is not None:
+                interrupt_budget = left
                 break
             try:
                 output, _ = process.communicate(
@@ -213,7 +216,7 @@ def _run_debugger(cmd, env, deadline, cancel_event=None):
                 break
             except subprocess.TimeoutExpired:
                 continue
-        if interrupted:
+        if interrupted is not None:
             # Interrupt the debugger first, allowing its normal inferior detach.
             # Never signal the target, a terminal, or a process selected by name.
             process.send_signal(signal.SIGINT)
@@ -232,6 +235,10 @@ def _run_debugger(cmd, env, deadline, cancel_event=None):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     output, _ = process.communicate()
+            interrupt_diagnostic = (
+                f"Native debugger interrupted by {interrupted}; "
+                f"remaining budget (s)={interrupt_budget}\n"
+            )
             raise TimeoutError(
                 "Native debugger was cancelled or exceeded the original PID attach budget; "
                 "admitted target work may be partially initialized. No retry is safe."
@@ -244,6 +251,11 @@ def _run_debugger(cmd, env, deadline, cancel_event=None):
             process.wait()
         if output:
             sys.stderr.write(output[-65536:].decode("utf-8", "replace"))
+        # The attach worker retains only the tail of the combined output.
+        if interrupt_diagnostic:
+            separator = "\n" if output and not output.endswith(b"\n") else ""
+            sys.stderr.write(separator + interrupt_diagnostic)
+        if output or interrupt_diagnostic:
             sys.stderr.flush()
 
 

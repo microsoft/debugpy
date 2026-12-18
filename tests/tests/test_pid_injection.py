@@ -1295,3 +1295,38 @@ def test_run_debugger_writes_combined_output_to_stderr_on_zero_exit(capsys):
     assert "$1 = (void *) 0x0" in captured
     assert "failed to map segment from shared object" in captured
     assert 'No symbol "DoAttach" in current context.' in captured
+
+
+@pytest.mark.parametrize(
+    "cancelled, remaining, reason",
+    [
+        (True, 4.0, "owner cancellation"),
+        (False, 0.5, "budget reserved for native cleanup"),
+    ],
+)
+def test_run_debugger_reports_interrupt_reason(
+    monkeypatch, capsys, cancelled, remaining, reason
+):
+    capture_limit = 65536
+    process = Mock()
+    process.communicate.return_value = (
+        b"last debugger output".rjust(capture_limit, b"x"),
+        None,
+    )
+    process.poll.return_value = 0
+    cancel_event = Mock()
+    cancel_event.is_set.return_value = cancelled
+    monkeypatch.setattr(injection_mod.subprocess, "Popen", Mock(return_value=process))
+    monkeypatch.setattr(
+        injection_mod.gate, "remaining", Mock(side_effect=[5.0, remaining, remaining])
+    )
+
+    with pytest.raises(TimeoutError, match="cancelled or exceeded"):
+        injection_mod._run_debugger(["lldb"], {}, 5.0, cancel_event)
+
+    process.send_signal.assert_called_once_with(injection_mod.signal.SIGINT)
+    captured = capsys.readouterr().err[-capture_limit:]
+    assert captured.endswith(
+        f"last debugger output\nNative debugger interrupted by {reason}; "
+        f"remaining budget (s)={remaining}\n"
+    )
