@@ -1169,7 +1169,10 @@ class IterableInspector(_LengthIndexedInspector):
     def __init__(self, value: Iterable, *, show_length: bool = True):
         super().__init__(value, show_length=show_length)
         self.indexable = isinstance(value, Sequence) and not isinstance(value, Set)
-        self.editable = self.indexable and isinstance(value, MutableSequence)
+        if type(value) is memoryview:
+            self.editable = not value.readonly
+        else:
+            self.editable = self.indexable and isinstance(value, MutableSequence)
         self._sized = isinstance(value, Sized)
 
     @override

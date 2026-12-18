@@ -201,6 +201,51 @@ def test_sequence_abc_children_keep_index_expressions(value, editable):
     )
 
 
+@pytest.mark.parametrize("readonly", [False, True])
+@pytest.mark.parametrize("readonly_view", [False, True])
+def test_memoryview_children_follow_readonly_and_support_assignment(
+    readonly, readonly_view
+):
+    backing = b"ab" if readonly else bytearray(b"ab")
+    value = memoryview(backing)
+    if readonly_view:
+        value = value.toreadonly()
+    editable = not (readonly or readonly_view)
+    inspector = inspect_children(value)
+    assert isinstance(inspector, IterableInspector)
+    assert inspector.indexable
+    assert inspector.editable is editable
+    children = list(inspector.indexed_children())
+    assert [child.value for child in children] == [ord("a"), ord("b")]
+    assert [child.expr("value") for child in children] == ["value[0]", "value[1]"]
+    assert all(
+        child.presentation_hint()
+        == (None if editable else {"attributes": ["readOnly"]})
+        for child in children
+    )
+
+    frame = Mock()
+    frame.evaluate.side_effect = lambda expression: eval(expression)
+    parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+    (child,) = parent.variables(
+        {"indexed"}, ValueFormat(), ValueFormat(), start=0, count=1
+    )
+    assert child.name == "[0]"
+    assert child.presentation_hint == (
+        None if editable else {"attributes": ["readOnly"]}
+    )
+    if editable:
+        result = parent.set_variable(child.name, "120", ValueFormat())
+        assert result.value == 120
+        assert bytes(value) == b"xb"
+        frame.evaluate.assert_any_call("120")
+    else:
+        with pytest.raises(DebugpyServerError, match="read-only"):
+            parent.set_variable(child.name, "side_effect()", ValueFormat())
+        assert bytes(value) == b"ab"
+        frame.evaluate.assert_not_called()
+
+
 class _CustomSet(Set):
     def __init__(self, values):
         self._values = set(values)
