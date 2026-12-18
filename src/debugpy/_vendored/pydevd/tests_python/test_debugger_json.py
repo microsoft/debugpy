@@ -3138,6 +3138,14 @@ def _check_set(json_facade, json_hit):
     set_var = json_facade.get_local_var(json_hit.frame_id, "variable_for_test_2")
     assert set_var.value == "set([(22,), self.var1: 2])"
 
+    # The new value is evaluated in the frame, so it can use local variables.
+    var_in_set = json_facade.get_var(set_var.variablesReference, index=1)
+    set_variables_response = json_facade.write_set_variable(set_var.variablesReference, var_in_set.name, "variable_for_test_4")
+    assert set_variables_response.body.type == "MyTupleSubclass"
+    assert set_variables_response.body.value == "tuple('a', 1, self.var1: 13)"
+    set_var = json_facade.get_local_var(json_hit.frame_id, "variable_for_test_2")
+    assert set_var.value == "set([tuple('a', 1, self.var1: 13), self.var1: 2])"
+
 
 @pytest.mark.parametrize(
     "_check_func",
