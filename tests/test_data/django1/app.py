@@ -12,6 +12,7 @@ from django.core.signals import request_finished
 from django.dispatch import receiver
 from django.http import HttpResponse
 from django.template import loader
+from django.utils import autoreload
 
 
 exiting = False
@@ -52,6 +53,25 @@ def on_bind(self, server_port):
 
 
 RunServerCommand.on_bind = on_bind
+
+
+original_iter_all_python_module_files = autoreload.iter_all_python_module_files
+
+
+def iter_all_python_module_files():
+    # Django's autoreloader looks up sorted(sys.modules) keys one by one. On
+    # free-threaded builds, importlib can briefly remove a module that another
+    # thread is importing, so that lookup can raise KeyError and crash the server
+    # child. Retry so that the reloader takes a fresh snapshot instead.
+    for _ in range(3):
+        try:
+            return original_iter_all_python_module_files()
+        except KeyError:
+            pass
+    return original_iter_all_python_module_files()
+
+
+autoreload.iter_all_python_module_files = iter_all_python_module_files
 
 
 def home(request):
