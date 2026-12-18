@@ -371,10 +371,12 @@ def terminate_process(pid: int, start_time) -> bool:
 
 def _request_channel_terminate(channel, timeout: float = 1.0) -> None:
     """Asks a connected debug server to terminate itself over its own DAP channel,
-    without signaling any OS PID.
+    without signaling any OS PID or letting pydevd kill child PIDs unpinned.
     """
     done = threading.Event()
-    req = channel.send_request("terminate")
+    req = channel.send_request(
+        "terminate", {"terminateChildProcesses": False, "onTerminate": "kill"}
+    )
     if hasattr(req, "on_response"):
         req.on_response(lambda _response: done.set())
         done.wait(timeout=timeout)

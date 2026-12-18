@@ -13,7 +13,22 @@ _debugpy_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
 def attach(setup) -> None:
     log = None
+    token_file = setup.get("adapter_access_token_file")
+    adapter_access_token = setup.get("adapter_access_token")
     try:
+        # Read and immediately unlink the private token file before any other step
+        # that might fail (e.g. re-attach with log_to already configured).
+        if token_file is not None:
+            try:
+                with open(token_file, "r", encoding="utf-8") as f:
+                    adapter_access_token = f.read()
+            finally:
+                try:
+                    os.remove(token_file)
+                except OSError:
+                    pass
+                token_file = None
+
         import sys
 
         if "threading" not in sys.modules:
@@ -77,9 +92,7 @@ def attach(setup) -> None:
         if setup["mode"] == "listen":
             debugpy.listen(setup["address"])
         elif setup["mode"] == "connect":
-            debugpy.connect(
-                setup["address"], access_token=setup["adapter_access_token"]
-            )
+            debugpy.connect(setup["address"], access_token=adapter_access_token)
         else:
             raise AssertionError(repr(setup))
 
@@ -91,5 +104,11 @@ def attach(setup) -> None:
             raise
         else:
             log.reraise_exception()
+    finally:
+        if token_file is not None:
+            try:
+                os.remove(token_file)
+            except OSError:
+                pass
 
     log.info("debugpy injected successfully")

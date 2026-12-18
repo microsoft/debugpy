@@ -578,3 +578,93 @@ def test_pydev_monkey_passes_tokens_via_env_not_argv(monkeypatch):
     # so create_CreateProcess doesn't inject tokens into processes where pydevd won't run.
     unpatched_cmd = '"C:\\Program Files\\Python312\\python.exe" --version'
     assert pydev_monkey.patch_arg_str_win(unpatched_cmd) is unpatched_cmd
+
+
+def test_attach_to_pid_passes_token_via_private_file(monkeypatch):
+    import types
+    import debugpy
+    import debugpy.server  # noqa: F401
+    import pydevd
+    from debugpy.server import attach_pid_injected, cli
+
+    secret = "attach-pid-super-secret-token"
+    encoded_secret = ",".join(map(str, secret.encode("utf-8")))
+    captured = {}
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(pydevd, "get_global_debugger", lambda: None)
+
+    def fake_run_python_code(pid, python_code, **kwargs):
+        captured["pid"] = pid
+        captured["python_code"] = python_code
+        # Execute the injected snippet's decoding to extract setup and verify the
+        # token file exists, is owner-only on POSIX, and is consumed by attach().
+        ns = {}
+        orig_connect = debugpy.connect
+        connect_calls = []
+
+        def fake_connect(address, access_token=None, **kw):
+            connect_calls.append((address, access_token))
+
+        monkeypatch.setattr(debugpy, "connect", fake_connect)
+        try:
+            exec(python_code, ns)
+        finally:
+            monkeypatch.setattr(debugpy, "connect", orig_connect)
+        captured["setup"] = ns["setup"]
+        captured["connect_calls"] = connect_calls
+
+    fake_module = types.SimpleNamespace(run_python_code=fake_run_python_code)
+    monkeypatch.setitem(sys.modules, "add_code_to_python_process", fake_module)
+    monkeypatch.setattr(cli.options, "target", os.getpid())
+    monkeypatch.setattr(cli.options, "mode", "connect")
+    monkeypatch.setattr(cli.options, "address", ("127.0.0.1", 5678))
+    monkeypatch.setattr(cli.options, "wait_for_client", False)
+    monkeypatch.setattr(cli.options, "log_to", None)
+    monkeypatch.setattr(cli.options, "adapter_access_token", secret)
+    monkeypatch.setattr(cli.options, "disable_sys_remote_exec", True)
+    monkeypatch.setattr(cli.options, "linux_attach_prefer_lldb", False)
+
+    # Intercept attach_pid_injected.attach only to check file permissions before it
+    # reads and deletes the token file.
+    orig_attach = attach_pid_injected.attach
+
+    def spy_attach(setup):
+        token_file = setup["adapter_access_token_file"]
+        assert token_file is not None and os.path.exists(token_file)
+        if os.name == "posix":
+            assert (os.stat(token_file).st_mode & 0o777) == 0o600
+        captured["token_file"] = token_file
+        return orig_attach(setup)
+
+    monkeypatch.setitem(sys.modules, "attach_pid_injected", attach_pid_injected)
+    monkeypatch.setattr(attach_pid_injected, "attach", spy_attach)
+
+    cli.attach_to_pid()
+
+    assert secret not in captured["python_code"]
+    assert encoded_secret not in captured["python_code"]
+    assert len(captured["python_code"].encode("utf-8")) < 2047
+    assert "adapter_access_token" not in captured["setup"]
+    assert captured["connect_calls"] == [(["127.0.0.1", 5678], secret)]
+    assert not os.path.exists(captured["token_file"])
+
+    # If injection fails before attach_pid_injected runs, the token file is still removed.
+    failed_token_file = {}
+
+    def failing_run_python_code(pid, python_code, **kwargs):
+        ns = {}
+        # Decode setup without invoking attach_pid_injected.attach().
+        exec(python_code.split("sys.path.insert")[0], ns)
+        failed_token_file["path"] = ns["setup"]["adapter_access_token_file"]
+        assert os.path.exists(failed_token_file["path"])
+        raise RuntimeError("injector failed")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "add_code_to_python_process",
+        types.SimpleNamespace(run_python_code=failing_run_python_code),
+    )
+    with pytest.raises(RuntimeError, match="injector failed"):
+        cli.attach_to_pid()
+    assert not os.path.exists(failed_token_file["path"])

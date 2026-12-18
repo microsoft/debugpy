@@ -348,6 +348,19 @@ class PyDevJsonCommandProcessor(object):
         """
         :param TerminateRequest request:
         """
+        terminate_children = None
+        force_kill = False
+        if request.arguments is not None and isinstance(request.arguments.kwargs, dict):
+            if request.arguments.kwargs.get("terminateChildProcesses") is False:
+                terminate_children = False
+            if request.arguments.kwargs.get("onTerminate") == "kill":
+                force_kill = True
+        if force_kill:
+            self.api.set_terminate_keyboard_interrupt(py_db, False)
+        if terminate_children is False and (
+            force_kill or not py_db.terminate_keyboard_interrupt or py_db.keyboard_interrupt_requested
+        ):
+            self.api.set_terminate_child_processes(py_db, False)
         self._request_terminate_process(py_db)
         response = pydevd_base_schema.build_response(request)
         return NetCommand(CMD_RETURN, 0, response, is_json=True)

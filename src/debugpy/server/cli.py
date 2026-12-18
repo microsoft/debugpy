@@ -447,31 +447,127 @@ def run_code():
         log.error("No target to run.")
 
 
+def _get_target_uid_gid_posix(pid):
+    try:
+        st = os.stat(f"/proc/{pid}")
+        return st.st_uid, st.st_gid
+    except OSError:
+        try:
+            import subprocess
+
+            out = subprocess.check_output(
+                ["ps", "-o", "uid=,gid=", "-p", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            ).split()
+            if len(out) == 2:
+                return int(out[0]), int(out[1])
+        except Exception:
+            pass
+    return None, None
+
+
+def _get_attach_temp_dir(pid):
+    import tempfile
+
+    geteuid = getattr(os, "geteuid", None)
+    if os.name == "posix" and geteuid is not None and geteuid() == 0:
+        uid, _ = _get_target_uid_gid_posix(pid)
+        if uid is not None and uid != 0:
+            temp_dir = tempfile.gettempdir()
+            try:
+                if (os.stat(temp_dir).st_mode & 0o001) == 0 and os.path.isdir("/tmp"):
+                    return "/tmp"
+            except OSError:
+                if os.path.isdir("/tmp"):
+                    return "/tmp"
+    return None
+
+
+def _chown_for_target_pid_posix(path: str, pid) -> None:
+    geteuid = getattr(os, "geteuid", None)
+    chown = getattr(os, "chown", None)
+    if os.name == "posix" and geteuid is not None and chown is not None and geteuid() == 0:
+        uid, gid = _get_target_uid_gid_posix(pid)
+        if uid is not None and gid is not None and uid != 0:
+            try:
+                chown(path, uid, gid)
+            except OSError:
+                pass
+
+
+def _write_attach_token_file(pid, token: str) -> str:
+    import tempfile
+
+    token_file_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="debugpy-token-",
+            dir=_get_attach_temp_dir(pid),
+            delete=False,
+        ) as tmp_file:
+            token_file_path = tmp_file.name
+            if os.name == "posix":
+                os.chmod(token_file_path, 0o600)
+            tmp_file.write(token)
+    except Exception:
+        if token_file_path is not None:
+            try:
+                os.remove(token_file_path)
+            except OSError:
+                pass
+        raise
+
+    _chown_for_target_pid_posix(token_file_path, pid)
+    return token_file_path
+
+
 def attach_to_pid():
     pid = options.target
     log.info("Attaching to process with PID={0}", pid)
 
-    encode = lambda s: list(bytearray(s.encode("utf-8"))) if s is not None else None
+    encode = (
+        lambda s: "[" + ",".join(map(str, s.encode("utf-8"))) + "]"
+        if s is not None
+        else "None"
+    )
 
     script_dir = os.path.dirname(debugpy.server.__file__)
     assert os.path.exists(script_dir)
     script_dir = encode(script_dir)
 
-    setup = {
-        "mode": options.mode,
-        "address": options.address,
-        "wait_for_client": options.wait_for_client,
-        "log_to": options.log_to,
-        "adapter_access_token": options.adapter_access_token,
-    }
-    redacted_setup = dict(setup)
-    if redacted_setup["adapter_access_token"] is not None:
-        redacted_setup["adapter_access_token"] = "<redacted>"
-    setup = encode(json.dumps(setup))
+    # Keep the access token out of python_code (which legacy gdb/lldb injectors pass
+    # on their command line and print to stdout) by writing it to an owner-only file
+    # that attach_pid_injected reads and immediately unlinks.
+    token_file_path = None
+    if options.adapter_access_token is not None:
+        token_file_path = _write_attach_token_file(pid, options.adapter_access_token)
 
-    # __import__ rather than an import statement, which PEP 810 lazy imports could
-    # defer past `del sys.path[0]`. The name is encoded because pydevd rejects quotes.
-    python_code = """
+    def _cleanup_token_file():
+        if token_file_path is not None:
+            try:
+                os.remove(token_file_path)
+            except OSError:
+                pass
+
+    try:
+        setup: Dict[str, Any] = {
+            "mode": options.mode,
+            "address": options.address,
+            "wait_for_client": options.wait_for_client,
+            "log_to": options.log_to,
+        }
+        if token_file_path is not None:
+            setup["adapter_access_token_file"] = token_file_path
+        setup_encoded = encode(json.dumps(setup, separators=(",", ":")))
+
+        # __import__ rather than an import statement, which PEP 810 lazy imports could
+        # defer past `del sys.path[0]`. The name is encoded because pydevd rejects quotes.
+        python_code = """
 import codecs;
 import json;
 import sys;
@@ -487,82 +583,89 @@ del sys.path[0];
 
 attach_pid_injected.attach(setup);
 """
-    python_code = (
-        python_code.replace("\r", "")
-        .replace("\n", "")
-        .format(
-            script_dir=script_dir, setup=setup, module=encode("attach_pid_injected")
-        )
-    )
-
-    # attempt pep 768 style code injection
-    if (not options.disable_sys_remote_exec) and hasattr(sys, "remote_exec"):
-        tmp_file_path = ""
-        try:
-            import tempfile
-
-            with tempfile.NamedTemporaryFile(delete=False) as tmp_file:
-                tmp_file_path = tmp_file.name
-                log.info(
-                    "Attempting to inject code at '{tmp_file_path}' using sys.remote_exec()",
-                    tmp_file_path=tmp_file_path,
-                )
-                tmp_file.write(python_code.encode())
-                tmp_file.write(
-                    """import os;os.remove({tmp_file_path!r});""".format(
-                        tmp_file_path=tmp_file_path
-                    ).encode()
-                )
-                tmp_file.flush()
-                tmp_file.close()
-                sys.remote_exec(pid, tmp_file_path)
-            return
-        except Exception as e:
-            if os.path.exists(tmp_file_path):
-                os.remove(tmp_file_path)
-            log.warning(
-                'Injecting code using sys.remote_exec() failed with error:\n"{e}"\nWill reattempt using pydevd.\n',
-                e=e,
+        python_code = (
+            python_code.replace("\r", "")
+            .replace("\n", "")
+            .format(
+                script_dir=script_dir,
+                setup=setup_encoded,
+                module=encode("attach_pid_injected"),
             )
-
-    log.info(
-        "Code to be injected: \n{0}",
-        python_code.replace(str(setup), str(encode(json.dumps(redacted_setup)))).replace(
-            ";", ";\n"
-        ),
-    )
-
-    # pydevd restriction on characters in injected code.
-    assert not (
-        {'"', "'", "\r", "\n"} & set(python_code)
-    ), "Injected code should not contain any single quotes, double quotes, or newlines."
-
-    pydevd_attach_to_process_path = os.path.join(
-        os.path.dirname(pydevd.__file__), "pydevd_attach_to_process"
-    )
-
-    assert os.path.exists(pydevd_attach_to_process_path)
-    sys.path.append(pydevd_attach_to_process_path)
-
-    # Propagate the lldb preference down to add_code_to_python_process, which reads
-    # PYDEVD_ATTACH_PREFER_LLDB at call time to decide whether to prefer lldb (falling
-    # back to gdb) when injecting on Linux.
-    if options.linux_attach_prefer_lldb:
-        os.environ["PYDEVD_ATTACH_PREFER_LLDB"] = "1"
-
-    try:
-        import add_code_to_python_process  # noqa
-
-        log.info("Injecting code into process with PID={0} ...", pid)
-        add_code_to_python_process.run_python_code(
-            pid,
-            python_code,
-            connect_debugger_tracing=True,
-            show_debug_info=int(os.getenv("DEBUGPY_ATTACH_BY_PID_DEBUG_INFO", "0")),
         )
+
+        # attempt pep 768 style code injection
+        if (not options.disable_sys_remote_exec) and hasattr(sys, "remote_exec"):
+            tmp_file_path = ""
+            try:
+                import tempfile
+
+                with tempfile.NamedTemporaryFile(
+                    dir=_get_attach_temp_dir(pid), delete=False
+                ) as tmp_file:
+                    tmp_file_path = tmp_file.name
+                    log.info(
+                        "Attempting to inject code at '{tmp_file_path}' using sys.remote_exec()",
+                        tmp_file_path=tmp_file_path,
+                    )
+                    tmp_file.write(python_code.encode())
+                    tmp_file.write(
+                        """import os;os.remove({tmp_file_path!r});""".format(
+                            tmp_file_path=tmp_file_path
+                        ).encode()
+                    )
+                    tmp_file.flush()
+                    tmp_file.close()
+                    _chown_for_target_pid_posix(tmp_file_path, pid)
+                    sys.remote_exec(pid, tmp_file_path)
+                return
+            except Exception as e:
+                if os.path.exists(tmp_file_path):
+                    os.remove(tmp_file_path)
+                log.warning(
+                    'Injecting code using sys.remote_exec() failed with error:\n"{e}"\nWill reattempt using pydevd.\n',
+                    e=e,
+                )
+
+        log.info("Code to be injected: \n{0}", python_code.replace(";", ";\n"))
+
+        # pydevd restriction on characters in injected code.
+        assert not (
+            {'"', "'", "\r", "\n"} & set(python_code)
+        ), "Injected code should not contain any single quotes, double quotes, or newlines."
+
+        pydevd_attach_to_process_path = os.path.join(
+            os.path.dirname(pydevd.__file__), "pydevd_attach_to_process"
+        )
+
+        assert os.path.exists(pydevd_attach_to_process_path)
+        sys.path.append(pydevd_attach_to_process_path)
+
+        # Propagate the lldb preference down to add_code_to_python_process, which reads
+        # PYDEVD_ATTACH_PREFER_LLDB at call time to decide whether to prefer lldb (falling
+        # back to gdb) when injecting on Linux.
+        if options.linux_attach_prefer_lldb:
+            os.environ["PYDEVD_ATTACH_PREFER_LLDB"] = "1"
+
+        try:
+            import add_code_to_python_process  # noqa
+
+            log.info("Injecting code into process with PID={0} ...", pid)
+            add_code_to_python_process.run_python_code(
+                pid,
+                python_code,
+                connect_debugger_tracing=True,
+                show_debug_info=int(
+                    os.getenv("DEBUGPY_ATTACH_BY_PID_DEBUG_INFO", "0")
+                ),
+            )
+        except Exception:
+            log.reraise_exception("Code injection into PID={0} failed:", pid)
+        finally:
+            _cleanup_token_file()
+        log.info("Code injection into PID={0} completed.", pid)
     except Exception:
-        log.reraise_exception("Code injection into PID={0} failed:", pid)
-    log.info("Code injection into PID={0} completed.", pid)
+        _cleanup_token_file()
+        raise
 
 
 def main():

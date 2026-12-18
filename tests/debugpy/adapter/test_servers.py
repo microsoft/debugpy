@@ -449,10 +449,90 @@ def test_terminate_process_fails_closed_without_pinned_handle(monkeypatch):
     session.launcher = DummyLauncher()
     session.finalize("test", terminate_debuggee=True)
 
-    assert verified.channel.sent_requests == [("terminate", None)]
+    assert verified.channel.sent_requests == [
+        ("terminate", {"terminateChildProcesses": False, "onTerminate": "kill"})
+    ]
     assert verified.channel.closed
     assert reused.channel.sent_requests == []
     assert reused.channel.closed
+
+
+def test_pydevd_terminate_request_honors_terminate_child_processes_false():
+    import json as stdlib_json
+    import debugpy.server  # noqa: F401
+    from _pydevd_bundle._debug_adapter import pydevd_base_schema
+    from _pydevd_bundle.pydevd_process_net_command_json import PyDevJsonCommandProcessor
+
+    class DummyPyDB:
+        terminate_child_processes = True
+        terminate_keyboard_interrupt = False
+        keyboard_interrupt_requested = False
+
+    class DummyAPI:
+        def __init__(self):
+            self.terminated_with_children = None
+            self.terminated_with_kb_interrupt = None
+
+        def set_terminate_child_processes(self, py_db, value):
+            py_db.terminate_child_processes = value
+
+        def set_terminate_keyboard_interrupt(self, py_db, value):
+            py_db.terminate_keyboard_interrupt = value
+
+        def request_terminate_process(self, py_db):
+            self.terminated_with_children = py_db.terminate_child_processes
+            self.terminated_with_kb_interrupt = py_db.terminate_keyboard_interrupt
+
+    processor = PyDevJsonCommandProcessor(None)
+    processor.api = DummyAPI()
+
+    # Force-kill with terminateChildProcesses=False overrides KeyboardInterrupt and
+    # disables child-process termination.
+    py_db = DummyPyDB()
+    py_db.terminate_keyboard_interrupt = True
+    req_no_children = pydevd_base_schema.from_json(
+        stdlib_json.dumps(
+            {
+                "seq": 1,
+                "type": "request",
+                "command": "terminate",
+                "arguments": {"terminateChildProcesses": False, "onTerminate": "kill"},
+            }
+        ),
+        update_ids_from_dap=True,
+    )
+    processor.on_terminate_request(py_db, req_no_children)
+    assert py_db.terminate_child_processes is False
+    assert py_db.terminate_keyboard_interrupt is False
+    assert processor.api.terminated_with_children is False
+    assert processor.api.terminated_with_kb_interrupt is False
+
+    # Soft KeyboardInterrupt terminate without onTerminate=kill must not permanently
+    # mutate terminate_child_processes.
+    py_db_soft = DummyPyDB()
+    py_db_soft.terminate_keyboard_interrupt = True
+    req_soft = pydevd_base_schema.from_json(
+        stdlib_json.dumps(
+            {
+                "seq": 2,
+                "type": "request",
+                "command": "terminate",
+                "arguments": {"terminateChildProcesses": False},
+            }
+        ),
+        update_ids_from_dap=True,
+    )
+    processor.on_terminate_request(py_db_soft, req_soft)
+    assert py_db_soft.terminate_child_processes is True
+
+    py_db_default = DummyPyDB()
+    req_default = pydevd_base_schema.from_json(
+        stdlib_json.dumps({"seq": 3, "type": "request", "command": "terminate"}),
+        update_ids_from_dap=True,
+    )
+    processor.on_terminate_request(py_db_default, req_default)
+    assert py_db_default.terminate_child_processes is True
+    assert processor.api.terminated_with_children is True
 
 
 def test_descendant_start_time_identifies_process(monkeypatch):
