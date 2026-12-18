@@ -691,6 +691,8 @@ def test_attach_pid_linux_lldb_breakpoint(pyfile, target, tmp_path, entry_point)
             session.captured_output = set()
             session.expected_exit_code = None
             session.spawn_adapter.env["DEBUGPY_USE_INJECTION"] = "1"
+            # Collect LLDB phase timings for the adapter attach flake (#563).
+            session.spawn_adapter.env["DEBUGPY_ATTACH_BY_PID_DEBUG_INFO"] = "1"
             session.spawn_adapter.env["PATH"] = str(lldb_only_bin)
 
             try:

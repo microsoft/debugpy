@@ -23,6 +23,12 @@ def _emit_diag(message):
     sys.stderr.flush()
 
 
+def _emit_phase(message):
+    import time
+
+    _emit_diag("%s monotonic=%.6f" % (message, time.monotonic()))
+
+
 def _escape_c_string(value):
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -558,6 +564,10 @@ def load_lib_and_attach(debugger, command, result, internal_dict):
     attach_failed = False
     args = shlex.split(command)
     dll, is_debug, python_code, show_debug_info = args[:4]
+    verbose = int(show_debug_info) != 0
+    if verbose:
+        _emit_phase("phase=helper-entry")
+
     rest = args[4:]
     detach_marker = None
     pre_stopped = False
@@ -570,7 +580,6 @@ def load_lib_and_attach(debugger, command, result, internal_dict):
             rest = rest[:-1]
         else:
             break
-    verbose = int(show_debug_info) != 0
 
     target = debugger.GetSelectedTarget()
     process = target.GetProcess()
@@ -611,7 +620,7 @@ def load_lib_and_attach(debugger, command, result, internal_dict):
         entry_sb_addr, entry_pc = _entry_point_info(target, lldb)
         snapshot = _capture_thread_snapshot(expression_thread)
         if verbose:
-            _emit_diag(
+            _emit_phase(
                 "phase=pre-expr pid=%s threads=%s orig_pc=%s orig_sp=%s entry_pc=%s"
                 % (
                     process.GetProcessID(),
@@ -667,7 +676,11 @@ def load_lib_and_attach(debugger, command, result, internal_dict):
             )
         )
         try:
+            if verbose:
+                _emit_phase("phase=evaluate-start")
             value = target.EvaluateExpression(expression, options)
+            if verbose:
+                _emit_phase("phase=evaluate-end")
             guard_hits = sum(getattr(bp, "GetHitCount", lambda: 0)() for bp in guards)
             slot_rc = _read_status_slot(process, status_addr, lldb)
         finally:
@@ -728,7 +741,11 @@ def load_lib_and_attach(debugger, command, result, internal_dict):
                         if not restored and not attach_failed:
                             attach_failed = True
                             result.SetError(restore_err)
+                    if verbose:
+                        _emit_phase("phase=detach-start")
                     error = process.Detach()
+                    if verbose:
+                        _emit_phase("phase=detach-end")
                     if error.Fail():
                         detach_msg = "Native PID attach detach failed: " + str(error)
                         _emit_diag("phase=detach " + detach_msg)
