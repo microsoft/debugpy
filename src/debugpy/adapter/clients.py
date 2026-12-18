@@ -225,7 +225,8 @@ class Client(components.Component):
                 request_options
             )
 
-            f(self, request)
+            if f(self, request) is messaging.NO_RESPONSE:
+                return messaging.NO_RESPONSE
             if request.response is not None:
                 return
 
@@ -565,7 +566,12 @@ class Client(components.Component):
                 timeout = 0
 
         self.channel.send_event("debugpyWaitingForServer", {"host": host, "port": port})
-        conn = servers.wait_for_connection(self.session, pred, timeout)
+        client_channel = self.channel if listen != () else None
+        conn = servers.wait_for_connection(
+            self.session, pred, timeout, client_channel=client_channel
+        )
+        if client_channel is not None and client_channel.is_closed:
+            return messaging.NO_RESPONSE
         if conn is None:
             if sub_pid != ():
                 # If we can't find a matching subprocess, it's not always an error -

@@ -1185,6 +1185,11 @@ class JsonMessageChannel(object):
     def __exit__(self, exc_type, exc_value, exc_tb):
         self._lock.release()
 
+    @property
+    def is_closed(self) -> bool:
+        with self:
+            return self._closed
+
     def close(self):
         """Closes the underlying stream.
 
