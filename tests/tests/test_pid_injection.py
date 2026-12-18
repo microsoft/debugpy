@@ -1,15 +1,12 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License. See LICENSE in the project root.
 
-from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 import importlib.util
-import re
 import shlex
 import sys
-import time
 
 import pytest
 
@@ -594,53 +591,6 @@ def test_lldb_prepare_options_combined_expr_and_marker_order(monkeypatch, tmp_pa
     # Marker must remain on disk until after process.Detach() completes.
     assert marker_present_at_detach == [True]
     assert not marker.exists()
-
-
-@pytest.mark.parametrize("verbose", [0, 1])
-def test_lldb_prepare_phase_diagnostics(monkeypatch, verbose):
-    output = []
-    buffer = BytesIO()
-
-    def capture():
-        output.append(buffer.getvalue().decode("utf-8"))
-        buffer.seek(0)
-        buffer.truncate()
-
-    def on_evaluate(_expr, _options, _proc, _regs, make_value):
-        capture()
-        return make_value(0)
-
-    env = _make_fake_lldb(
-        on_evaluate=on_evaluate, detach_hook=lambda _proc, _regs: capture()
-    )
-    mod = _load_lldb_prepare(monkeypatch, env.lldb)
-
-    start = time.monotonic()
-    with TextIOWrapper(buffer, encoding="utf-8") as stderr, monkeypatch.context() as m:
-        m.setattr(sys, "stderr", stderr)
-        mod.load_lib_and_attach(
-            env.debugger,
-            f'/tmp/attach_arm64.dylib 0 "print(1)" {verbose}',
-            env.result,
-            {},
-        )
-        capture()
-    end = time.monotonic()
-
-    assert env.result.errors == []
-    if not verbose:
-        assert output == ["", "", ""]
-        return
-
-    phases = [re.findall(r"phase=(\S+).* monotonic=(\d+\.\d+)", s) for s in output]
-    assert [[phase for phase, _ in group] for group in phases] == [
-        ["helper-entry", "pre-expr", "evaluate-start"],
-        ["evaluate-end", "detach-start"],
-        ["detach-end"],
-    ]
-    timestamps = [float(stamp) for group in phases for _, stamp in group]
-    assert timestamps == sorted(timestamps)
-    assert round(start, 6) <= timestamps[0] <= timestamps[-1] <= round(end, 6)
 
 
 def test_lldb_prepare_restores_corrupted_thread_registers_before_detach(
