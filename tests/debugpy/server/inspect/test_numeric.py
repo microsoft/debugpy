@@ -319,6 +319,97 @@ def test_mutable_mapping_accepts_displayed_key_names():
     frame.evaluate.assert_called_once_with("2")
 
 
+@pytest.mark.parametrize("mutable", [False, True])
+@pytest.mark.parametrize("key_kind", ["string", "object", "default_object"])
+@pytest.mark.parametrize(
+    "name_format",
+    [
+        ValueFormat(max_length=32, truncation_suffix="\u2307\u22ef"),
+        ValueFormat(max_length=12, truncation_suffix="..."),
+    ],
+)
+def test_mapping_set_variable_uses_displayed_name_format(
+    mutable, key_kind, name_format
+):
+    class Key:
+        def __repr__(self):
+            return "Key(" + "x" * 80 + ")"
+
+    class ImmutableMapping(Mapping):
+        def __init__(self, data):
+            self._data = data
+
+        def __getitem__(self, key):
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self):
+            return len(self._data)
+
+    if key_kind == "string":
+        key = "x" * 80
+    elif key_kind == "object":
+        key = Key()
+    else:
+        key = object()
+    data = {key: 1}
+    value = data if mutable else ImmutableMapping(data)
+    frame = Mock()
+    frame.evaluate.return_value = 2
+    parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+    (child,) = parent.variables({"indexed"}, name_format, ValueFormat())
+    assert child.name == formatted_repr(key, name_format)
+    assert child.name != formatted_repr(key, ValueFormat())
+
+    if mutable:
+        parent.set_variable(child.name, "2", ValueFormat(max_length=1024))
+        assert data == {key: 2}
+        frame.evaluate.assert_called_once_with("2")
+    else:
+        with pytest.raises(DebugpyServerError, match="read-only"):
+            parent.set_variable(
+                child.name, "side_effect()", ValueFormat(max_length=1024)
+            )
+        assert data == {key: 1}
+        assert not hasattr(value, child.name)
+        frame.evaluate.assert_not_called()
+
+
+def test_mapping_named_variables_preserve_indexed_name_format():
+    key = "x" * 80
+    value = {key: 1}
+    frame = Mock()
+    frame.evaluate.return_value = 2
+    parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+    name_format = ValueFormat(max_length=12, truncation_suffix="...")
+    (child,) = parent.variables({"indexed"}, name_format, ValueFormat())
+    list(parent.variables({"named"}, ValueFormat(), ValueFormat()))
+    parent.set_variable(child.name, "2", ValueFormat(max_length=1024))
+    assert value == {key: 2}
+
+
+def test_mapping_truncated_display_name_collision_is_rejected_before_assignment():
+    name_format = ValueFormat(max_length=12, truncation_suffix="...")
+    keys = ["same-prefix-" + "x" * 80, "same-prefix-" + "y" * 80]
+    value = dict.fromkeys(keys, 1)
+    frame = Mock()
+    parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
+    children = list(parent.variables({"indexed"}, name_format, ValueFormat()))
+    assert len(children) == 2
+    assert children[0].name == children[1].name
+    assert formatted_repr(keys[0], ValueFormat()) != formatted_repr(
+        keys[1], ValueFormat()
+    )
+    with pytest.raises(DebugpyServerError, match="Ambiguous"):
+        parent.set_variable(
+            children[0].name, "side_effect()", ValueFormat(max_length=1024)
+        )
+    assert value == dict.fromkeys(keys, 1)
+    frame.evaluate.assert_not_called()
+
+
 def test_mapping_display_name_collision_is_rejected_before_assignment():
     class SameRepr:
         def __repr__(self):

@@ -206,6 +206,7 @@ class Value(VariableContainer):
         )
         self._show_length_override: bool | None = show_length
         self._mapping_keys_cache: tuple[DictKeyOrder, tuple[object, ...]] | None = None
+        self._mapping_name_format: ValueFormat | None = None
 
     def _dict_key_order(self) -> DictKeyOrder:
         if self._dict_key_order_override is not None:
@@ -392,6 +393,8 @@ class Value(VariableContainer):
         inspector = self._inspector(
             dict_key_order=dict_key_order, ordered_keys=cached_keys
         )
+        if isinstance(inspector, MappingInspector) and "indexed" in filter:
+            self._mapping_name_format = name_format
 
         def make_variable(child: ChildObject | range) -> Variable:
             if isinstance(child, range):
@@ -595,7 +598,9 @@ class Value(VariableContainer):
         mapping_key = None
         matched_mapping_key = False
         if isinstance(inspector, MappingInspector) and not bracketed:
-            matches = inspector.matching_keys(name, format)
+            matches = inspector.matching_keys(
+                name, format, name_format=self._mapping_name_format
+            )
             if matches:
                 if not inspector.editable:
                     raise DebugpyServerError(

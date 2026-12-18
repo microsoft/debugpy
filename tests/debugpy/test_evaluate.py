@@ -1814,6 +1814,85 @@ def test_set_variable(pyfile, target, run):
         assert backchannel.receive() == 1000
 
 
+@pytest.mark.parametrize("name_length", [None, 12])
+def test_set_variable_uses_mapping_child_name_format(
+    pyfile, target, run, name_length
+):
+    @pyfile
+    def code_to_debug():
+        from collections.abc import Mapping
+        import debuggee
+
+        debuggee.setup()
+
+        class ImmutableMapping(Mapping):
+            def __init__(self, data):
+                self._data = data
+
+            def __getitem__(self, key):
+                return self._data[key]
+
+            def __iter__(self):
+                return iter(self._data)
+
+            def __len__(self):
+                return len(self._data)
+
+        key = "x" * 80
+        mutable = {key: 1}
+        immutable = ImmutableMapping({key: 1})
+        events = []
+        mutable, immutable, events  # @bp
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+
+        def evaluate(expression):
+            return session.request(
+                "evaluate", {"expression": expression, "frameId": stop.frame_id}
+            )
+
+        def children(expression):
+            reference = evaluate(expression)["variablesReference"]
+            arguments = {"variablesReference": reference, "filter": "indexed"}
+            if name_length is not None:
+                arguments["debugpy.nameFormat"] = {
+                    "debugpy.maxLength": name_length,
+                    "debugpy.truncationSuffix": "...",
+                }
+            (child,) = session.request("variables", arguments)["variables"]
+            assert child["name"] != repr("x" * 80)
+            return reference, child["name"]
+
+        reference, name = children("mutable")
+        assert session.request(
+            "setVariable",
+            {
+                "variablesReference": reference,
+                "name": name,
+                "value": "events.append('edited') or 2",
+            },
+        )["value"] == "2"
+        assert evaluate("mutable[key]")["result"] == "2"
+
+        reference, name = children("immutable")
+        with pytest.raises(MessageHandlingError, match="read-only"):
+            session.request(
+                "setVariable",
+                {
+                    "variablesReference": reference,
+                    "name": name,
+                    "value": "events.append('should not run') or 3",
+                },
+            )
+        assert evaluate("events")["result"] == "['edited']"
+        assert evaluate("immutable[key]")["result"] == "1"
+        session.request_continue()
+
+
 def test_set_expression(pyfile, target, run):
     @pyfile
     def code_to_debug():

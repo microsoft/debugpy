@@ -1222,14 +1222,19 @@ class MappingInspector(_LengthIndexedInspector):
             except BaseException:
                 break
 
-    def matching_keys(self, name: str, format: ValueFormat) -> list[object]:
+    def matching_keys(
+        self, name: str, format: ValueFormat, *, name_format: ValueFormat | None = None
+    ) -> list[object]:
         formats = [format]
-        for alternative in (
-            dataclasses.replace(format, hex=not format.hex),
-            ValueFormat(),
-        ):
+        if name_format is not None and name_format not in formats:
+            formats.append(name_format)
+        for candidate in tuple(formats):
+            alternative = dataclasses.replace(candidate, hex=not candidate.hex)
             if alternative not in formats:
                 formats.append(alternative)
+        default = ValueFormat()
+        if default not in formats:
+            formats.append(default)
         matches = []
         for key in self._iter_keys():
             child = IndexedChildObject(key, None, use_brackets=False)
