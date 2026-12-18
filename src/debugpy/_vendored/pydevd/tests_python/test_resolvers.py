@@ -40,6 +40,51 @@ def test_dict_resolver_hex():
     ]
 
 
+def test_dict_resolver_evaluate_name_only_for_literal_keys():
+    import collections
+    import enum
+    from _pydevd_bundle.pydevd_resolver import DictResolver
+
+    class Color(enum.IntEnum):
+        RED = 1
+
+    class Name(str):
+        def __repr__(self):
+            return "Name<%s>" % (str.__str__(self),)
+
+    class Key(object):
+        pass
+
+    Point = collections.namedtuple("Point", "x y")
+    dct = {
+        Color.RED: 1,
+        float("inf"): 2,
+        float("nan"): 3,
+        complex(float("inf"), 1): 4,
+        frozenset([Key()]): 5,
+        Name("x"): 6,
+        Point(1, 2): 7,
+        (1, float("-inf")): 8,
+        1.5: 9,
+        complex(1, 2): 10,
+        frozenset([1]): 11,
+        (1, "a", None): 12,
+    }
+    contents = clear_contents_debug_adapter_protocol(DictResolver().get_contents_debug_adapter_protocol(dct))
+    contents.pop(-1)  # len()
+    evaluate_names = dict((value, evaluate_name) for _name, value, evaluate_name in contents)
+    for value in range(1, 9):
+        # repr() of these keys is not a valid expression for the key
+        assert evaluate_names[value] is None
+    assert evaluate_names[9] == "[1.5]"
+    assert evaluate_names[10] == "[(1+2j)]"
+    assert evaluate_names[11] == "[frozenset({1})]"
+    assert evaluate_names[12] == "[(1, 'a', None)]"
+    for _name, value, evaluate_name in contents:
+        if evaluate_name is not None:
+            assert eval("dct" + evaluate_name) == value
+
+
 def test_object_resolver_simple():
     from _pydevd_bundle.pydevd_resolver import DefaultResolver
 

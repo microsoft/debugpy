@@ -1,6 +1,7 @@
 from _pydev_bundle import pydev_log
 from _pydevd_bundle.pydevd_utils import hasattr_checked, DAPGrouper, Timer
 from io import StringIO
+import math
 import traceback
 from os.path import basename
 
@@ -232,13 +233,20 @@ def _does_obj_repr_evaluate_to_obj(obj):
     the same object, return True, otherwise, return False.
     """
     try:
-        if isinstance(obj, tuple):
+        # Subclasses (IntEnum members, namedtuples, numpy scalars...) have their
+        # own repr, which usually can't be evaluated back.
+        obj_type = type(obj)
+        if obj_type is tuple or obj_type is frozenset:
             for o in obj:
                 if not _does_obj_repr_evaluate_to_obj(o):
                     return False
             return True
-        else:
-            return isinstance(obj, _basic_immutable_types)
+        if obj_type is float:
+            # repr() gives "inf" or "nan", which aren't valid expressions.
+            return math.isfinite(obj)
+        if obj_type is complex:
+            return math.isfinite(obj.real) and math.isfinite(obj.imag)
+        return obj_type in _basic_immutable_types
     except:
         return False
 
