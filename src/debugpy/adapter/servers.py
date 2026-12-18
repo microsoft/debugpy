@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -60,6 +61,11 @@ class Connection(object):
 
     ppid: int | None
 
+    peer_socket_inode: int | None
+    """On Linux, the inode of the server's end of the connection, or None if it
+    couldn't be determined.
+    """
+
     channel: messaging.JsonMessageChannel
 
     def __init__(self, sock: socket.socket):
@@ -72,6 +78,8 @@ class Connection(object):
         self.server = None
 
         self.pid = None
+
+        self.peer_socket_inode = _get_peer_socket_inode(sock)
 
         stream = messaging.JsonIOStream.from_socket(sock, str(self))
         self.channel = messaging.JsonMessageChannel(stream, self)
@@ -180,6 +188,23 @@ class Connection(object):
 
     def __str__(self):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
+
+    @property
+    def can_signal_reported_pid(self) -> bool:
+        """Whether the adapter may send a signal to the PID reported by this server.
+
+        The PID is self-reported. On Windows and macOS, other users can't read the
+        access token from process command lines, so the token is enough to trust it.
+        Elsewhere, only trust it if that process is the one holding the server's end
+        of this connection, which can currently only be verified on Linux.
+        """
+        if sys.platform in ("win32", "darwin"):
+            return True
+        return (
+            sys.platform == "linux"
+            and self.peer_socket_inode is not None
+            and _process_has_socket(self.pid, self.peer_socket_inode)
+        )
 
     def authenticate(self):
         if access_token is None and adapter.access_token is None:
@@ -411,6 +436,81 @@ class Server(components.Component):
             _connections.remove(self.connection)
             _connections_changed.set()
         super().disconnect()
+
+
+def _get_peer_socket_inode(sock) -> Union[int, None]:
+    """On Linux, returns the inode of the socket at the other end of a local TCP
+    connection, as recorded by the kernel in /proc/net/tcp[6]. Returns None if it
+    can't be determined, or on other platforms.
+    """
+    if sys.platform != "linux":
+        return None
+
+    def normalize(packed_ip, port):
+        # Treat IPv4-mapped IPv6 addresses as IPv4, since the two ends of the same
+        # connection can be in different address families.
+        if packed_ip[:12] == b"\0" * 10 + b"\xff\xff":
+            packed_ip = packed_ip[12:]
+        return packed_ip, port
+
+    def from_sockaddr(addr):
+        host, port = addr[0], addr[1]
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        return normalize(socket.inet_pton(family, host), port)
+
+    def from_proc(field):
+        ip_hex, port_hex = field.split(":")
+        # Every 32-bit word of the address is printed in host byte order.
+        packed_ip = b"".join(
+            struct.pack("=I", int(ip_hex[i : i + 8], 16))
+            for i in range(0, len(ip_hex), 8)
+        )
+        return normalize(packed_ip, int(port_hex, 16))
+
+    try:
+        local = from_sockaddr(sock.getsockname())
+        peer = from_sockaddr(sock.getpeername())
+        inodes = set()
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path) as f:
+                    lines = f.readlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                # sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+                fields = line.split()
+                # Look for the other end of this connection: same endpoints, but
+                # swapped. Only consider established connections (st == 01).
+                if (
+                    len(fields) > 9
+                    and fields[3] == "01"
+                    and from_proc(fields[1]) == peer
+                    and from_proc(fields[2]) == local
+                ):
+                    inodes.add(int(fields[9]))
+        return inodes.pop() if len(inodes) == 1 else None
+    except Exception:
+        log.swallow_exception("Failed to find the peer socket of {0!r}", sock, level="info")
+        return None
+
+
+def _process_has_socket(pid, inode) -> bool:
+    """On Linux, returns whether the process with the given PID has an open file
+    descriptor for the socket with the given inode.
+    """
+    target = f"socket:[{inode}]"
+    try:
+        fds = os.listdir(f"/proc/{int(pid)}/fd")
+    except Exception:
+        return False
+    for fd in fds:
+        try:
+            if os.readlink(f"/proc/{int(pid)}/fd/{fd}") == target:
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def serve(host="127.0.0.1", port=0):

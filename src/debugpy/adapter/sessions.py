@@ -263,6 +263,13 @@ class Session(util.Observable):
                     if not len(conns):
                         break
                     for conn in conns:
+                        if not conn.can_signal_reported_pid:
+                            log.warning(
+                                "Not killing {0}, because it couldn't be verified that its process owns the server connection.",
+                                conn,
+                            )
+                            pids_killed.add(conn.pid)
+                            continue
                         log.info("Killing {0}", conn)
                         try:
                             os.kill(conn.pid, signal.SIGTERM)

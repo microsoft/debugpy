@@ -2,7 +2,14 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import io
+import os
+import socket
+import struct
+import sys
 import threading
+
+import pytest
 
 from debugpy import adapter
 from debugpy.adapter import servers, sessions
@@ -101,3 +108,139 @@ def test_connection_waits_for_actual_session_attachment(monkeypatch):
     assert len(connections) == 1
     assert connections[0].server is session.server
     assert not channel.closed
+
+
+def _proc_net_addr(host, port):
+    # Format an address the way /proc/net/tcp[6] does: every 32-bit word of the
+    # address in host byte order, followed by the port.
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    packed_ip = socket.inet_pton(family, host)
+    words = struct.unpack("=%dI" % (len(packed_ip) // 4), packed_ip)
+    return "".join("%08X" % w for w in words) + ":%04X" % port
+
+
+@pytest.mark.parametrize("peer_family", ["ipv4", "ipv4_mapped"])
+def test_get_peer_socket_inode_finds_other_end_of_connection(monkeypatch, peer_family):
+    server_addr = ("127.0.0.1", 5678)
+    peer_addr = ("127.0.0.1", 40000)
+
+    def entry(local, remote, st, inode):
+        return "0: %s %s %s 0:0 0:0 0 1000 0 %d\n" % (
+            _proc_net_addr(*local),
+            _proc_net_addr(*remote),
+            st,
+            inode,
+        )
+
+    header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+    files = {
+        "/proc/net/tcp": header
+        # The adapter's own end of the connection.
+        + entry(server_addr, peer_addr, "01", 111)
+        # A stale TIME_WAIT entry for the same endpoints.
+        + entry(peer_addr, server_addr, "06", 0)
+        # The server's end of the connection.
+        + entry(peer_addr, server_addr, "01", 222),
+        "/proc/net/tcp6": header,
+    }
+
+    class FakeSocket:
+        def getsockname(self):
+            if peer_family == "ipv4_mapped":
+                return ("::ffff:" + server_addr[0], server_addr[1], 0, 0)
+            return server_addr
+
+        def getpeername(self):
+            if peer_family == "ipv4_mapped":
+                return ("::ffff:" + peer_addr[0], peer_addr[1], 0, 0)
+            return peer_addr
+
+    monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(
+        servers, "open", lambda path: io.StringIO(files[path]), raising=False
+    )
+    assert servers._get_peer_socket_inode(FakeSocket()) == 222
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
+def test_process_has_socket_of_real_connection():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    client = socket.create_connection(listener.getsockname())
+    sock, _ = listener.accept()
+    try:
+        inode = servers._get_peer_socket_inode(sock)
+        assert inode == os.fstat(client.fileno()).st_ino
+        assert servers._process_has_socket(os.getpid(), inode)
+        assert not servers._process_has_socket(os.getppid(), inode)
+        assert not servers._process_has_socket(-1, inode)
+    finally:
+        sock.close()
+        client.close()
+        listener.close()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32", "darwin", "freebsd14"])
+def test_finalize_kills_only_processes_that_own_server_connection(
+    monkeypatch, platform
+):
+    monkeypatch.setattr(sys, "platform", platform)
+    # pid -> inodes of the sockets that process has open
+    processes = {2000: {222}, 3000: {333}, 4000: {999}}
+    monkeypatch.setattr(
+        servers,
+        "_process_has_socket",
+        lambda pid, inode: inode in processes.get(pid, ()),
+    )
+    killed = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(servers, "stop_serving", lambda: None)
+    monkeypatch.setattr(servers, "dont_wait_for_first_connection", lambda: None)
+
+    class DummyConn:
+        can_signal_reported_pid = servers.Connection.can_signal_reported_pid
+
+        def __init__(self, pid, peer_socket_inode):
+            self.pid = pid
+            self.peer_socket_inode = peer_socket_inode
+
+        def __str__(self):
+            return f"Server[pid={self.pid}]"
+
+    class DummyStartRequest:
+        command = "launch"
+
+    class DummyClient:
+        is_connected = False
+        restart_requested = False
+        start_request = DummyStartRequest()
+
+    class DummyLauncher:
+        is_connected = False
+        pid = 1
+
+    conns = [
+        DummyConn(2000, 222),
+        DummyConn(3000, 333),
+        # Reports the PID of a process that isn't on the other end of its connection.
+        DummyConn(4000, 444),
+        # Its end of the connection couldn't be found.
+        DummyConn(5000, None),
+        # Process groups.
+        DummyConn(-1, 666),
+    ]
+    monkeypatch.setattr(servers, "connections", lambda: conns)
+
+    session = sessions.Session()
+    session.client = DummyClient()
+    session.launcher = DummyLauncher()
+    session.finalize("test")
+
+    if platform == "linux":
+        assert sorted(killed) == [2000, 3000]
+    elif platform in ("win32", "darwin"):
+        assert sorted(killed) == [-1, 2000, 3000, 4000, 5000]
+    else:
+        # The reported PID can't be verified on other platforms.
+        assert killed == []
