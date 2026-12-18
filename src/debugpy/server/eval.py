@@ -12,6 +12,7 @@ unit-tested in isolation.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 from itertools import islice
 import threading
@@ -29,6 +30,7 @@ from debugpy.server.errors import DebugpyServerError
 from debugpy.server.inspect.children import (
     ChildObject,
     CustomInspector,
+    IndexedChildObject,
     MappingInspector,
     NumpyInspector,
     ObjectInspector,
@@ -582,6 +584,21 @@ class Value(VariableContainer):
         yield from regular_named[page_start:page_stop]
 
     @override
+    @staticmethod
+    def _indexed_child_named(
+        inspector: ObjectInspector, name: str, format: ValueFormat
+    ) -> IndexedChildObject | None:
+        # A dict item is named by its key's repr, which may be truncated or not
+        # evaluable (inf, enum members), so find the item by its name instead of
+        # evaluating the name.
+        if not isinstance(inspector, MappingInspector):
+            return None
+        name_formats = (dataclasses.replace(format, max_length=32), format)
+        for child in inspector.indexed_children():
+            if any(child.display_name(f) == name for f in name_formats):
+                return child
+        return None
+
     def set_variable(self, name: str, value_expr: str, format: ValueFormat) -> "Value":
         inspector = self._inspector()
         if isinstance(inspector, CustomInspector):
@@ -591,7 +608,11 @@ class Value(VariableContainer):
                 "Pandas inspection children are read-only; use an explicit expression."
             )
         value = self.frame.evaluate(value_expr)
-        if name.startswith("[") and name.endswith("]"):
+        child = self._indexed_child_named(inspector, name, format)
+        if child is not None:
+            self.value[child.key] = value
+            result = self.value[child.key]
+        elif name.startswith("[") and name.endswith("]"):
             key_expr = name[1:-1]
             key = self.frame.evaluate(key_expr)
             self.value[key] = value

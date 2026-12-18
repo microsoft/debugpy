@@ -2615,6 +2615,60 @@ def test_set_variable_respects_scope(pyfile, target, run):
         assert backchannel.receive() == ["global", "changed_global"]
 
 
+def test_set_variable_dict_item(pyfile, target, run):
+    """setVariable must change a dict item, which is named by its key's repr.
+
+    The name can't always be evaluated back into the key: it may be the repr
+    of inf or of an enum member, or be truncated for a long key.
+    """
+
+    @pyfile
+    def code_to_debug():
+        import enum
+
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+
+        class Color(enum.Enum):
+            RED = 1
+
+        d = {"s": 1, 2: 2, float("inf"): 3, Color.RED: 4, "k" * 100: 5}
+        print(d)  # @bp
+        backchannel.send(list(d.values()))
+
+    with debug.Session() as session:
+        backchannel = session.open_backchannel()
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        d = session.get_variable("d", frame_id=stop.frame_id)
+        items = [
+            item
+            for item in session.request(
+                "variables", {"variablesReference": d["variablesReference"]}
+            )["variables"]
+            if item["name"] != "len()"
+        ]
+        assert len(items) == 5
+
+        for i, item in enumerate(items):
+            result = session.request(
+                "setVariable",
+                {
+                    "variablesReference": d["variablesReference"],
+                    "name": item["name"],
+                    "value": str(10 + i),
+                },
+            )
+            assert result == some.dict.containing({"value": str(10 + i)})
+
+        session.request_continue()
+        assert backchannel.receive() == [10, 11, 12, 13, 14]
+
+
 @pytest.mark.parametrize(
     "backend, timeout, operation",
     [
