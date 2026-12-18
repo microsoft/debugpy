@@ -84,6 +84,34 @@ def test_listen_empty_adapter_read_raises(monkeypatch):
     )
 
 
+def _stub_no_debugger(monkeypatch):
+    """No listen() or connect() yet; fail the test if pydevd.settrace() is reached."""
+
+    monkeypatch.setattr(api, "ensure_logging", lambda: None)
+    monkeypatch.setattr(api, "get_global_debugger", lambda: None)
+
+    def settrace(*args, **kwargs):
+        pytest.fail("pydevd.settrace() must not be called without listen() or connect()")
+
+    monkeypatch.setattr(api, "_settrace", settrace)
+
+
+def test_debug_this_thread_without_debugger_is_ignored(monkeypatch):
+    # Without a debugger, pydevd.settrace() would try to connect to a client on its
+    # default port 5678 - raising ConnectionRefusedError, or joining whatever is
+    # listening there.
+    _stub_no_debugger(monkeypatch)
+
+    api.debug_this_thread()
+
+
+@pytest.mark.parametrize("should_trace", [True, False])
+def test_trace_this_thread_without_debugger_is_ignored(monkeypatch, should_trace):
+    _stub_no_debugger(monkeypatch)
+
+    api.trace_this_thread(should_trace)
+
+
 def test_log_to_after_configure_raises(monkeypatch, tmp_path):
     # configure() starts logging, so log_to() must be called before it.
     monkeypatch.setattr(api.ensure_logging, "ensured", False)
