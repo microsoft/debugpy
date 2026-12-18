@@ -177,6 +177,8 @@ class JsonIOStream(object):
         {
             "DEBUGPY_ADAPTER_ACCESS_TOKEN",
             "DEBUGPY_SERVER_ACCESS_TOKEN",
+            "PYDEVD_ACCESS_TOKEN",
+            "PYDEVD_CLIENT_ACCESS_TOKEN",
         }
     )
 

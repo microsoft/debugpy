@@ -185,7 +185,7 @@ def test_finalize_kills_only_verified_descendants(monkeypatch, terminate_debugge
         1000: (1, "start-1000"),
         # Verified at connect time, and reparented since.
         2000: (1, "start-2000"),
-        # Not verified at connect time, but still a descendant.
+        # Not verified at connect time, but still a descendant of the original root.
         3000: (1000, "start-3000"),
         # Verified at connect time, but the PID was reused by another process since.
         4000: (1000, "start-4000-reused"),
@@ -199,15 +199,32 @@ def test_finalize_kills_only_verified_descendants(monkeypatch, terminate_debugge
             lambda pid: processes.get(pid, (None, None))[1],
         ),
     )
-    monkeypatch.delattr(os, "pidfd_open", raising=False)
     killed = []
-    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
+    # Exercise the pinned pidfd termination path deterministically across all platforms.
+    monkeypatch.setattr(sessions.sys, "platform", "linux")
+    monkeypatch.setattr(os, "pidfd_open", lambda pid: 10000 + pid, raising=False)
+    monkeypatch.setattr(
+        sessions.signal,
+        "pidfd_send_signal",
+        lambda fd, sig: killed.append(fd - 10000),
+        raising=False,
+    )
+    monkeypatch.setattr(os, "close", lambda fd: None)
+    monkeypatch.setattr(
+        os,
+        "kill",
+        lambda pid, sig: pytest.fail(f"unpinned os.kill({pid}, {sig}) called"),
+    )
     monkeypatch.setattr(servers, "stop_serving", lambda: None)
     monkeypatch.setattr(servers, "dont_wait_for_first_connection", lambda: None)
 
     class DummyChannel:
         def __init__(self):
             self.closed = False
+            self.sent_requests = []
+
+        def send_request(self, command, arguments=None):
+            self.sent_requests.append((command, arguments))
 
         def close(self):
             self.closed = True
@@ -232,6 +249,7 @@ def test_finalize_kills_only_verified_descendants(monkeypatch, terminate_debugge
     class DummyLauncher:
         is_connected = False
         pid = 1000
+        pid_start_time = "start-1000"
 
     verified_at_connect = DummyConn(2000, "start-2000")
     verified_at_finalize = DummyConn(3000, None)
@@ -253,31 +271,223 @@ def test_finalize_kills_only_verified_descendants(monkeypatch, terminate_debugge
     # and neither is a PID that no longer refers to the process that was verified.
     assert sorted(killed) == [2000, 3000]
     assert not verified_at_connect.channel.closed
+    assert not verified_at_finalize.channel.closed
     assert reused.channel.closed
+    assert reused.channel.sent_requests == []
     assert unrelated.channel.closed
+    assert unrelated.channel.sent_requests == []
+
+
+def test_finalize_rejects_descendant_of_reused_launch_root(monkeypatch):
+    # If the original launcher PID exited and was reused by an unrelated process,
+    # late ancestry checks must not trust descendants of the replacement process.
+    processes = {
+        1000: (1, "start-1000-reused"),
+        3000: (1000, "start-3000"),
+    }
+    monkeypatch.setattr(
+        sessions,
+        "_get_process_info",
+        lambda: (
+            lambda pid: processes.get(pid, (None, None))[0],
+            lambda pid: processes.get(pid, (None, None))[1],
+        ),
+    )
+    assert sessions.get_descendant_start_time(1000, {1000: "start-1000"}) is None
+    assert sessions.get_descendant_start_time(3000, {1000: "start-1000"}) is None
+
+    monkeypatch.setattr(
+        sessions,
+        "terminate_process",
+        lambda pid, st: pytest.fail(f"unexpected terminate_process({pid}, {st})"),
+    )
+    monkeypatch.setattr(servers, "stop_serving", lambda: None)
+    monkeypatch.setattr(servers, "dont_wait_for_first_connection", lambda: None)
+
+    class DummyChannel:
+        def __init__(self):
+            self.closed = False
+            self.sent_requests = []
+
+        def send_request(self, command, arguments=None):
+            self.sent_requests.append((command, arguments))
+
+        def close(self):
+            self.closed = True
+
+    class DummyConn:
+        def __init__(self, pid):
+            self.pid = pid
+            self.launch_descendant_start_time = None
+            self.channel = DummyChannel()
+
+        def __str__(self):
+            return f"Server[pid={self.pid}]"
+
+    class DummyStartRequest:
+        command = "launch"
+
+    class DummyClient:
+        is_connected = False
+        restart_requested = False
+        start_request = DummyStartRequest()
+
+    class DummyLauncher:
+        is_connected = False
+        pid = 1000
+        pid_start_time = "start-1000"
+
+    late_child = DummyConn(3000)
+    monkeypatch.setattr(servers, "connections", lambda: [late_child])
+
+    session = sessions.Session()
+    session.client = DummyClient()
+    session.launcher = DummyLauncher()
+    session.finalize("test", terminate_debuggee=True)
+
+    assert late_child.channel.closed
+    assert late_child.channel.sent_requests == []
+
+
+def test_terminate_process_fails_closed_without_pinned_handle(monkeypatch):
+    processes = {
+        1000: (1, "start-1000"),
+        2000: (1, "start-2000"),
+        4000: (1000, "start-4000-reused"),
+    }
+    monkeypatch.setattr(
+        sessions,
+        "_get_process_info",
+        lambda: (
+            lambda pid: processes.get(pid, (None, None))[0],
+            lambda pid: processes.get(pid, (None, None))[1],
+        ),
+    )
+    monkeypatch.setattr(
+        os,
+        "kill",
+        lambda pid, sig: pytest.fail(f"unpinned os.kill({pid}, {sig}) called"),
+    )
+
+    # Platform without pidfd (e.g. macOS): must fail closed without os.kill().
+    monkeypatch.setattr(sessions.sys, "platform", "darwin")
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
+    assert not sessions.terminate_process(2000, "start-2000")
+
+    # Linux kernel where pidfd_open fails with OSError (e.g. ENOSYS): must also fail closed.
+    monkeypatch.setattr(sessions.sys, "platform", "linux")
+    monkeypatch.setattr(
+        os,
+        "pidfd_open",
+        lambda pid: (_ for _ in ()).throw(OSError("ENOSYS")),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        sessions.signal, "pidfd_send_signal", lambda fd, sig: None, raising=False
+    )
+    assert not sessions.terminate_process(2000, "start-2000")
+
+    # Linux pidfd_send_signal PermissionError (e.g. sudo debuggee): must return False
+    # cleanly so _finalize can still fall back to DAP terminate and close the channel.
+    closed_fds = []
+    monkeypatch.setattr(os, "pidfd_open", lambda pid: 10000 + pid, raising=False)
+    monkeypatch.setattr(os, "close", lambda fd: closed_fds.append(fd))
+    monkeypatch.setattr(
+        sessions.signal,
+        "pidfd_send_signal",
+        lambda fd, sig: (_ for _ in ()).throw(PermissionError("EPERM")),
+        raising=False,
+    )
+    assert not sessions.terminate_process(2000, "start-2000")
+    assert closed_fds == [12000]
+
+    # During finalize on a non-pinning platform, verified matching peers are asked to
+    # exit over DAP instead of signaling an unpinned OS PID; reused peers are just closed.
+    monkeypatch.setattr(servers, "stop_serving", lambda: None)
+    monkeypatch.setattr(servers, "dont_wait_for_first_connection", lambda: None)
+
+    class DummyChannel:
+        def __init__(self):
+            self.closed = False
+            self.sent_requests = []
+
+        def send_request(self, command, arguments=None):
+            self.sent_requests.append((command, arguments))
+            return None
+
+        def close(self):
+            self.closed = True
+
+    class DummyConn:
+        def __init__(self, pid, start_time):
+            self.pid = pid
+            self.launch_descendant_start_time = start_time
+            self.channel = DummyChannel()
+
+        def __str__(self):
+            return f"Server[pid={self.pid}]"
+
+    class DummyStartRequest:
+        command = "launch"
+
+    class DummyClient:
+        is_connected = False
+        restart_requested = False
+        start_request = DummyStartRequest()
+
+    class DummyLauncher:
+        is_connected = False
+        pid = 1000
+        pid_start_time = "start-1000"
+
+    verified = DummyConn(2000, "start-2000")
+    reused = DummyConn(4000, "start-4000")
+    monkeypatch.setattr(servers, "connections", lambda: [verified, reused])
+
+    session = sessions.Session()
+    session.client = DummyClient()
+    session.launcher = DummyLauncher()
+    session.finalize("test", terminate_debuggee=True)
+
+    assert verified.channel.sent_requests == [("terminate", None)]
+    assert verified.channel.closed
+    assert reused.channel.sent_requests == []
+    assert reused.channel.closed
 
 
 def test_descendant_start_time_identifies_process(monkeypatch):
     me = os.getpid()
+    me_start_time = sessions.get_process_start_time(me)
+    assert me_start_time is not None
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
-        assert sessions.get_descendant_start_time(me, {me}) is not None
-        start_time = sessions.get_descendant_start_time(proc.pid, {me})
+        assert sessions.get_descendant_start_time(me, {me: me_start_time}) == me_start_time
+        assert sessions.get_descendant_start_time(me, {me: "wrong-root-start"}) is None
+        start_time = sessions.get_descendant_start_time(proc.pid, {me: me_start_time})
         assert start_time is not None
         assert sessions.is_same_process(proc.pid, start_time)
-        assert sessions.get_descendant_start_time(me, {proc.pid}) is None
-        assert sessions.get_descendant_start_time(-1, {me}) is None
-        assert sessions.get_descendant_start_time(0, {me}) is None
-        assert sessions.get_descendant_start_time(proc.pid, set()) is None
+        assert sessions.get_descendant_start_time(proc.pid, {me: "wrong-root-start"}) is None
+        assert sessions.get_descendant_start_time(me, {proc.pid: start_time}) is None
+        assert sessions.get_descendant_start_time(-1, {me: me_start_time}) is None
+        assert sessions.get_descendant_start_time(0, {me: me_start_time}) is None
+        assert sessions.get_descendant_start_time(proc.pid, {}) is None
 
         assert not sessions.terminate_process(proc.pid, "not its start time")
         assert proc.poll() is None
-        assert sessions.terminate_process(proc.pid, start_time)
-        proc.wait(timeout=10)
+
+        can_pin = sys.platform == "win32" or (
+            hasattr(os, "pidfd_open") and hasattr(sessions.signal, "pidfd_send_signal")
+        )
+        if can_pin:
+            assert sessions.terminate_process(proc.pid, start_time)
+            proc.wait(timeout=10)
+        else:
+            assert not sessions.terminate_process(proc.pid, start_time)
+            assert proc.poll() is None
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -288,7 +498,7 @@ def test_descendant_start_time_identifies_process(monkeypatch):
         raise OSError("process lookup failed")
 
     monkeypatch.setattr(sessions, "_get_process_info", fail)
-    assert sessions.get_descendant_start_time(12345, {me}) is None
+    assert sessions.get_descendant_start_time(12345, {me: me_start_time}) is None
     assert not sessions.is_same_process(me, "any")
 
 
@@ -384,6 +594,7 @@ def test_json_io_stream_redacts_tokens_in_logs():
             "debugServerAccessToken": "secret-server-token",
             "env": {
                 "debugpy_adapter_access_token": "secret-adapter-env-token",
+                "PYDEVD_CLIENT_ACCESS_TOKEN": "secret-pydevd-env-token",
                 "PATH": "/usr/bin",
             },
         },
@@ -395,6 +606,7 @@ def test_json_io_stream_redacts_tokens_in_logs():
     assert redacted["arguments"]["adapterAccessToken"] == "<redacted>"
     assert redacted["arguments"]["debugServerAccessToken"] == "<redacted>"
     assert redacted["arguments"]["env"]["debugpy_adapter_access_token"] == "<redacted>"
+    assert redacted["arguments"]["env"]["PYDEVD_CLIENT_ACCESS_TOKEN"] == "<redacted>"
     assert redacted["arguments"]["env"]["PATH"] == "/usr/bin"
     assert redacted["arguments"]["program"] == "app.py"
     assert redacted["body"]["clientAccessToken"] == "<redacted>"

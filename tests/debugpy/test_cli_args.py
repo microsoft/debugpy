@@ -164,3 +164,99 @@ def test_launch_keeps_adapter_access_token_out_of_cmdline_and_env(pyfile, target
     assert "--adapter-access-token" not in info["cmdline"]
     assert all(info["cli_token"] not in arg for arg in info["cmdline"])
     assert not info["has_token_env"]
+
+
+def test_launch_subprocess_keeps_access_token_out_of_cmdline_and_env(pyfile, target):
+    @pyfile
+    def child():
+        import json
+        import os
+        import psutil
+
+        print(
+            json.dumps(
+                {
+                    "kind": "script",
+                    "pid": os.getpid(),
+                    "cmdline": psutil.Process(os.getpid()).cmdline(),
+                    "token_env_keys": sorted(
+                        k for k in os.environ if "ACCESS_TOKEN" in k.upper()
+                    ),
+                }
+            )
+        )
+
+    @pyfile
+    def parent():
+        import json
+        import os
+        import subprocess
+        import sys
+        import debugpy
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+        cli_opts = debugpy.get_cli_options()
+        token = cli_opts.adapter_access_token if cli_opts else None
+
+        env = os.environ.copy()
+        script_out = subprocess.check_output(
+            [sys.executable, sys.argv[1]], env=env, text=True
+        )
+
+        child_c_code = (
+            "import json, os, psutil; "
+            "print(json.dumps({"
+            "'kind': 'code', "
+            "'pid': os.getpid(), "
+            "'cmdline': psutil.Process(os.getpid()).cmdline(), "
+            "'token_env_keys': sorted(k for k in os.environ if 'ACCESS_TOKEN' in k.upper()), "
+            "}))"
+        )
+        code_out = subprocess.check_output(
+            [sys.executable, "-c", child_c_code], env=env, text=True
+        )
+
+        backchannel.send(
+            {
+                "token": token,
+                "children": [
+                    json.loads(script_out.strip().splitlines()[-1]),
+                    json.loads(code_out.strip().splitlines()[-1]),
+                ],
+            }
+        )
+
+    with debug.Session() as parent_session:
+        parent_session.config["subProcess"] = True
+        backchannel = parent_session.open_backchannel()
+        with runners.launch(parent_session, target(parent, args=[child])):
+            pass
+
+        attached_pids = []
+        for _ in range(2):
+            child_config = parent_session.wait_for_next_event("debugpyAttach")
+            parent_session.proceed()
+            child_config = dict(child_config)
+            child_config.pop("isOutputRedirected", None)
+            child_config["request"] = "attach"
+            attached_pids.append(child_config["subProcessId"])
+
+            with debug.Session(child_config) as child_session:
+                with child_session.start():
+                    pass
+
+        result = backchannel.receive()
+
+    token = result["token"]
+    assert isinstance(token, str) and len(token) == 64
+    children = result["children"]
+    assert [c["kind"] for c in children] == ["script", "code"]
+    assert [c["pid"] for c in children] == attached_pids
+    for info in children:
+        assert "--adapter-access-token" not in info["cmdline"]
+        assert "--client-access-token" not in info["cmdline"]
+        assert "--access-token" not in info["cmdline"]
+        assert all(token not in arg for arg in info["cmdline"]), info
+        assert info["token_env_keys"] == [], info

@@ -105,6 +105,21 @@ def _get_ppid_map_windows() -> dict[int, int]:
     return ppid_map
 
 
+def _get_process_times_windows(kernel32, handle) -> Union[int, None]:
+    from ctypes import wintypes
+
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [
+        ctypes.POINTER(wintypes.FILETIME)
+    ] * 4
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+        return None
+    creation_time = times[0]
+    return (creation_time.dwHighDateTime << 32) | creation_time.dwLowDateTime
+
+
 def _get_start_time_windows(pid: int) -> Union[int, None]:
     from ctypes import wintypes
 
@@ -113,10 +128,6 @@ def _get_start_time_windows(pid: int) -> Union[int, None]:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [
-        ctypes.POINTER(wintypes.FILETIME)
-    ] * 4
-    kernel32.GetProcessTimes.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
 
@@ -124,11 +135,36 @@ def _get_start_time_windows(pid: int) -> Union[int, None]:
     if not handle:
         return None
     try:
-        times = [wintypes.FILETIME() for _ in range(4)]
-        if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
-            return None
-        creation_time = times[0]
-        return (creation_time.dwHighDateTime << 32) | creation_time.dwLowDateTime
+        return _get_process_times_windows(kernel32, handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _terminate_process_windows(pid: int, start_time) -> bool:
+    from ctypes import wintypes
+
+    PROCESS_TERMINATE = 0x0001
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    # Pin the process with one handle for both identity verification and termination,
+    # so the PID can't be reused between the check and TerminateProcess().
+    handle = kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, False, pid
+    )
+    if not handle:
+        return False
+    try:
+        if _get_process_times_windows(kernel32, handle) != start_time:
+            return False
+        return bool(kernel32.TerminateProcess(handle, int(signal.SIGTERM)))
     finally:
         kernel32.CloseHandle(handle)
 
@@ -203,8 +239,27 @@ def _get_process_info():
     return _ps_process_info()
 
 
-def _has_ancestor(pid, ancestor_pids, get_parent_pid) -> bool:
+def get_process_start_time(pid: int):
+    """Returns the OS start time identifying pid, or None if unavailable."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        _, get_start_time = _get_process_info()
+        return get_start_time(pid)
+    except Exception:
+        log.swallow_exception(
+            "Failed to get the start time of PID={0}:", pid, level="warning"
+        )
+        return None
+
+
+def _has_ancestor(
+    pid: int, roots: dict[int, object], get_parent_pid, get_start_time
+) -> bool:
     current = pid
+    current_start_time = get_start_time(pid)
+    if current_start_time is None:
+        return False
     visited: set[int] = set()
     for _ in range(_MAX_ANCESTOR_DEPTH):
         if current <= 1 or current in visited:
@@ -213,18 +268,35 @@ def _has_ancestor(pid, ancestor_pids, get_parent_pid) -> bool:
         ppid = get_parent_pid(current)
         if ppid is None or ppid <= 0:
             return False
-        if ppid in ancestor_pids:
-            return True
+        parent_start_time = get_start_time(ppid)
+        if parent_start_time is None:
+            return False
+        # When start times are comparable integers (Linux jiffies, Windows FILETIME),
+        # an ancestor must not have been created after its child (PID reuse).
+        if (
+            isinstance(parent_start_time, int)
+            and isinstance(current_start_time, int)
+            and parent_start_time > current_start_time
+        ):
+            return False
+        if ppid in roots:
+            return parent_start_time == roots[ppid]
         current = ppid
+        current_start_time = parent_start_time
     return False
 
 
-def get_descendant_start_time(pid: int, ancestor_pids: set[int]):
-    """If pid refers to one of ancestor_pids or to an OS process-tree descendant of one
-    of them, returns the start time of that process, which can be passed to
-    is_same_process() later. Otherwise, or if that can't be determined, returns None.
+def get_descendant_start_time(pid: int, ancestor_roots: dict[int, object]):
+    """If pid refers to one of ancestor_roots (matching its recorded start time) or to
+    an OS process-tree descendant of one of them, returns the start time of that
+    process, which can be passed to is_same_process() / terminate_process() later.
+    Otherwise, or if that can't be determined, returns None.
     """
-    roots = {p for p in ancestor_pids if isinstance(p, int) and p > 0}
+    roots = {
+        p: st
+        for p, st in ancestor_roots.items()
+        if isinstance(p, int) and p > 0 and st is not None
+    }
     if not isinstance(pid, int) or pid <= 0 or not roots:
         return None
     try:
@@ -232,7 +304,10 @@ def get_descendant_start_time(pid: int, ancestor_pids: set[int]):
         start_time = get_start_time(pid)
         if start_time is None:
             return None
-        if pid not in roots and not _has_ancestor(pid, roots, get_parent_pid):
+        is_verified = (pid in roots and start_time == roots[pid]) or _has_ancestor(
+            pid, roots, get_parent_pid, get_start_time
+        )
+        if not is_verified:
             return None
         # Make sure that the PID wasn't reused while its ancestry was being checked.
         return start_time if get_start_time(pid) == start_time else None
@@ -248,7 +323,7 @@ def get_descendant_start_time(pid: int, ancestor_pids: set[int]):
 
 def is_same_process(pid: int, start_time) -> bool:
     """Whether pid still refers to the process that had the specified start time."""
-    if start_time is None:
+    if not isinstance(pid, int) or pid <= 0 or start_time is None:
         return False
     try:
         _, get_start_time = _get_process_info()
@@ -261,47 +336,67 @@ def is_same_process(pid: int, start_time) -> bool:
 
 
 def terminate_process(pid: int, start_time) -> bool:
-    """Sends SIGTERM to pid if it still refers to the process that had the specified
-    start time. Returns False without sending the signal if it doesn't.
+    """Terminates pid only if the process can be pinned by a stable OS handle and still
+    refers to the process with the specified start time. Fails closed without signaling
+    if the identity doesn't match or cannot be pinned on this platform.
     """
+    if not isinstance(pid, int) or pid <= 0 or start_time is None:
+        return False
+
+    if sys.platform == "win32":
+        return _terminate_process_windows(pid, start_time)
+
     pidfd_open = getattr(os, "pidfd_open", None)
     pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
-    pidfd = None
-    if pidfd_open is not None and pidfd_send_signal is not None:
-        try:
-            # Pin the process, so that its PID can't be reused by another process
-            # between the identity check below and sending the signal.
-            pidfd = pidfd_open(pid)
-        except ProcessLookupError:
-            return False
-        except OSError:
-            pass  # pidfd is not supported by the kernel; fall back to os.kill().
+    if pidfd_open is None or pidfd_send_signal is None:
+        return False
+
+    try:
+        # Pin the process, so that its PID can't be reused by another process
+        # between the identity check below and sending the signal.
+        pidfd = pidfd_open(pid)
+    except OSError:
+        return False
     try:
         if not is_same_process(pid, start_time):
             return False
-        if pidfd is not None and pidfd_send_signal is not None:
+        try:
             pidfd_send_signal(pidfd, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return False
         return True
     finally:
-        if pidfd is not None:
-            os.close(pidfd)
+        os.close(pidfd)
 
 
-def launch_root_pids() -> set[int]:
+def _request_channel_terminate(channel, timeout: float = 1.0) -> None:
+    """Asks a connected debug server to terminate itself over its own DAP channel,
+    without signaling any OS PID.
+    """
+    done = threading.Event()
+    req = channel.send_request("terminate")
+    if hasattr(req, "on_response"):
+        req.on_response(lambda _response: done.set())
+        done.wait(timeout=timeout)
+
+
+def launch_roots() -> dict[int, object]:
     with _lock:
-        return {
-            session.launcher.pid
-            for session in _sessions
-            if session.launcher
-            and isinstance(session.launcher.pid, int)
-            and session.launcher.pid > 0
-        }
+        roots: dict[int, object] = {}
+        for session in _sessions:
+            launcher = session.launcher
+            if (
+                launcher
+                and isinstance(launcher.pid, int)
+                and launcher.pid > 0
+                and getattr(launcher, "pid_start_time", None) is not None
+            ):
+                roots[launcher.pid] = launcher.pid_start_time
+        return roots
 
 
 def get_launch_descendant_start_time(pid: int):
-    return get_descendant_start_time(pid, launch_root_pids())
+    return get_descendant_start_time(pid, launch_roots())
 
 
 class Session(util.Observable):
@@ -535,11 +630,15 @@ class Session(util.Observable):
                 )
 
                 pids_killed = set()
-                root_pids: set[int] = set()
+                root_pids: dict[int, object] = {}
                 if self.launcher and self.launcher.pid is not None:
                     # Already killed above.
                     pids_killed.add(self.launcher.pid)
-                    root_pids.add(self.launcher.pid)
+                    launcher_start_time = getattr(
+                        self.launcher, "pid_start_time", None
+                    )
+                    if launcher_start_time is not None:
+                        root_pids[self.launcher.pid] = launcher_start_time
 
                 while True:
                     conns = [
@@ -569,14 +668,27 @@ class Session(util.Observable):
                             continue
                         log.info("Killing {0}", conn)
                         try:
-                            # The PID might have been reused by an unrelated process
-                            # after it was verified, so this checks it again.
+                            # Pin the process by OS handle and re-verify its start time
+                            # before terminating it so a reused PID is never signaled.
                             if not terminate_process(conn.pid, start_time):
-                                log.warning(
-                                    "Not killing {0}: its PID no longer refers to "
-                                    "the verified process.",
-                                    conn,
-                                )
+                                if is_same_process(conn.pid, start_time):
+                                    # Platform/kernel couldn't pin a process handle
+                                    # (e.g. macOS); ask the connected server itself to
+                                    # exit over DAP instead of signaling an unpinned PID.
+                                    try:
+                                        _request_channel_terminate(conn.channel)
+                                    except Exception:
+                                        log.swallow_exception(
+                                            "Failed to request termination of {0}:",
+                                            conn,
+                                            level="warning",
+                                        )
+                                else:
+                                    log.warning(
+                                        "Not killing {0}: its PID no longer refers to "
+                                        "the verified process.",
+                                        conn,
+                                    )
                                 conn.channel.close()
                         except Exception:
                             log.swallow_exception("Failed to kill {0}", conn)

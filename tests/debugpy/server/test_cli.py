@@ -534,3 +534,47 @@ def test_adapter_access_token_from_environment_ignored_without_connect(pyfile):
         text=True,
     )
     assert json.loads(output) == {"token": None, "env_present": False}
+
+
+def test_pydev_monkey_passes_tokens_via_env_not_argv(monkeypatch):
+    # Import debugpy.server first so vendored pydevd is on sys.path.
+    import debugpy.server  # noqa: F401
+    import pydevd
+    from _pydev_bundle import pydev_monkey
+
+    setup = {
+        "client": "127.0.0.1",
+        "port": 5678,
+        "multiprocess": True,
+        "access-token": "server-secret-token",
+        "client-access-token": "adapter-secret-token",
+    }
+    monkeypatch.setattr(pydevd.SetupHolder, "setup", setup)
+
+    script_args = pydev_monkey.patch_args([sys.executable, "child.py"])
+    assert "--access-token" not in script_args
+    assert "--client-access-token" not in script_args
+    assert all("server-secret-token" not in str(a) for a in script_args)
+    assert all("adapter-secret-token" not in str(a) for a in script_args)
+
+    code_args = pydev_monkey.patch_args([sys.executable, "-c", "print(1)"])
+    assert all("server-secret-token" not in str(a) for a in code_args)
+    assert all("adapter-secret-token" not in str(a) for a in code_args)
+
+    original_env = {"PATH": "/usr/bin"}
+    patched_env = pydev_monkey._with_pydevd_tokens_env(original_env)
+    assert patched_env["PYDEVD_ACCESS_TOKEN"] == "server-secret-token"
+    assert patched_env["PYDEVD_CLIENT_ACCESS_TOKEN"] == "adapter-secret-token"
+    assert "PYDEVD_ACCESS_TOKEN" not in original_env
+
+    patched_list = pydev_monkey._with_pydevd_tokens_env_list(
+        [b"PATH=/usr/bin", b"PYDEVD_CLIENT_ACCESS_TOKEN=stale"]
+    )
+    assert b"PYDEVD_CLIENT_ACCESS_TOKEN=stale" not in patched_list
+    assert b"PYDEVD_ACCESS_TOKEN=server-secret-token" in patched_list
+    assert b"PYDEVD_CLIENT_ACCESS_TOKEN=adapter-secret-token" in patched_list
+
+    # Unpatched Windows commands with quotes must keep the exact original string object
+    # so create_CreateProcess doesn't inject tokens into processes where pydevd won't run.
+    unpatched_cmd = '"C:\\Program Files\\Python312\\python.exe" --version'
+    assert pydev_monkey.patch_arg_str_win(unpatched_cmd) is unpatched_cmd

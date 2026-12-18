@@ -27,6 +27,9 @@ class Launcher(components.Component):
             self.pid = None
             """Process ID of the debuggee process, as reported by the launcher."""
 
+            self.pid_start_time = None
+            """Start time of the debuggee process when self.pid was captured."""
+
             self.exit_code = None
             """Exit code of the debuggee process."""
 
@@ -34,7 +37,11 @@ class Launcher(components.Component):
 
     @message_handler
     def process_event(self, event):
-        self.pid = event("systemProcessId", int)
+        pid = event("systemProcessId", int)
+        # Capture start time before assigning self.pid so observers woken by self.pid
+        # always see a consistent (pid, pid_start_time) pair.
+        self.pid_start_time = sessions.get_process_start_time(pid)
+        self.pid = pid
         self.client.propagate_after_start(event)
 
     @message_handler

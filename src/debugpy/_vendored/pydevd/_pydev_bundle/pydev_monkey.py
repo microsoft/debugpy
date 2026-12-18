@@ -189,8 +189,74 @@ def _separate_future_imports(code):
         return "", code
 
 
+_PYDEVD_ACCESS_TOKEN_ENV = "PYDEVD_ACCESS_TOKEN"
+_PYDEVD_CLIENT_ACCESS_TOKEN_ENV = "PYDEVD_CLIENT_ACCESS_TOKEN"
+
+
+def _get_pydevd_tokens() -> dict[str, str]:
+    from pydevd import SetupHolder
+
+    setup = SetupHolder.setup
+    if not setup:
+        return {}
+    tokens: dict[str, str] = {}
+    access_token = setup.get("access-token")
+    if access_token:
+        tokens[_PYDEVD_ACCESS_TOKEN_ENV] = str(access_token)
+    client_access_token = setup.get("client-access-token")
+    if client_access_token:
+        tokens[_PYDEVD_CLIENT_ACCESS_TOKEN_ENV] = str(client_access_token)
+    return tokens
+
+
+def _with_pydevd_tokens_env(env):
+    tokens = _get_pydevd_tokens()
+    if not tokens:
+        return env
+    new_env = os.environ.copy() if env is None else dict(env)
+    use_bytes = bool(new_env) and all(isinstance(k, bytes) for k in new_env)
+    for key, val in tokens.items():
+        if IS_WINDOWS:
+            for existing in [k for k in new_env if isinstance(k, str) and k.upper() == key]:
+                del new_env[existing]
+            new_env[key] = val
+        else:
+            key_bytes = os.fsencode(key)
+            new_env.pop(key, None)
+            new_env.pop(key_bytes, None)
+            if use_bytes:
+                new_env[key_bytes] = os.fsencode(val)
+            else:
+                new_env[key] = val
+    return new_env
+
+
+def _with_pydevd_tokens_env_list(env_list):
+    tokens = _get_pydevd_tokens()
+    if not tokens:
+        return env_list
+    if env_list is None:
+        if hasattr(os, "environb"):
+            base = [k + b"=" + v for k, v in os.environb.items()]
+        else:
+            base = [os.fsencode(k) + b"=" + os.fsencode(v) for k, v in os.environ.items()]
+    else:
+        base = list(env_list)
+    token_prefixes = tuple(os.fsencode(k) + b"=" for k in tokens)
+    result = [
+        entry for entry in base if not any(os.fsencode(entry).startswith(prefix) for prefix in token_prefixes)
+    ]
+    for key, val in tokens.items():
+        result.append(os.fsencode(key) + b"=" + os.fsencode(val))
+    return result
+
+
 def _get_python_c_args(host, port, code, args, setup) -> bytes | str:
     setup = _get_setup_updated_with_protocol_and_ppid(setup)
+    # Keep access tokens off the child's command line; the process-creation hooks
+    # pass them via popped environment variables instead.
+    setup.pop("access-token", None)
+    setup.pop("client-access-token", None)
 
     # i.e.: We want to make the repr sorted so that it works in tests.
     setup_repr = setup if setup is None else (sorted_dict_repr(setup))
@@ -218,8 +284,8 @@ def _get_python_c_args(host, port, code, args, setup) -> bytes | str:
         PydevdCustomization.DEBUG_MODE,
         host,
         port,
-        setup.get("access-token"),
-        setup.get("client-access-token"),
+        None,
+        None,
         setup_repr,
         code,
     )
@@ -1143,7 +1209,8 @@ def patch_args(args, is_exec=False, cwd=None, env=None):
 
         new_args.extend(
             setup_to_argv(
-                _get_setup_updated_with_protocol_and_ppid(SetupHolder.setup, is_exec=is_exec), skip_names=set(("module", "cmd-line"))
+                _get_setup_updated_with_protocol_and_ppid(SetupHolder.setup, is_exec=is_exec),
+                skip_names=set(("module", "cmd-line", "access-token", "client-access-token")),
             )
         )
         new_args.append("--file")
@@ -1258,7 +1325,10 @@ def patch_arg_str_win(arg_str):
     # Fix https://youtrack.jetbrains.com/issue/PY-9767 (args may be empty)
     if not args or not is_python(args[0]):
         return arg_str
-    arg_str: str = " ".join(patch_args(args))
+    patched = patch_args(args)
+    if patched is args:
+        return arg_str
+    arg_str: str = " ".join(patched)
     pydev_log.debug("New args: %s", arg_str)
     return arg_str
 
@@ -1294,7 +1364,19 @@ def create_warn_multiproc(original_name):
     return new_warn_multiproc
 
 
+def _get_original_env_variant(original_name):
+    env_name = original_name + "e"
+    func = getattr(os, env_name, None)
+    if func is not None:
+        return func
+    if original_name.startswith("original_"):
+        return getattr(os, original_name[len("original_") :] + "e", None)
+    return None
+
+
 def create_execl(original_name):
+    has_env = original_name.endswith("e")
+
     def new_execl(path, *args):
         """
         os.execl(path, arg0, arg1, ...)
@@ -1302,16 +1384,34 @@ def create_execl(original_name):
         os.execlp(file, arg0, arg1, ...)
         os.execlpe(file, arg0, arg1, ..., env)
         """
+        target_func = getattr(os, original_name)
         if _get_apply_arg_patching():
-            args, executable = _patch_args_for_launch(
-                path, args, is_exec=True, search_path=_uses_path_search(original_name)
+            if has_env and args:
+                cmd_args, env = args[:-1], args[-1]
+            else:
+                cmd_args, env = args, None
+            patched_args, executable = _patch_args_for_launch(
+                path, cmd_args, is_exec=True, env=env, search_path=_uses_path_search(original_name)
             )
             if executable is not None:
                 path = executable
+            if patched_args is not cmd_args:
+                if has_env:
+                    args = tuple(patched_args) + (_with_pydevd_tokens_env(env),)
+                else:
+                    patched_env = _with_pydevd_tokens_env(None)
+                    env_func = _get_original_env_variant(original_name) if patched_env is not None else None
+                    if env_func is not None:
+                        target_func = env_func
+                        args = tuple(patched_args) + (patched_env,)
+                    else:
+                        args = tuple(patched_args)
             send_process_created_message()
             send_process_about_to_be_replaced()
+            with skip_subprocess_arg_patch():
+                return target_func(path, *args)
 
-        return getattr(os, original_name)(path, *args)
+        return target_func(path, *args)
 
     return new_execl
 
@@ -1323,13 +1423,21 @@ def create_execv(original_name):
         os.execvp(file, args)
         """
         if _get_apply_arg_patching():
+            orig_args = args
             args, executable = _patch_args_for_launch(
                 path, args, is_exec=True, search_path=_uses_path_search(original_name)
             )
             if executable is not None:
                 path = executable
+            patched_env = _with_pydevd_tokens_env(None) if args is not orig_args else None
             send_process_created_message()
             send_process_about_to_be_replaced()
+            with skip_subprocess_arg_patch():
+                if patched_env is not None:
+                    env_func = _get_original_env_variant(original_name)
+                    if env_func is not None:
+                        return env_func(path, args, patched_env)
+                return getattr(os, original_name)(path, args)
 
         return getattr(os, original_name)(path, args)
 
@@ -1344,6 +1452,7 @@ def create_execve(original_name):
 
     def new_execve(path, args, env):
         if _get_apply_arg_patching():
+            orig_args = args
             args, executable = _patch_args_for_launch(
                 path,
                 args,
@@ -1351,10 +1460,14 @@ def create_execve(original_name):
                 env=env,
                 search_path=_uses_path_search(original_name),
             )
+            if args is not orig_args:
+                env = _with_pydevd_tokens_env(env)
             if executable is not None:
                 path = executable
             send_process_created_message()
             send_process_about_to_be_replaced()
+            with skip_subprocess_arg_patch():
+                return getattr(os, original_name)(path, args, env)
 
         return getattr(os, original_name)(path, args, env)
 
@@ -1362,20 +1475,42 @@ def create_execve(original_name):
 
 
 def create_spawnl(original_name):
+    has_env = original_name.endswith("e")
+
     def new_spawnl(mode, path, *args):
         """
         os.spawnl(mode, path, arg0, arg1, ...)
+        os.spawnle(mode, path, arg0, arg1, ..., env)
         os.spawnlp(mode, file, arg0, arg1, ...)
+        os.spawnlpe(mode, file, arg0, arg1, ..., env)
         """
+        target_func = getattr(os, original_name)
         if _get_apply_arg_patching():
-            args, executable = _patch_args_for_launch(
-                path, args, search_path=_uses_path_search(original_name)
+            if has_env and args:
+                cmd_args, env = args[:-1], args[-1]
+            else:
+                cmd_args, env = args, None
+            patched_args, executable = _patch_args_for_launch(
+                path, cmd_args, env=env, search_path=_uses_path_search(original_name)
             )
             if executable is not None:
                 path = executable
+            if patched_args is not cmd_args:
+                if has_env:
+                    args = tuple(patched_args) + (_with_pydevd_tokens_env(env),)
+                else:
+                    patched_env = _with_pydevd_tokens_env(None)
+                    env_func = _get_original_env_variant(original_name) if patched_env is not None else None
+                    if env_func is not None:
+                        target_func = env_func
+                        args = tuple(patched_args) + (patched_env,)
+                    else:
+                        args = tuple(patched_args)
             send_process_created_message()
+            with skip_subprocess_arg_patch():
+                return target_func(mode, path, *args)
 
-        return getattr(os, original_name)(mode, path, *args)
+        return target_func(mode, path, *args)
 
     return new_spawnl
 
@@ -1387,12 +1522,20 @@ def create_spawnv(original_name):
         os.spawnvp(mode, file, args)
         """
         if _get_apply_arg_patching():
+            orig_args = args
             args, executable = _patch_args_for_launch(
                 path, args, search_path=_uses_path_search(original_name)
             )
             if executable is not None:
                 path = executable
+            patched_env = _with_pydevd_tokens_env(None) if args is not orig_args else None
             send_process_created_message()
+            with skip_subprocess_arg_patch():
+                if patched_env is not None:
+                    env_func = _get_original_env_variant(original_name)
+                    if env_func is not None:
+                        return env_func(mode, path, args, patched_env)
+                return getattr(os, original_name)(mode, path, args)
 
         return getattr(os, original_name)(mode, path, args)
 
@@ -1407,12 +1550,17 @@ def create_spawnve(original_name):
 
     def new_spawnve(mode, path, args, env):
         if _get_apply_arg_patching():
+            orig_args = args
             args, executable = _patch_args_for_launch(
                 path, args, env=env, search_path=_uses_path_search(original_name)
             )
+            if args is not orig_args:
+                env = _with_pydevd_tokens_env(env)
             if executable is not None:
                 path = executable
             send_process_created_message()
+            with skip_subprocess_arg_patch():
+                return getattr(os, original_name)(mode, path, args, env)
 
         return getattr(os, original_name)(mode, path, args, env)
 
@@ -1429,6 +1577,7 @@ def create_posix_spawn(original_name):
             # posix_spawnp searches for the file using this process's
             # PATH, not the child environment's: only the env-shebang
             # interpreter resolution uses the child environment.
+            orig_args = args
             args, shebang_executable = _patch_args_for_launch(
                 executable,
                 args,
@@ -1436,6 +1585,8 @@ def create_posix_spawn(original_name):
                 search_path=_uses_path_search(original_name),
                 file_env=None,
             )
+            if args is not orig_args:
+                env = _with_pydevd_tokens_env(env)
             if shebang_executable is not None:
                 executable = shebang_executable
             send_process_created_message()
@@ -1522,11 +1673,16 @@ def _patch_fork_exec_args(args, other_args):
     )
     if executable is not None and (len(existing) > 1 or _fork_exec_child_setup_may_change_viability(other_args)):
         return args, other_args
+    patched = new_args is not args
     args = new_args
     if executable is not None and other_args:
         if other_args[0] and isinstance(other_args[0][0], bytes) != isinstance(executable, bytes):
             executable = _get_str_type_compatible(other_args[0][0], executable)
         other_args = ((executable,),) + other_args[1:]
+    if patched and len(other_args) > 4:
+        new_env_list = _with_pydevd_tokens_env_list(other_args[4])
+        if new_env_list is not other_args[4]:
+            other_args = other_args[:4] + (new_env_list,) + other_args[5:]
     return args, other_args
 
 
@@ -1610,7 +1766,14 @@ def create_CreateProcess(original_name):
             import _winapi as _subprocess
 
         if _get_apply_arg_patching():
-            cmd_line = patch_arg_str_win(cmd_line)
+            if cmd_line:
+                new_cmd_line = patch_arg_str_win(cmd_line)
+                if new_cmd_line is not cmd_line:
+                    cmd_line = new_cmd_line
+                    if len(args) >= 5:
+                        new_env = _with_pydevd_tokens_env(args[4])
+                        if new_env is not args[4]:
+                            args = args[:4] + (new_env,) + args[5:]
             send_process_created_message()
 
         return getattr(_subprocess, original_name)(app_name, cmd_line, *args)

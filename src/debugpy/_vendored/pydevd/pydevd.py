@@ -3229,6 +3229,12 @@ def _locked_settrace(
     py_db = get_global_debugger()
     if __setup_holder__:
         SetupHolder.setup = __setup_holder__
+        env_access_token = os.environ.pop("PYDEVD_ACCESS_TOKEN", None)
+        if access_token is None and env_access_token:
+            access_token = env_access_token
+        env_client_access_token = os.environ.pop("PYDEVD_CLIENT_ACCESS_TOKEN", None)
+        if client_access_token is None and env_client_access_token:
+            client_access_token = env_client_access_token
     if py_db is None:
         py_db = PyDB()
         pydevd_vm_type.setup_type()
@@ -3309,8 +3315,16 @@ def _locked_settrace(
         # ok, we're already in debug mode, with all set, so, let's just set the break
         if access_token is not None:
             py_db.authentication.access_token = access_token
+            if SetupHolder.setup is not None:
+                SetupHolder.setup["access-token"] = access_token
+        elif SetupHolder.setup is not None and py_db.authentication.access_token is not None:
+            SetupHolder.setup.setdefault("access-token", py_db.authentication.access_token)
         if client_access_token is not None:
             py_db.authentication.client_access_token = client_access_token
+            if SetupHolder.setup is not None:
+                SetupHolder.setup["client-access-token"] = client_access_token
+        elif SetupHolder.setup is not None and py_db.authentication.client_access_token is not None:
+            SetupHolder.setup.setdefault("client-access-token", py_db.authentication.client_access_token)
 
         t = threadingCurrentThread()
         py_db.set_trace_for_frame_and_parents(t.ident, get_frame().f_back)
@@ -3657,6 +3671,12 @@ def main():
         from _pydevd_bundle.pydevd_command_line_handling import process_command_line
 
         setup = process_command_line(sys.argv)
+        env_access_token = os.environ.pop("PYDEVD_ACCESS_TOKEN", None)
+        if not setup.get("access-token") and env_access_token:
+            setup["access-token"] = env_access_token
+        env_client_access_token = os.environ.pop("PYDEVD_CLIENT_ACCESS_TOKEN", None)
+        if not setup.get("client-access-token") and env_client_access_token:
+            setup["client-access-token"] = env_client_access_token
         SetupHolder.setup = setup
     except ValueError:
         pydev_log.exception()
