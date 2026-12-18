@@ -99,6 +99,12 @@ class SafeRepr(object):
 
         for t, prefix, suffix, comma in self.collection_types:
             if isinstance(obj, t) and has_obj_repr(t):
+                if not obj and t in (set, frozenset):
+                    # "{}" would be an empty dict, and "frozenset({})" isn't valid
+                    return [type(obj).__name__ + "()"]
+                maxlen = getattr(obj, "maxlen", None) if prefix == "deque([" else None
+                if maxlen is not None:
+                    suffix = "], maxlen=" + "".join(self._repr(maxlen, level + 1)) + ")"
                 return self._repr_iter(obj, level, prefix, suffix, comma)
 
         for t, prefix, suffix, item_prefix, item_sep, item_suffix in self.dict_types:  # noqa

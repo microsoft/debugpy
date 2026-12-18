@@ -342,6 +342,10 @@ class TestLists(ContainerBase, SafeReprTestBase):
 class TestFrozensets(ContainerBase, SafeReprTestBase):
     CLASS = frozenset
 
+    def test_empty(self):
+        self.assert_unchanged(frozenset(), "frozenset()")
+        self.assert_unchanged({frozenset(): ()}, "{frozenset(): ()}")
+
 
 class TestSets(ContainerBase, SafeReprTestBase):
     CLASS = set
@@ -354,6 +358,33 @@ class TestSets(ContainerBase, SafeReprTestBase):
 
     def test_large_nested(self):
         pytest.skip("unsupported")
+
+    def test_empty(self):
+        # "{}" would read as an empty dict
+        self.assert_unchanged(set(), "set()")
+        self.assert_unchanged([set()], "[set()]")
+        self.assert_unchanged({1: set()}, "{1: set()}")
+
+    def test_empty_subclass(self):
+        class MySet(set):
+            pass
+
+        self.assert_unchanged(MySet(), "MySet()")
+
+
+class TestDeques(SafeReprTestBase):
+    def test_maxlen(self):
+        self.assert_unchanged(collections.deque([1, 2], maxlen=3), "deque([1, 2], maxlen=3)")
+        self.assert_unchanged(collections.deque(maxlen=0), "deque([], maxlen=0)")
+        self.assert_unchanged([collections.deque([1], 2)], "[deque([1], maxlen=2)]")
+
+    def test_no_maxlen(self):
+        self.assert_unchanged(collections.deque([1, 2]), "deque([1, 2])")
+
+    def test_maxlen_hex(self):
+        saferepr = SafeRepr()
+        saferepr.convert_to_hex = True
+        assert saferepr(collections.deque([10], maxlen=16)) == "deque([0xa], maxlen=0x10)"
 
 
 class TestDicts(SafeReprTestBase):
