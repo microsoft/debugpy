@@ -120,15 +120,16 @@ def _proc_net_addr(host, port):
 
 
 @pytest.mark.parametrize("peer_family", ["ipv4", "ipv4_mapped"])
-def test_get_peer_socket_inode_finds_other_end_of_connection(monkeypatch, peer_family):
+def test_get_peer_socket_info_finds_other_end_of_connection(monkeypatch, peer_family):
     server_addr = ("127.0.0.1", 5678)
     peer_addr = ("127.0.0.1", 40000)
 
-    def entry(local, remote, st, inode):
-        return "0: %s %s %s 0:0 0:0 0 1000 0 %d\n" % (
+    def entry(local, remote, st, uid, inode):
+        return "0: %s %s %s 0:0 0:0 0 %d 0 %d\n" % (
             _proc_net_addr(*local),
             _proc_net_addr(*remote),
             st,
+            uid,
             inode,
         )
 
@@ -136,11 +137,11 @@ def test_get_peer_socket_inode_finds_other_end_of_connection(monkeypatch, peer_f
     files = {
         "/proc/net/tcp": header
         # The adapter's own end of the connection.
-        + entry(server_addr, peer_addr, "01", 111)
+        + entry(server_addr, peer_addr, "01", 1000, 111)
         # A stale TIME_WAIT entry for the same endpoints.
-        + entry(peer_addr, server_addr, "06", 0)
+        + entry(peer_addr, server_addr, "06", 0, 0)
         # The server's end of the connection.
-        + entry(peer_addr, server_addr, "01", 222),
+        + entry(peer_addr, server_addr, "01", 1001, 222),
         "/proc/net/tcp6": header,
     }
 
@@ -159,7 +160,7 @@ def test_get_peer_socket_inode_finds_other_end_of_connection(monkeypatch, peer_f
     monkeypatch.setattr(
         servers, "open", lambda path: io.StringIO(files[path]), raising=False
     )
-    assert servers._get_peer_socket_inode(FakeSocket()) == 222
+    assert servers._get_peer_socket_info(FakeSocket()) == (222, 1001)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
@@ -170,8 +171,9 @@ def test_process_has_socket_of_real_connection():
     client = socket.create_connection(listener.getsockname())
     sock, _ = listener.accept()
     try:
-        inode = servers._get_peer_socket_inode(sock)
+        inode, uid = servers._get_peer_socket_info(sock)
         assert inode == os.fstat(client.fileno()).st_ino
+        assert uid == os.geteuid()
         assert servers._process_has_socket(os.getpid(), inode)
         assert not servers._process_has_socket(os.getppid(), inode)
         assert not servers._process_has_socket(-1, inode)
@@ -179,6 +181,83 @@ def test_process_has_socket_of_real_connection():
         sock.close()
         client.close()
         listener.close()
+
+
+class FakeAuthChannel:
+    def __init__(self, client_access_token):
+        self.client_access_token = client_access_token
+        self.requests = []
+        self.closed = False
+
+    def request(self, command, arguments=None):
+        self.requests.append(command)
+        return {"clientAccessToken": self.client_access_token}
+
+    def close(self):
+        self.closed = True
+
+
+def _connection_from(peer_uid, token):
+    conn = object.__new__(servers.Connection)
+    conn.peer_uid = peer_uid
+    conn.channel = FakeAuthChannel(token)
+    return conn
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("token", ["token", None])
+@pytest.mark.parametrize("peer_uid", [1000, 0, None, 1001])
+def test_authenticate_rejects_servers_of_other_users(
+    monkeypatch, platform, token, peer_uid
+):
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(adapter, "access_token", token)
+    monkeypatch.setattr(servers, "access_token", None)
+    monkeypatch.setattr(servers, "_injected_server_uids", set())
+    conn = _connection_from(peer_uid, token)
+
+    if token is not None and platform == "linux" and peer_uid == 1001:
+        # Rejected before anything is sent to the server.
+        with pytest.raises(RuntimeError):
+            conn.authenticate()
+        assert conn.channel.requests == []
+        assert conn.channel.closed
+    else:
+        # Without an access token (i.e. "listen" mode), any server is accepted.
+        conn.authenticate()
+        assert conn.channel.requests == (["pydevdAuthorize"] if token else [])
+        assert not conn.channel.closed
+
+
+def test_authenticate_accepts_servers_injected_into_processes_of_other_users(
+    monkeypatch,
+):
+    # An adapter running as root injects a debug server into a process of UID 33.
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(adapter, "access_token", "token")
+    monkeypatch.setattr(servers, "access_token", None)
+    monkeypatch.setattr(servers, "_injected_server_uids", set())
+    monkeypatch.setattr(servers, "listener", object())
+    monkeypatch.setattr(
+        servers.sockets, "get_address", lambda sock: ("127.0.0.1", 5678)
+    )
+    status = "Name:\tpython3\nUid:\t1000\t33\t33\t33\nGid:\t33\t33\t33\t33\n"
+    monkeypatch.setattr(
+        servers, "open", lambda path: io.StringIO(status), raising=False
+    )
+
+    def dont_spawn(*args, **kwargs):
+        raise OSError("not spawning the injector in this test")
+
+    monkeypatch.setattr(servers.subprocess, "Popen", dont_spawn)
+    with pytest.raises(servers.messaging.MessageHandlingError):
+        servers.inject(1234, [], lambda category, output: None)
+
+    _connection_from(33, "token").authenticate()
+    with pytest.raises(RuntimeError):
+        _connection_from(1000, "token").authenticate()
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32", "darwin", "freebsd14"])

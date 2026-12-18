@@ -34,6 +34,11 @@ _connections = []
 
 _connections_changed = threading.Event()
 
+_injected_server_uids: set[int] = set()
+"""On Linux, UIDs of the processes that a debug server was injected into via inject(),
+which are allowed to connect in addition to the adapter's own user and root.
+"""
+
 
 class Connection(object):
     """A debug server that is connected to the adapter.
@@ -66,6 +71,11 @@ class Connection(object):
     couldn't be determined.
     """
 
+    peer_uid: int | None
+    """On Linux, the UID that owns the server's end of the connection, or None if it
+    couldn't be determined.
+    """
+
     channel: messaging.JsonMessageChannel
 
     def __init__(self, sock: socket.socket):
@@ -79,7 +89,7 @@ class Connection(object):
 
         self.pid = None
 
-        self.peer_socket_inode = _get_peer_socket_inode(sock)
+        self.peer_socket_inode, self.peer_uid = _get_peer_socket_info(sock)
 
         stream = messaging.JsonIOStream.from_socket(sock, str(self))
         self.channel = messaging.JsonMessageChannel(stream, self)
@@ -213,6 +223,20 @@ class Connection(object):
     def authenticate(self):
         if access_token is None and adapter.access_token is None:
             return
+        # On Linux, other users can read the access token from process command lines,
+        # so also require a local server to run as the same user as the adapter, or as
+        # root, or as the owner of a process that the adapter injected it into. Check
+        # that before sending anything to the server.
+        if sys.platform == "linux" and self.peer_uid not in (
+            None,
+            0,
+            os.geteuid(),
+            *_injected_server_uids,
+        ):
+            self.channel.close()
+            raise RuntimeError(
+                f"Server runs as a different user (UID {self.peer_uid}); server not authorized."
+            )
         auth = self.channel.request(
             "pydevdAuthorize", {"debugServerAccessToken": access_token}
         )
@@ -442,13 +466,13 @@ class Server(components.Component):
         super().disconnect()
 
 
-def _get_peer_socket_inode(sock) -> Union[int, None]:
-    """On Linux, returns the inode of the socket at the other end of a local TCP
-    connection, as recorded by the kernel in /proc/net/tcp[6]. Returns None if it
-    can't be determined, or on other platforms.
+def _get_peer_socket_info(sock) -> tuple[int | None, int | None]:
+    """On Linux, returns the inode and the owner UID of the socket at the other end
+    of a local TCP connection, as recorded by the kernel in /proc/net/tcp[6].
+    Returns (None, None) if they can't be determined, or on other platforms.
     """
     if sys.platform != "linux":
-        return None
+        return None, None
 
     def normalize(packed_ip, port):
         # Treat IPv4-mapped IPv6 addresses as IPv4, since the two ends of the same
@@ -474,7 +498,7 @@ def _get_peer_socket_inode(sock) -> Union[int, None]:
     try:
         local = from_sockaddr(sock.getsockname())
         peer = from_sockaddr(sock.getpeername())
-        inodes = set()
+        found = set()
         for path in ("/proc/net/tcp", "/proc/net/tcp6"):
             try:
                 with open(path) as f:
@@ -492,11 +516,11 @@ def _get_peer_socket_inode(sock) -> Union[int, None]:
                     and from_proc(fields[1]) == peer
                     and from_proc(fields[2]) == local
                 ):
-                    inodes.add(int(fields[9]))
-        return inodes.pop() if len(inodes) == 1 else None
+                    found.add((int(fields[9]), int(fields[7])))
+        return found.pop() if len(found) == 1 else (None, None)
     except Exception:
         log.swallow_exception("Failed to find the peer socket of {0!r}", sock, level="info")
-        return None
+        return None, None
 
 
 def _process_has_socket(pid, inode) -> bool:
@@ -606,6 +630,18 @@ def inject(pid, debugpy_args, on_output):
     # rather than spawning an injector that connects to ":0" and never attaches.
     assert listener is not None
     host, port = sockets.get_address(listener)
+
+    if sys.platform == "linux":
+        # The injected debug server connects as the user that owns the target process.
+        try:
+            with open(f"/proc/{int(pid)}/status") as f:
+                for line in f:
+                    if line.startswith("Uid:"):
+                        # Real, effective, saved and filesystem UIDs. Sockets are owned
+                        # by the latter.
+                        _injected_server_uids.add(int(line.split()[4]))
+        except Exception:
+            log.swallow_exception("Failed to get the UID of process {0}", pid, level="info")
 
     cmdline = [
         sys.executable,
