@@ -216,7 +216,12 @@ class _ObjectVariable(_AbstractVariable):
             _type, _type_name, container_resolver = get_type(self.value)
             if hasattr(container_resolver, "change_var_from_name"):
                 try:
-                    new_value = eval(value)
+                    # Evaluate in the frame, like the other changes (not in this module).
+                    frame = self.frame
+                    if frame is not None:
+                        new_value = eval(value, frame.f_globals, frame.f_locals)
+                    else:
+                        new_value = eval(value)
                 except:
                     return None
                 new_key = container_resolver.change_var_from_name(self.value, name, new_value)
