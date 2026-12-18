@@ -248,6 +248,32 @@ def test_override_environment_switch_with_module_target(cli):
         assert options["target"] == "spam"
 
 
+# Test that --connect on the command line overrides --listen in the environment, and vice versa
+@pytest.mark.parametrize("mode", ["connect", "listen"])
+def test_override_environment_address_with_other_mode(cli, mode):
+    other = "listen" if mode == "connect" else "connect"
+    args = ["--" + mode, "8888", "spam.py"]
+
+    with mock.patch.dict(os.environ, {"DEBUGPY_EXTRA_ARGV": "--" + other + " 5678"}):
+        _, options = cli(args)
+
+        assert options["mode"] == mode
+        assert options["address"] == ("127.0.0.1", 8888)
+
+
+# Test that a target on the command line overrides a different kind of target in the environment
+@pytest.mark.parametrize("env_target", ["-m eggs", "-c pass", "--pid 1234", "eggs.py"])
+def test_override_environment_target_with_other_kind(cli, env_target):
+    args = ["--listen", "8888", "spam.py"]
+
+    with mock.patch.dict(os.environ, {"DEBUGPY_EXTRA_ARGV": env_target + " --wait-for-client"}):
+        _, options = cli(args)
+
+        assert options["target_kind"] == "file"
+        assert options["target"] == "spam.py"
+        assert options["wait_for_client"] is True
+
+
 # Test that script args (passed to target) are preserved
 def test_script_args(cli):
     args = ["--listen", "8888", "spam.py", "arg1", "arg2"]
