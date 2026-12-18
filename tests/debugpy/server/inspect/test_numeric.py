@@ -361,7 +361,8 @@ def test_mapping_set_variable_uses_displayed_name_format(
     parent = server_eval.Value(frame, value, ValueFormat(), evaluate_name="value")
     (child,) = parent.variables({"indexed"}, name_format, ValueFormat())
     assert child.name == formatted_repr(key, name_format)
-    assert child.name != formatted_repr(key, ValueFormat())
+    full_name = formatted_repr(key, ValueFormat())
+    assert (child.name != full_name) == (len(full_name) > name_format.max_length)
 
     if mutable:
         parent.set_variable(child.name, "2", ValueFormat(max_length=1024))
