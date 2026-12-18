@@ -772,6 +772,66 @@ This should only be done on secure networks, since anyone who can connect to the
 
 To pass arguments to the script, just specify them after the filename. This works the same as with Python itself — everything up to the filename is processed by debugpy, but everything after that becomes `sys.argv` of the running process.
 
+### Debugging a two-stage pipeline in VS Code
+
+Use one VS Code compound to start two attach sessions for a fixed local
+pipeline. Each session listens on a different loopback port.
+
+We tested this workaround with the shipping VS Code Python Debugger, which
+bundled debugpy 1.8.20. The test did not use the debugpy2 adapter. The test
+connected the scripts with a real OS pipe but did not run the shell command below.
+
+1. Save this configuration as `.vscode/launch.json`.
+
+   ```json
+   {
+     "version": "0.2.0",
+     "configurations": [
+       {
+         "name": "Pipeline producer",
+         "type": "debugpy",
+         "request": "attach",
+         "listen": {"host": "127.0.0.1", "port": 45678},
+         "subProcess": false
+       },
+       {
+         "name": "Pipeline consumer",
+         "type": "debugpy",
+         "request": "attach",
+         "listen": {"host": "127.0.0.1", "port": 45679},
+         "subProcess": false
+       }
+     ],
+     "compounds": [
+       {
+         "name": "Debug pipeline",
+         "configurations": ["Pipeline producer", "Pipeline consumer"],
+         "stopAll": false
+       }
+     ]
+   }
+   ```
+
+2. Save `print("pipeline", flush=True)` as `producer.py`. Save
+   `print(input())` as `consumer.py`. Set a breakpoint on the line in each
+   file.
+3. Start **Debug pipeline** in **Run and Debug**. Wait until both sessions
+   appear in **Call Stack** and listen on their ports.
+4. Run this command from the workspace directory in a shell that supports
+   `|`, such as Bash or Command Prompt. Use a Python environment with
+   debugpy installed.
+
+   ```console
+   python -m debugpy --connect 127.0.0.1:45678 --wait-for-client producer.py | python -m debugpy --connect 127.0.0.1:45679 --wait-for-client consumer.py
+   ```
+
+5. Select the producer in **Call Stack** and continue it. When it exits,
+   select the consumer and continue it. The terminal prints `pipeline`.
+
+`stopAll: false` lets the consumer session stay active after the producer
+session ends. The compound starts both sessions with one action, but it
+still requires one configuration and port per stage.
+
 ### Debugging from a terminal without an editor
 
 The debugpy CLI starts a debug adapter. It does not provide an interactive debugger prompt.
