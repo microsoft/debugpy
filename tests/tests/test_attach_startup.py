@@ -366,9 +366,13 @@ def test_adapter_tracker_rejects_untrusted_process_registration(startup_session)
         tracker.close()
 
 
-@pytest.mark.timeout(10)
-def test_adapter_ownership_acknowledgment_has_a_deadline(monkeypatch, daemon):
-    from debugpy.adapter.__main__ import _report_test_adapter
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("ack_delay", [None, 5.7], ids=["missing", "slow"])
+def test_adapter_ownership_acknowledgment(monkeypatch, daemon, ack_delay):
+    from debugpy.adapter import __main__ as adapter_main
+
+    if ack_delay is None:
+        monkeypatch.setattr(adapter_main, "_TEST_ADAPTER_ACK_TIMEOUT", 0.5)
 
     release = threading.Event()
     with sockets.create_server("127.0.0.1") as listener:
@@ -378,20 +382,26 @@ def test_adapter_ownership_acknowledgment_has_a_deadline(monkeypatch, daemon):
             json.dumps({"port": port, "token": "test-token"}),
         )
 
-        def withhold_acknowledgment():
+        def handle_registration():
             sock, _ = listener.accept()
             stream = messaging.JsonIOStream.from_socket(sock)
             sock.settimeout(1)
             try:
                 assert stream.read_json() == {"pid": os.getpid(), "token": "test-token"}
-                assert release.wait(timeout=8)
+                if ack_delay is None:
+                    assert release.wait(timeout=8)
+                elif not release.wait(timeout=ack_delay):
+                    stream.write_json({"pid": os.getpid()})
             finally:
                 stream.close()
 
-        thread = daemon(withhold_acknowledgment)
+        thread = daemon(handle_registration)
         try:
-            with pytest.raises(messaging.NoMoreMessages, match="timed out"):
-                _report_test_adapter()
+            if ack_delay is None:
+                with pytest.raises(messaging.NoMoreMessages, match="timed out"):
+                    adapter_main._report_test_adapter()
+            else:
+                adapter_main._report_test_adapter()
         finally:
             release.set()
             thread.join(timeout=2)

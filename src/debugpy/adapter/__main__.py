@@ -10,6 +10,8 @@ import os
 import socket
 import sys
 
+_TEST_ADAPTER_ACK_TIMEOUT = 50
+
 # WARNING: debugpy and submodules must not be imported on top level in this module,
 # and should be imported locally inside main() instead.
 
@@ -208,6 +210,8 @@ def _report_test_adapter():
         sock.settimeout(5)
         try:
             stream.write_json({"pid": pid, "token": owner["token"]})
+            # The test tracker must pin the process identity before replying.
+            sock.settimeout(_TEST_ADAPTER_ACK_TIMEOUT)
             if stream.read_json() != {"pid": pid}:
                 raise RuntimeError("Test adapter ownership was not acknowledged")
         finally:

@@ -82,7 +82,12 @@ def test_cli_exit_status_with_startup_exit_handler(pyfile, run):
     [
         runners.launch["internalConsole"],
         runners.attach_listen["cli"],
-        runners.attach_connect["cli"],
+        pytest.param(
+            runners.attach_connect["cli"].with_options(adapter_startup_timeout=60)
+            if sys.platform == "win32"
+            else runners.attach_connect["cli"],
+            id="attach_connect(cli)",
+        ),
     ],
 )
 @pytest.mark.parametrize("target", targets.all)

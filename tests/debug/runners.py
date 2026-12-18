@@ -278,7 +278,15 @@ while not os.path.isfile({release.strpath!r}):
 
 @_runner
 def attach_connect(
-    session, target, method, cwd=None, wait=True, log_dir=None, startup_config=None
+    session,
+    target,
+    method,
+    cwd=None,
+    wait=True,
+    log_dir=None,
+    startup_config=None,
+    *,
+    adapter_startup_timeout=None,
 ):
     log.info(
         "Attaching {0} to {1} by socket using {2}.", session, target, method.upper()
@@ -342,8 +350,15 @@ if {wait!r}:
     # so it should be reported in the initial event.
     session.expect_server_socket()
 
+    if adapter_startup_timeout is not None:
+        session.spawn_debuggee.env["DEBUGPY_PROCESS_SPAWN_TIMEOUT"] = str(
+            adapter_startup_timeout
+        )
     session.spawn_debuggee(args, cwd=cwd, setup=debuggee_setup)
-    host, port = session.wait_for_adapter_socket()
+    if adapter_startup_timeout is None:
+        host, port = session.wait_for_adapter_socket()
+    else:
+        host, port = session.wait_for_adapter_socket(timeout=adapter_startup_timeout)
     config["connect"] = {"host": host, "port": port}
     session.connect_to_adapter((host, port))
     return session.request_attach()

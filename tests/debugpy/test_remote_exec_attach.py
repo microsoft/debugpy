@@ -656,7 +656,11 @@ def _make_poison_tool(directory, name):
     not sys.platform.startswith("linux"),
     reason="Linux-specific external LLDB PID attach test",
 )
-@pytest.mark.parametrize("entry_point", ["adapter", "cli"])
+@pytest.mark.parametrize(
+    "entry_point",
+    # Leave room for setup and cleanup beyond the adapter's 150-second attach budget.
+    [pytest.param("adapter", marks=pytest.mark.timeout(300)), "cli"],
+)
 def test_attach_pid_linux_lldb_breakpoint(pyfile, target, tmp_path, entry_point):
     """Verify Linux native PID attach and source breakpoint via LLDB without GDB."""
     import shutil
@@ -693,6 +697,8 @@ def test_attach_pid_linux_lldb_breakpoint(pyfile, target, tmp_path, entry_point)
             session.spawn_adapter.env["DEBUGPY_USE_INJECTION"] = "1"
             # Collect LLDB phase timings for the adapter attach flake (#563).
             session.spawn_adapter.env["DEBUGPY_ATTACH_BY_PID_DEBUG_INFO"] = "1"
+            # Allow for slow LLDB startup on CI without changing the product default.
+            session.spawn_adapter.env["DEBUGPY_PROCESS_SPAWN_TIMEOUT"] = "150"
             session.spawn_adapter.env["PATH"] = str(lldb_only_bin)
 
             try:
