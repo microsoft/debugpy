@@ -75,6 +75,44 @@ def main():
         else:
             endpoints["server"] = {"host": server_host, "port": server_port}
 
+    # The endpoints file is written before the endpoints are sent to the debug server,
+    # so that a failure to write it can be reported there: with --for-server, stdio is
+    # already closed, and the debug server is the only place a warning can still reach
+    # the user.
+    listener_file = os.getenv("DEBUGPY_ADAPTER_ENDPOINTS")
+    if listener_file is not None and "error" not in endpoints:
+        log.info(
+            "Writing endpoints info to {0!r}:\n{1}", listener_file, json.repr(endpoints)
+        )
+
+        def delete_listener_file():
+            log.info("Listener ports closed; deleting {0!r}", listener_file)
+            try:
+                os.remove(listener_file)
+            except Exception:
+                log.swallow_exception(
+                    "Failed to delete {0!r}", listener_file, level="warning"
+                )
+
+        try:
+            with open(listener_file, "w") as f:
+                atexit.register(delete_listener_file)
+                print(json.dumps(endpoints), file=f)
+        except Exception as exc:
+            if args.for_server is None:
+                log.reraise_exception("Error writing endpoints info to file:")
+            # Not fatal with --for-server: the adapter is still listening, so only a
+            # client that watches this file won't find it.
+            log.swallow_exception(
+                "Error writing endpoints info to file:", level="warning"
+            )
+            endpoints["warning"] = (
+                "Couldn't write the debug adapter endpoints to the file named by "
+                "DEBUGPY_ADAPTER_ENDPOINTS ({0}). If the variable is left over from "
+                "an earlier session, unset it.".format(exc)
+            )
+
+    if args.for_server is not None:
         log.info(
             "Sending endpoints info to debug server at localhost:{0}:\n{1}",
             args.for_server,
@@ -95,33 +133,15 @@ def main():
             finally:
                 sockets.close_socket(sock)
         except Exception:
+            # Close the listeners first, so that the endpoints file is deleted only
+            # after the ports are no longer in use, as on every other exit path.
+            servers.stop_serving()
+            clients.stop_serving()
             log.reraise_exception("Error sending endpoints info to debug server:")
 
         if "error" in endpoints:
             log.error("Couldn't set up endpoints; exiting.")
             sys.exit(1)
-
-    listener_file = os.getenv("DEBUGPY_ADAPTER_ENDPOINTS")
-    if listener_file is not None:
-        log.info(
-            "Writing endpoints info to {0!r}:\n{1}", listener_file, json.repr(endpoints)
-        )
-
-        def delete_listener_file():
-            log.info("Listener ports closed; deleting {0!r}", listener_file)
-            try:
-                os.remove(listener_file)
-            except Exception:
-                log.swallow_exception(
-                    "Failed to delete {0!r}", listener_file, level="warning"
-                )
-
-        try:
-            with open(listener_file, "w") as f:
-                atexit.register(delete_listener_file)
-                print(json.dumps(endpoints), file=f)
-        except Exception:
-            log.reraise_exception("Error writing endpoints info to file:")
 
     if args.port is None:
         clients.Client("stdio")

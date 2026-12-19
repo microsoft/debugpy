@@ -6,7 +6,7 @@ import pytest
 import sys
 
 from _pydevd_bundle.pydevd_constants import IS_PY312_OR_GREATER
-from tests import debug
+from tests import debug, net
 from tests.debug import runners
 from tests.patterns import some
 
@@ -103,6 +103,52 @@ def test_attach_api(pyfile, host, wait_for_client, is_client_connected, stop_met
             pytest.fail(stop_method)
 
         session.request_continue()
+
+
+def test_attach_api_endpoints_file_not_writable(pyfile, tmpdir):
+    # DEBUGPY_ADAPTER_ENDPOINTS is often inherited by a terminal from an earlier
+    # session, and the directory it names may be gone. The adapter must still accept
+    # connections, and the debuggee must say why the file was not written.
+    @pyfile
+    def code_to_debug():
+        import debuggee
+        import debugpy
+        import os
+        import sys
+        from debuggee import backchannel
+
+        debuggee.setup()
+        _, endpoints_file, host, port = sys.argv
+        os.environ["DEBUGPY_ADAPTER_ENDPOINTS"] = endpoints_file
+        debugpy.listen(address=(host, int(port)))
+        backchannel.send("listening")
+        debugpy.wait_for_client()
+        debugpy.breakpoint()
+        print("break")  # @breakpoint
+
+    endpoints_file = tmpdir / "missing" / "adapter_endpoints"
+    with debug.Session() as session:
+        # Nothing waits for this adapter to exit, so it gets a port of its own.
+        host = runners.attach_connect.host
+        port = net.get_test_server_port()
+        session.config.update({"connect": {"host": host, "port": port}})
+
+        backchannel = session.open_backchannel()
+        session.spawn_debuggee([code_to_debug, endpoints_file.strpath, host, port])
+        assert backchannel.receive() == "listening"
+
+        session.expect_server_socket()
+        session.connect_to_adapter((host, port))
+        with session.request_attach():
+            pass
+
+        session.wait_for_stop(
+            expected_frames=[some.dap.frame(code_to_debug, "breakpoint")]
+        )
+        session.request_continue()
+
+    assert b"Couldn't write the debug adapter endpoints" in session.captured_stderr()
+
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
 def test_multiple_listen_raises_exception(pyfile, host):
