@@ -173,7 +173,14 @@ def serve(name: str, handler: Callable[[socket.socket], Any], host: str, port: i
                 other_host,
                 other_port,
             )
-            handler(sock)
+            try:
+                handler(sock)
+            except Exception:
+                # If this exception ended the loop, the listener would stay open, and
+                # new connections would be queued but never accepted. Drop just this
+                # connection, and continue accepting connections.
+                log.swallow_exception("Failed to accept incoming {0} connection:", name)
+                close_socket(sock)
 
     thread = threading.Thread(target=accept_worker)
     thread.daemon = True
