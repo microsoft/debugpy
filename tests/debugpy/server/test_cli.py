@@ -2,9 +2,11 @@
 # Licensed under the MIT License. See LICENSE in the project root
 # for license information.
 
+import json
 import os
 import pickle
 import pytest
+import re
 import subprocess
 import sys
 
@@ -440,3 +442,161 @@ def test_run_code_runs_as_main(monkeypatch):
     assert result.is_main
     assert result.unpickled
     assert sys.modules["__main__"] is original_main
+
+
+def _injected_setup(cli, argv):
+    """Parse argv, run attach_to_pid() with a stubbed injector, and return the
+    setup dict that would be sent into the target process."""
+    fake_injector = mock.MagicMock()
+    with mock.patch.multiple(
+        cli.options,
+        mode=None,
+        address=None,
+        target_kind=None,
+        log_to_stderr=False,
+        parent_session_pid=None,
+        config=dict(cli.options.config),
+        disable_sys_remote_exec=False,
+    ), mock.patch.object(cli.options, "target", None), mock.patch.object(
+        cli.options, "explicit_config", {}, create=True
+    ), mock.patch.object(
+        sys, "argv", ["debugpy"] + argv
+    ):
+        cli.parse_args()
+        cli.options.disable_sys_remote_exec = True
+        with mock.patch.dict(os.environ), mock.patch.dict(
+            sys.modules, {"add_code_to_python_process": fake_injector}
+        ), mock.patch.dict("debugpy.server.api._config"):
+            cli.attach_to_pid()
+
+    code = fake_injector.run_python_code.call_args.args[1]
+    encoded = re.search(r"setup = json\.loads\(decode\((\[.*?\])\)\);", code)
+    assert encoded is not None, code
+    return json.loads(bytes(json.loads(encoded.group(1))).decode("utf-8"))
+
+
+def test_attach_to_pid_forwards_cli_options():
+    from debugpy.server import cli
+
+    setup = _injected_setup(
+        cli,
+        [
+            "--connect", "127.0.0.1:5678",
+            "--configure-subProcess", "False",
+            "--configure-qt", "pyside2",
+            "--parent-session-pid", "4321",
+            "--log-to-stderr",
+            "--pid", "1234",
+        ],
+    )  # fmt: skip
+
+    assert setup["config"] == {"subProcess": False, "qt": "pyside2"}
+    assert setup["parent_session_pid"] == 4321
+    assert setup["log_to_stderr"] is True
+
+
+def test_attach_to_pid_forwards_only_explicit_config():
+    """Defaults must not be sent: they would overwrite what the target configured
+    earlier when re-attaching."""
+    from debugpy.server import cli
+
+    setup = _injected_setup(cli, ["--listen", "127.0.0.1:5678", "--pid", "1234"])
+
+    assert setup["config"] == {}
+
+
+def _run_injected_attach(py_db=None, **overrides):
+    """Run attach_pid_injected.attach() with the debugpy entry points mocked."""
+    import debugpy
+    from debugpy.server import attach_pid_injected
+
+    setup = {
+        "mode": "connect",
+        "address": ["127.0.0.1", 5678],
+        "wait_for_client": False,
+        "log_to": None,
+        "log_to_stderr": False,
+        "adapter_access_token": None,
+        "parent_session_pid": None,
+        "config": {},
+    }
+    setup.update(overrides)
+    calls = mock.Mock()
+    with mock.patch.object(debugpy, "configure", calls.configure), mock.patch.object(
+        debugpy, "connect", calls.connect
+    ), mock.patch.object(debugpy, "listen", calls.listen), mock.patch(
+        "pydevd.get_global_debugger", return_value=py_db
+    ):
+        original_levels = set(log.stderr.levels)
+        log.stderr.levels = set()
+        try:
+            attach_pid_injected.attach(setup)
+            stderr_levels = set(log.stderr.levels)
+        finally:
+            log.stderr.levels = original_levels
+    return calls, stderr_levels
+
+
+def test_injected_attach_configures_before_connecting():
+    calls, _ = _run_injected_attach(
+        config={"subProcess": False}, parent_session_pid=4321
+    )
+
+    assert [c[0] for c in calls.mock_calls] == ["configure", "connect"]
+    calls.configure.assert_called_once_with({"subProcess": False})
+    calls.connect.assert_called_once_with(
+        ["127.0.0.1", 5678], access_token=None, parent_session_pid=4321
+    )
+
+
+def test_injected_attach_without_config_does_not_configure():
+    calls, stderr_levels = _run_injected_attach(mode="listen")
+
+    assert [c[0] for c in calls.mock_calls] == ["listen"]
+    assert stderr_levels == set()
+
+
+def test_injected_attach_log_to_stderr_after_logging_began():
+    """On re-attach logging has already begun, where debugpy.log_to() raises."""
+    from debugpy.server import api
+
+    with mock.patch.object(api.ensure_logging, "ensured", True):
+        calls, stderr_levels = _run_injected_attach(log_to_stderr=True)
+
+    assert stderr_levels == set(log.LEVELS)
+    calls.connect.assert_called_once()
+
+
+def test_attach_to_pid_rejects_invalid_config_before_injecting():
+    """Otherwise it only fails inside the target, and the command reports success."""
+    from debugpy.server import cli
+
+    with pytest.raises(ValueError, match="'qt' must be one of"):
+        _injected_setup(
+            cli,
+            ["--listen", "5678", "--configure-qt", "bogus", "--pid", "1234"],
+        )
+
+
+def test_injected_attach_ignores_log_to_after_logging_began():
+    """debugpy.log_to() raises on re-attach, which must not abort the attach."""
+    from debugpy.server import api
+
+    with mock.patch.object(api.ensure_logging, "ensured", True):
+        calls, _ = _run_injected_attach(log_to="some_dir")
+
+    assert [c[0] for c in calls.mock_calls] == ["connect"]
+
+
+def test_injected_attach_listen_twice_fails_without_side_effects():
+    """listen() can't succeed a second time, so nothing may be changed first."""
+    from debugpy.server import api
+
+    py_db = mock.Mock()
+    with mock.patch.object(api.listen, "called", True):
+        with pytest.raises(RuntimeError, match="already been called"):
+            _run_injected_attach(
+                py_db=py_db, mode="listen", config={"subProcess": False}
+            )
+
+    assert py_db.mock_calls == []
