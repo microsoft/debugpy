@@ -2669,6 +2669,59 @@ def test_set_variable_dict_item(pyfile, target, run):
         assert backchannel.receive() == [10, 11, 12, 13, 14]
 
 
+def test_set_variable_dict_item_ambiguous_name(pyfile, target, run):
+    """setVariable must not guess between dict items that are shown with the same name."""
+
+    @pyfile
+    def code_to_debug():
+        import debuggee
+        from debuggee import backchannel
+
+        debuggee.setup()
+
+        class Key:
+            def __init__(self, n):
+                self.n = n
+
+            def __repr__(self):
+                return "Key()"
+
+        # the same repr, and reprs that only differ after the first 32 characters
+        d = {Key(1): 1, Key(2): 2, "k" * 100 + "1": 3, "k" * 100 + "2": 4}
+        print(d)  # @bp
+        backchannel.send(list(d.values()))
+
+    with debug.Session() as session:
+        backchannel = session.open_backchannel()
+        with run(session, target(code_to_debug)):
+            session.set_breakpoints(code_to_debug, all)
+
+        stop = session.wait_for_stop()
+        d = session.get_variable("d", frame_id=stop.frame_id)
+        names = [
+            item["name"]
+            for item in session.request(
+                "variables", {"variablesReference": d["variablesReference"]}
+            )["variables"]
+            if item["name"] != "len()"
+        ]
+        assert len(names) == 4 and len(set(names)) == 2
+
+        for name in names:
+            with pytest.raises(MessageHandlingError, match="keys are shown as"):
+                session.request(
+                    "setVariable",
+                    {
+                        "variablesReference": d["variablesReference"],
+                        "name": name,
+                        "value": "10",
+                    },
+                )
+
+        session.request_continue()
+        assert backchannel.receive() == [1, 2, 3, 4]
+
+
 @pytest.mark.parametrize(
     "backend, timeout, operation",
     [

@@ -583,7 +583,6 @@ class Value(VariableContainer):
             return
         yield from regular_named[page_start:page_stop]
 
-    @override
     @staticmethod
     def _indexed_child_named(
         inspector: ObjectInspector, name: str, format: ValueFormat
@@ -594,10 +593,19 @@ class Value(VariableContainer):
         if not isinstance(inspector, MappingInspector):
             return None
         name_formats = (dataclasses.replace(format, max_length=32), format)
-        for child in inspector.indexed_children():
-            if any(child.display_name(f) == name for f in name_formats):
-                return child
-        return None
+        matches = [
+            child
+            for child in inspector.indexed_children()
+            if any(child.display_name(f) == name for f in name_formats)
+        ]
+        if len(matches) > 1:
+            # Distinct keys with the same repr, or reprs that are the same once
+            # truncated: the name doesn't say which item to change.
+            raise DebugpyServerError(
+                f"{len(matches)} keys are shown as {name}; "
+                "set the item with an expression that names its key instead."
+            )
+        return matches[0] if matches else None
 
     def set_variable(self, name: str, value_expr: str, format: ValueFormat) -> "Value":
         inspector = self._inspector()
