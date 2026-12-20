@@ -115,6 +115,24 @@ class TestStrings(SafeReprTestBase):
             "['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA...AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA']",
         )
 
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ("don't do anything", "don't do...hing"),
+            ("somebody says don't", "somebody...on't"),
+            ('don\'t do that "hi"', 'don\'t do..."hi"'),
+            (b"can't do anything", b"can't do...hing"),
+        ],
+    )
+    def test_truncated_quotes(self, value, expected):
+        safe_repr = SafeRepr()
+        safe_repr.maxother_outer = 12
+        assert safe_repr(value) == repr(expected)
+
+    def test_truncated_quotes_in_collection(self):
+        value = "don't " + "a" * SafeRepr.maxstring_inner
+        self.assert_shortened([value], repr([value[:85] + "..." + value[-42:]]))
+
     def test_str_largest_unchanged(self):
         value = "A" * (SafeRepr.maxstring_outer)
 
