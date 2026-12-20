@@ -255,6 +255,76 @@ def test_subprocess(pyfile, target, run, subProcess, method):
             assert child_argv == [child, "--arg1", "--arg2", "--arg3"]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="shebang scripts are specific to POSIX"
+)
+def test_subprocess_shebang(pyfile, target, run):
+    if any(ch in sys.executable for ch in " \t") or len(os.fsencode(sys.executable)) > 100:
+        pytest.skip("Path to sys.executable is not usable in a shebang line")
+
+    @pyfile
+    def child():
+        import os
+        import sys
+
+        assert "debugpy" in sys.modules
+
+        from debuggee import backchannel
+
+        backchannel.send(os.getpid())  # @bp
+
+    @pyfile
+    def parent():
+        import debuggee
+        import os
+        import subprocess
+        import sys
+
+        debuggee.setup()
+
+        with open(sys.argv[1]) as f:
+            code = f.read()
+        script = os.path.join(os.path.dirname(sys.argv[1]), "child_script")
+        with open(script, "w") as f:
+            f.write("#!" + sys.executable + "\n" + code)
+        os.chmod(script, 0o755)
+
+        env = os.environ.copy()
+        subprocess.Popen([script], env=env).wait()
+
+    script = os.path.join(os.path.dirname(child), "child_script")
+
+    with debug.Session() as parent_session:
+        backchannel = parent_session.open_backchannel()
+
+        with run(parent_session, target(parent, args=[child])):
+            pass
+
+        expected_child_config = expected_subprocess_config(parent_session)
+        child_config = parent_session.wait_for_next_event("debugpyAttach")
+        child_config.pop("isOutputRedirected", None)
+        assert child_config == expected_child_config
+        parent_session.proceed()
+
+        with debug.Session(child_config) as child_session:
+            with child_session.start():
+                child_session.set_breakpoints(script, [child.lines["bp"] + 1])
+
+            child_session.wait_for_stop(
+                "breakpoint",
+                expected_frames=[
+                    some.dap.frame(
+                        some.dap.source(script), line=child.lines["bp"] + 1
+                    )
+                ],
+            )
+            child_session.request_continue()
+
+            child_pid = backchannel.receive()
+            assert child_pid == child_config["subProcessId"]
+            assert str(child_pid) in child_config["name"]
+
+
 @pytest.mark.parametrize("run", runners.all_launch)
 def test_autokill(pyfile, target, run):
     @pyfile

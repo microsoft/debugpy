@@ -196,6 +196,33 @@ def kill():
         log.swallow_exception("Failed to kill {0}", describe())
 
 
+def _restore_foreground_process_group():
+    if sys.platform == "win32":
+        return
+
+    if process is None:
+        return
+
+    try:
+        # signal.signal() only works in the main thread, and this can run in the
+        # wait_for_exit thread, so SIGTTOU is blocked in the calling thread instead.
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+        try:
+            tty = os.open("/dev/tty", os.O_RDWR)
+            try:
+                if os.tcgetpgrp(tty) == process.pid:
+                    os.tcsetpgrp(tty, os.getpgrp())
+            finally:
+                os.close(tty)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+    except Exception:
+        # Not an error - /dev/tty doesn't work when there's no terminal.
+        log.swallow_exception(
+            "Failed to restore foreground process group", level="info"
+        )
+
+
 def wait_for_exit():
     try:
         # wait_for_exit() only runs after the debuggee was spawned successfully, so
@@ -203,7 +230,12 @@ def wait_for_exit():
         # bogus clean exit (code 0) if that invariant is ever broken.
         assert process is not None
         code = process.wait()
-        if sys.platform != "win32" and code < 0:
+        if sys.platform == "win32":
+            # On Windows, the exit code is an unsigned 32-bit DWORD, but DAP requires
+            # "exitCode" to be a signed 32-bit integer. Keep the same bits, so that
+            # e.g. 0xC000013A (STATUS_CONTROL_C_EXIT) is reported as -1073741510.
+            code = ctypes.c_int32(code).value
+        elif code < 0:
             # On POSIX, if the process was terminated by a signal, Popen will use
             # a negative returncode to indicate that - but the actual exit code of
             # the process is always an unsigned number, and can be determined by
@@ -215,6 +247,8 @@ def wait_for_exit():
 
     log.info("{0} exited with code {1}", describe(), code)
     output.wait_for_remaining_output()
+
+    _restore_foreground_process_group()
 
     # Determine whether we should wait or not before sending "exited", so that any
     # follow-up "terminate" requests don't affect the predicates.

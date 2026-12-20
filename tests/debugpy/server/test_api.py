@@ -82,3 +82,15 @@ def test_listen_empty_adapter_read_raises(monkeypatch):
         str(exc_info.value)
         == "error retrieving adapter endpoints: EOF while reading adapter endpoints"
     )
+
+
+def test_log_to_after_configure_raises(monkeypatch, tmp_path):
+    # configure() starts logging, so log_to() must be called before it.
+    monkeypatch.setattr(api.ensure_logging, "ensured", False)
+    monkeypatch.setattr(api, "_config", dict(api._config))
+    monkeypatch.setattr(api.log, "log_dir", None)
+
+    api.configure(subProcess=False)
+    with pytest.raises(RuntimeError, match=r"call log_to\(\) before configure\(\)"):
+        api.log_to(str(tmp_path))
+    assert api.log.log_dir is None

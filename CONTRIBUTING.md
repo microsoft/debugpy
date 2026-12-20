@@ -1,6 +1,6 @@
 # Contributing to `debugpy`
 
-[![Build Status](https://dev.azure.com/debugpy/debugpy/_apis/build/status/debugpy-test-automation?branchName=main)](https://dev.azure.com/debugpy/debugpy/_build/latest?definitionId=1&branchName=main)
+[![PR validation](https://github.com/microsoft/debugpy/actions/workflows/pr-validation.yml/badge.svg?branch=main)](https://github.com/microsoft/debugpy/actions/workflows/pr-validation.yml?query=branch%3Amain)
 [![GitHub](https://img.shields.io/badge/license-MIT-brightgreen.svg)](https://raw.githubusercontent.com/microsoft/debugpy/main/LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/ptvsd.svg)](https://pypi.org/project/ptvsd/)
 

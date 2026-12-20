@@ -62,7 +62,10 @@ ensure_logging.ensured = False # pyright: ignore[reportFunctionMemberAccess]
 
 def log_to(path):
     if getattr(ensure_logging, "ensured"):
-        raise RuntimeError("logging has already begun")
+        raise RuntimeError(
+            "logging has already begun; "
+            "call log_to() before configure(), listen() or connect()"
+        )
 
     log.debug("log_to{0!r}", (path,))
     if path is sys.stderr:

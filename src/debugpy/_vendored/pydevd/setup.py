@@ -23,7 +23,7 @@ for release process.
 
 from setuptools import setup
 from setuptools.dist import Distribution
-from distutils.extension import Extension
+from setuptools import Extension
 import os
 
 
