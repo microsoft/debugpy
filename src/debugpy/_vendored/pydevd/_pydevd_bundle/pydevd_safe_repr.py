@@ -288,29 +288,11 @@ class SafeRepr(object):
             # you are using the wrong class.
             left_count, right_count = max(1, int(2 * limit / 3)), max(1, int(limit / 3))  # noqa
 
-            # Important: only do repr after slicing to avoid duplicating a byte array that could be
-            # huge.
-
-            # Note: we don't deal with high surrogates here because we're not dealing with the
-            # repr() of a random object.
-            # i.e.: A high surrogate unicode char may be splitted on Py2, but as we do a `repr`
-            # afterwards, that's ok.
-
-            # Also, we just show the unicode/string/bytes repr() directly to make clear what the
-            # input type was (so, on py2 a unicode would start with u' and on py3 a bytes would
-            # start with b').
-
-            part1 = obj[:left_count]
-            part1 = repr(part1)
-            part1 = part1[: part1.rindex("'")]  # Remove the last '
-
-            part2 = obj[-right_count:]
-            part2 = repr(part2)
-            part2 = part2[part2.index("'") + 1 :]  # Remove the first ' (and possibly u or b).
-
-            yield part1
-            yield "..."
-            yield part2
+            # Slice before calling repr() to bound the work. Quote the preview once,
+            # since repr() can choose different delimiters for the two slices.
+            marker = b"..." if isinstance(obj, self.bytes) else "..."
+            preview = obj[:left_count] + marker + obj[-right_count:]
+            yield self._convert_to_unicode_or_bytes_repr(repr(preview))
         except:
             # This shouldn't really happen, but let's play it safe.
             pydev_log.exception("Error getting string representation to show.")
