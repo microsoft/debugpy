@@ -207,6 +207,46 @@ class HitCondition:
         return self._operator(self._count, count)
 
 
+def _f_string_source(message: str) -> str:
+    """
+    Returns the source of an f-string equivalent to the log message.
+
+    Text between the replacement fields is escaped so that it is logged as is. The
+    fields are source code, so they are copied verbatim: escaping them would alter
+    or break expressions that contain quotes or backslashes.
+    """
+    parts = []
+    text_start = pos = 0
+    while (start := message.find("{", pos)) >= 0:
+        if message.startswith("{{", start):
+            pos = start + 2
+            continue
+        field, pos = _replacement_field(message, start)
+        parts += ["f" + repr(message[text_start:start]), field]
+        text_start = pos
+    parts.append("f" + repr(message[text_start:]))
+    return " ".join(parts)
+
+
+def _replacement_field(message: str, start: int) -> tuple[str, int]:
+    """
+    Returns the f-string source for the field at start, and the field's end.
+    """
+    # A "}" can also be part of the expression or of the format spec, so the field
+    # ends at the first one that makes it valid.
+    end = start
+    while (end := message.find("}", end) + 1) > 0:
+        for quotes in ("'''", '"""'):
+            source = f"f{quotes}{message[start:end]}{quotes}"
+            try:
+                ast.parse(source, mode="eval")
+            except SyntaxError:
+                continue
+            return source, end
+    # Leave it to the caller to report the error when compiling.
+    return f"f'''{message[start:]}'''", len(message)
+
+
 class LogMessage:
     """
     A message with spliced expressions, to be logged when a breakpoint is triggered.
@@ -226,7 +266,7 @@ class LogMessage:
     def __init__(self, id: int, message: str):
         self.id = id
         self.message = message
-        f_string = "f" + repr(message)
+        f_string = _f_string_source(message)
         self._code = compile(f_string, f"<breakpoint-{id}-logMessage>", "eval")
         body = ast.parse(f_string, mode="eval").body
         if isinstance(body, ast.JoinedStr) and not any(

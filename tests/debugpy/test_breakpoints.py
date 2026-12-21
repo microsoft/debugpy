@@ -475,6 +475,45 @@ def test_log_point_self_documenting_expression(pyfile, target, run):
     assert session.output("stdout") == some.str.matching(expected_stdout)
 
 
+@pytest.mark.parametrize("target", targets.all_named)
+def test_log_point_with_both_kinds_of_quotes(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+        user = {"name": "Bob"}
+        user  # @bp
+        ()  # @wait_for_output
+
+    lines = code_to_debug.lines
+    with debug.Session() as session:
+        session.config["redirectOutput"] = True
+
+        with run(session, target(code_to_debug)):
+            session.request(
+                "setBreakpoints",
+                {
+                    "source": {"path": code_to_debug},
+                    "breakpoints": [
+                        {
+                            "line": lines["bp"],
+                            "logMessage": """Say "hi" to {user['name']}""",
+                        },
+                        {"line": lines["wait_for_output"]},
+                    ],
+                },
+            )
+
+        session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="wait_for_output")],
+        )
+        session.request_continue()
+
+    assert session.output("stdout") == some.str.matching('Say "hi" to Bob\r?\n')
+
+
 
 @pytest.mark.parametrize("run", [runners.launch])
 def test_breakpoint_in_package_main(run):

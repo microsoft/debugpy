@@ -184,6 +184,56 @@ def test_log_message_without_expressions_is_literal():
     assert msg.format(frame) == "just a message"
 
 
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("""He said "hi" to {d['name']}""", 'He said "hi" to Bob'),
+        ("""it's {d["name"]}, "{d['name']}\"""", """it's Bob, "Bob\""""),
+        ("""{d['name']}{d["name"]}""", "BobBob"),
+        ("""{d['name'] + "'"}""", "Bob'"),
+        ("""{d['name']=}""", "d['name']='Bob'"),
+        ("{'}' + '{'}", "}{"),
+        ("{ {'a': {'b': 1}}['a']['b'] }", "1"),
+        ("{{{n}}} {n:{width}}|{n:'>3}", "{7}    7|''7"),
+        ("C:\\new\\{n}\n\u00e9", "C:\\new\\7\n\u00e9"),
+    ],
+    ids=[
+        "both_quotes",
+        "both_quotes_in_fields",
+        "adjacent_fields",
+        "quote_in_expression",
+        "self_documenting",
+        "brace_in_string",
+        "nested_dict",
+        "escaped_braces_and_format_spec",
+        "escaped_text",
+    ],
+)
+def test_log_message_keeps_field_source(message, expected):
+    msg = LogMessage(1, message)
+    frame = fake_stack_frame(f_locals={"d": {"name": "Bob"}, "n": 7, "width": 4})
+    assert msg.format(frame) == expected
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="No backslashes in f-string expressions"
+)
+def test_log_message_keeps_backslashes_in_fields():
+    msg = LogMessage(1, r"items\n{'\n'.join(items)}")
+    frame = fake_stack_frame(f_locals={"items": ["a", "b"]})
+    assert msg.format(frame) == "items\\na\nb"
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["{", "}", "{}", "{x", "a {x +} b", "{x} }"],
+    ids=["open", "close", "empty", "unclosed", "incomplete", "extra_close"],
+)
+def test_log_message_with_invalid_field_is_a_syntax_error(message):
+    with pytest.raises(SyntaxError):
+        LogMessage(1, message)
+
+
 def test_log_message_falls_back_to_raw_on_error():
     msg = LogMessage(1, "broken {nope}")
     frame = fake_stack_frame(f_locals={})
