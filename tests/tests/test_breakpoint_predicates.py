@@ -50,6 +50,28 @@ def test_condition_true_when_expression_truthy():
     assert errors == []
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "any(item == target for item in items)",
+        "[item for item in items if item == target]",
+        "(lambda: target in items)()",
+        "any(item == target + offset for item in items)",
+    ],
+    ids=["generator", "comprehension", "lambda", "globals"],
+)
+def test_nested_scopes_see_locals(expression):
+    f_globals = {"target": 0, "offset": 0}
+    frame = fake_stack_frame(
+        f_locals={"items": [1, 2], "target": 2}, f_globals=f_globals
+    )
+    errors: list = []
+    assert Condition(1, expression).test(frame, errors) is True
+    assert errors == []
+    assert LogMessage(1, f"{{bool({expression})}}").format(frame) == "True"
+    assert f_globals["target"] == 0
+
+
 def test_condition_false_when_expression_falsy():
     cond = Condition(1, "x > 5")
     frame = fake_stack_frame(f_locals={"x": 1})
