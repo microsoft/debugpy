@@ -494,6 +494,44 @@ def test_breakpoint_in_package_main(run):
         session.request_continue()
 
 
+def test_condition_with_local_in_generator_expression(pyfile, target, run):
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+
+        def check(target, items):
+            return target, items  # @bp
+
+        check(5, [1, 2])
+        check(2, [1, 2])
+
+    with debug.Session() as session:
+        with run(session, target(code_to_debug)):
+            session.request(
+                "setBreakpoints",
+                {
+                    "source": {"path": code_to_debug},
+                    "breakpoints": [
+                        {
+                            "line": code_to_debug.lines["bp"],
+                            "condition": "any(item == target for item in items)",
+                        }
+                    ],
+                },
+            )
+
+        stop = session.wait_for_stop(
+            "breakpoint", expected_frames=[some.dap.frame(code_to_debug, line="bp")]
+        )
+        result = session.request(
+            "evaluate", {"expression": "target", "frameId": stop.frame_id}
+        )
+        assert result == some.dict.containing({"result": "2"})
+        session.request_continue()
+
+
 def test_add_and_remove_breakpoint(pyfile, target, run):
     @pyfile
     def code_to_debug():

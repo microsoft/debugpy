@@ -87,6 +87,19 @@ class ConditionError:
             adapter.channel.send_event("output", event)
 
 
+def _eval_in_frame(code: CodeType, frame: FrameType) -> object:
+    globals_, locals_ = frame.f_globals, frame.f_locals
+    # Generator expressions, lambdas and (before Python 3.12) comprehensions look up
+    # free variables in globals only. Like StackFrame.evaluate(), make locals visible
+    # there. Copying is only worth it for code that has such nested scopes, since this
+    # runs on every hit.
+    if locals_ is not globals_ and any(
+        isinstance(const, CodeType) for const in code.co_consts
+    ):
+        globals_ = {**globals_, **locals_}
+    return eval(code, globals_, locals_)
+
+
 class Condition:
     """
     Expression that must be true for the breakpoint to be triggered.
@@ -124,7 +137,7 @@ class Condition:
             else getattr(frame, "python_frame", frame)
         )
         try:
-            result = eval(self._code, python_frame.f_globals, python_frame.f_locals)
+            result = _eval_in_frame(self._code, python_frame)
             return bool(result)
         except BaseException as exc:
             from debugpy.server.tracing import tracer
@@ -248,7 +261,7 @@ class LogMessage:
             else getattr(frame, "python_frame", frame)
         )
         try:
-            return eval(self._code, python_frame.f_globals, python_frame.f_locals)
+            return _eval_in_frame(self._code, python_frame)
         except BaseException:
             log.swallow_exception(
                 "Exception while formatting breakpoint log message f{0!r}",
