@@ -369,7 +369,11 @@ def run_file():
 
     if target is not None and os.path.isfile(target):
         if not _skip_sys_path_prepend():
-            target_dir = os.path.dirname(target)
+            # Like Python, use an absolute path, resolving symlinks except on Windows.
+            if sys.platform == "win32":
+                target_dir = os.path.dirname(os.path.abspath(target))
+            else:
+                target_dir = os.path.dirname(os.path.realpath(target))
             sys.path.insert(0, target_dir)
     else:
         log.debug("Not a file: {0!r}", target)
