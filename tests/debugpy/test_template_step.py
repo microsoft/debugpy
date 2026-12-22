@@ -194,6 +194,8 @@ def test_next_and_lifetimes(render, framework, single_thread):
             with pytest.raises(Exception):
                 session.request("variables", {"variablesReference": old_reference})
             old_frame, old_reference = stop.frame_id, reference
+        # A breakpoint where the step lands would be reported instead of the step.
+        session.set_breakpoints(code, [])
         stop = step(session, stop, "stepOut", single_thread=single_thread)
         assert stop.frames[0] == some.dap.frame(code, "after_render")
 
@@ -217,6 +219,8 @@ def test_next_skips_comment_block(render, text, line):
         session.set_breakpoints(paths["main.html"], [])
         stop = step(session, stop)
         template_stop(session, stop, paths["main.html"], line)
+        # A breakpoint where the step lands would be reported instead of the step.
+        session.set_breakpoints(code, [])
         stop = step(session, stop)
         assert stop.frames[0] == some.dap.frame(code, "after_render")
 
