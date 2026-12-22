@@ -396,12 +396,15 @@ class Attachment:
         token = self.setup["adapter_access_token"]
         return text.replace(token, "<redacted>") if token else text
 
-    def _report(self, text, category="console"):
+    def _report(self, text, category="console", *, notify=True):
         text = (
             self._redact(text) if hasattr(self, "setup") else self.attempt.redact(text)
         )
         self.attempt.history.append(text)
-        self._on_output(category, text + "\n")
+        if notify:
+            self._on_output(category, text + "\n")
+        else:
+            log.info("{0}", text)
 
     def _dispatch(self):
         backend = self.attempt.backend
@@ -464,13 +467,13 @@ class Attachment:
             failure._facts = pid_attach.RemoteExecFacts(**result["facts"])
         return failure
 
-    def _recover(self, reason):
+    def _recover(self, reason, *, notify=True):
         decision = pid_attach.resolve_pid_attach_action(
             self.preference, self.remote_available, self.remote_failure
         )
         if not self.attempt.select_native(decision, reason):
             return False
-        self._report(reason + "\n" + decision.reason)
+        self._report(reason + "\n" + decision.reason, notify=notify)
         self.worker.close(0)
         self._dispatch()
         return True
@@ -543,7 +546,12 @@ class Attachment:
                     if not result.get("ok"):
                         if self.attempt.backend == "remote_exec":
                             self.remote_failure = self._remote_error(result)
-                            self._report(self.remote_failure.format())
+                            # An unclassified failure tells the user nothing they
+                            # can act on if native injection recovers from it, so
+                            # only keep it in the history that a failed attach
+                            # reports.
+                            notify = self.remote_failure.facts.category != "unknown"
+                            self._report(self.remote_failure.format(), notify=notify)
                             if state["admitted"] is None:
                                 if (
                                     sys.platform == "darwin"
@@ -567,7 +575,8 @@ class Attachment:
                                         )
                                     ) from self.remote_failure
                                 if self._recover(
-                                    "Remote scheduling failed before admission."
+                                    "Remote scheduling failed before admission.",
+                                    notify=notify,
                                 ):
                                     continue
                                 raise self.remote_failure

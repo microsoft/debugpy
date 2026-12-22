@@ -246,6 +246,21 @@ def test_native_failure_keeps_original_remote_context(orchestration):
     assert state.attachment.attempt.native_dispatches == 1
 
 
+def test_recovered_unclassified_remote_failure_is_not_reported(orchestration):
+    # E.g. a target that predates sys.remote_exec. If native injection recovers,
+    # the failure is only kept for the error that a failed attach would report.
+    state = orchestration
+    error = RuntimeError("PyRuntime address lookup failed")
+    state.failure = error
+    state.scenario = "scheduling-failure"
+    assert state.attachment.run()["backend"] == "native"
+    output = "\n".join(text for _, text in state.output)
+    assert str(error) not in output
+    assert "Remote scheduling failed" not in output
+    assert "Starting fixed-backend native PID injection." in output
+    assert str(error) in "\n".join(state.attachment.attempt.history)
+
+
 @pytest.mark.parametrize("force_native", [False, True])
 def test_native_only_attach_requires_packaged_helpers(monkeypatch, force_native):
     monkeypatch.delenv(pid_attach.INHERITED_ACTION_ENV, raising=False)
