@@ -3,6 +3,7 @@
 # for license information.
 
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -12,6 +13,10 @@ from debugpy.common import log, messaging, sockets
 from debugpy.adapter import components, servers, sessions
 
 listener = None
+
+# Matches characters that can have a special meaning in a shell, such as spaces, parentheses,
+# "&" and "'". Backslash isn't included, because it's the path separator on Windows.
+SHELL_SPECIAL_CHARS = re.compile(r"[^\w@%+=:./\\~-]")
 
 
 class Launcher(components.Component):
@@ -164,13 +169,24 @@ def spawn_debuggee(
                 default_quote = '"' if os.name != "nt" else "'"
                 quote_char = arguments["terminalQuoteCharacter"] if "terminalQuoteCharacter" in arguments else default_quote
 
+                # If the client told us how to quote for its terminal, quote everything that can be
+                # special in a shell. Without that, the shell is unknown, and for an external terminal
+                # VS Code adds its own quotes, so only quote spaces in those cases.
+                if console == "integratedTerminal" and "terminalQuoteCharacter" in arguments:
+                    needs_quotes = SHELL_SPECIAL_CHARS
+                else:
+                    needs_quotes = re.compile(" ")
+
                 # VS code doesn't quote arguments if `argsCanBeInterpretedByShell` is true,
                 # so we need to do it ourselves for the arguments up to the first argument passed to
                 # debugpy (this should be the python file to run).
                 args = request_args["args"]
                 for i in range(len(args)):
                     s = args[i]
-                    if " " in s and not ((s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'"))):
+                    if needs_quotes.search(s) and not ((s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'"))):
+                        if quote_char == "'":
+                            # Single quotes are used for PowerShell, which escapes them by doubling.
+                            s = s.replace("'", "''")
                         s = f"{quote_char}{s}{quote_char}"
                     args[i] = s
                     if i > 0 and args[i-1] == "--":
