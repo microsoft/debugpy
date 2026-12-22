@@ -606,7 +606,8 @@ class Session(object):
     def _shell_unquote(s):
         s = str(s)
         if len(s) >= 2 and s[0] == s[-1] and s[0] in ("\"", "'"):
-            return s[1:-1]
+            # PowerShell escapes a single quote inside single quotes by doubling it.
+            return s[1:-1].replace("''", "'") if s[0] == "'" else s[1:-1]
         return s
 
     @classmethod

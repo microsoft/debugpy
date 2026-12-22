@@ -201,3 +201,44 @@ time.sleep(2)
     
     assert script_path_found, \
         f"Expected to find 'script with space.py' in runInTerminal args: {terminal_request_args}"
+
+
+@pytest.mark.parametrize("run", runners.all_launch_terminal)
+@pytest.mark.parametrize("quote_char", ["'", '"'], ids=["single", "double"])
+@pytest.mark.parametrize("dir_name", ["copy(1)", "R&D", "O'Brien"])
+def test_debuggee_path_with_shell_special_characters(tmpdir, run, dir_name, quote_char):
+    """Test that a debuggee path that isn't safe to pass to a shell as is gets quoted."""
+
+    script_file = (tmpdir / dir_name).mkdir() / "script.py"
+    script_file.write("""import sys
+import debuggee
+from debuggee import backchannel
+
+debuggee.setup()
+backchannel.send(sys.argv)
+""")
+
+    terminal_args = []
+
+    class Session(debug.Session):
+        def _process_request(self, request):
+            if request.command == "runInTerminal":
+                terminal_args.extend(request.arguments["args"])
+            return super()._process_request(request)
+
+    with Session() as session:
+        session.config["terminalQuoteCharacter"] = quote_char
+        backchannel = session.open_backchannel()
+        with run(session, targets.Program(script_file, args="arg1 arg2")):
+            pass
+        argv = backchannel.receive()
+
+    assert argv == [script_file.strpath, "arg1", "arg2"]
+
+    expected_arg = script_file.strpath
+    if run.console == "integratedTerminal":
+        if quote_char == "'":
+            expected_arg = expected_arg.replace("'", "''")
+        expected_arg = quote_char + expected_arg + quote_char
+    # Otherwise, VS Code adds quotes by itself, so there should be none here.
+    assert terminal_args[terminal_args.index("--") + 1] == expected_arg

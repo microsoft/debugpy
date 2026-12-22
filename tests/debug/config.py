@@ -64,6 +64,7 @@ class DebugConfig(MutableMapping):
         "pythonPath": (),
         "stopOnEntry": False,
         "sudo": False,
+        "terminalQuoteCharacter": (),
         "waitOnNormalExit": False,
         "waitOnAbnormalExit": False,
         # Attach by socket
