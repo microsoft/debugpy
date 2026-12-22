@@ -223,6 +223,91 @@ def test_hit_breakpoint_ids_cleared(pyfile, run, tracing_backend, command):
         session.request_continue()
 
 
+@pytest.mark.parametrize("command", ["next", "stepIn"])
+@pytest.mark.parametrize(
+    "run,tracing_backend",
+    TRACING_BACKEND_RUNNERS,
+    indirect=["run", "tracing_backend"],
+)
+def test_step_onto_breakpoint_reports_breakpoint(pyfile, run, tracing_backend, command):
+    # A breakpoint on the line where a step lands must be reported as hit, so that
+    # clients can act on it (e.g. Visual Studio runs breakpoint actions only for
+    # breakpoint stops). Unsatisfied breakpoints and logpoints keep the step stop.
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+        value = 1  # @start
+        value += 1  # @hit
+        value += 1  # @not_hit
+        value += 1  # @logpoint
+        assert value == 4  # @end
+
+    lines = code_to_debug.lines
+    with debug.Session() as session:
+        session.config["redirectOutput"] = True
+        session.config["debugConsoleBreakpoints"] = True
+        with run(session, targets.Program(code_to_debug)):
+            breakpoints = session.request(
+                "setBreakpoints",
+                {
+                    "source": {"path": code_to_debug},
+                    "breakpoints": [
+                        {"line": lines["start"]},
+                        {"line": lines["hit"], "condition": "value == 1"},
+                        {"line": lines["not_hit"], "condition": "value == 1"},
+                        {"line": lines["logpoint"], "logMessage": "value={value}"},
+                    ],
+                },
+            )("breakpoints", json.array())
+
+        stop = session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="start")],
+        )
+        assert stop.body["hitBreakpointIds"] == [breakpoints[0]["id"]]
+
+        session.request(command, {"threadId": stop.thread_id})
+        stop = session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="hit")],
+        )
+        assert stop.body["hitBreakpointIds"] == [breakpoints[1]["id"]]
+
+        # The completed step must not stay armed, or it would stop again in a
+        # traced Debug Console evaluation.
+        evaluate = session.send_request(
+            "evaluate",
+            {"expression": "value", "frameId": stop.frame_id, "context": "repl"},
+        )
+        session.timeline.wait_for_next(
+            timeline.Response(evaluate) | timeline.Event("stopped"), freeze=False
+        )
+        assert evaluate.response is not None, "Evaluation stopped on the old step."
+        assert evaluate.wait_for_response(freeze=False).body["result"] == "1"
+
+        session.request("next", {"threadId": stop.thread_id})
+        stop = session.wait_for_stop(
+            "step", expected_frames=[some.dap.frame(code_to_debug, line="not_hit")]
+        )
+        assert not stop.body.get("hitBreakpointIds", [])
+
+        session.request("next", {"threadId": stop.thread_id})
+        stop = session.wait_for_stop(
+            "step", expected_frames=[some.dap.frame(code_to_debug, line="logpoint")]
+        )
+        assert not stop.body.get("hitBreakpointIds", [])
+
+        session.request("next", {"threadId": stop.thread_id})
+        session.wait_for_stop(
+            "step", expected_frames=[some.dap.frame(code_to_debug, line="end")]
+        )
+        session.request_continue()
+
+    assert session.output("stdout") == some.str.matching(r"value=3\r?\n")
+
+
 @pytest.mark.parametrize(
     "run,tracing_backend",
     TRACING_BACKEND_RUNNERS,

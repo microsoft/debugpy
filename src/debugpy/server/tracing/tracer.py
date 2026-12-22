@@ -3388,6 +3388,13 @@ class Tracer:
                     self._stop_on_entry_realized = True
             if reason != "step":
                 retired.append(self._step_manager.interrupt_targeted_step(thread))
+                # A breakpoint can take over the stop from a step that completed
+                # here. Retire it, or it would complete again during evaluation.
+                if (
+                    expected_step is not None
+                    and self._step_manager.get_step(thread) is expected_step
+                ):
+                    retired.append(self._step_manager.remove_step(thread))
             eval_scope = coordinator.active_evaluation_scope_locked(thread)
             if eval_scope is not None and eval_scope.cancelled:
                 return None
@@ -4222,7 +4229,9 @@ class Tracer:
                             [bp.__getstate__() for bp in stop_bps],
                         )
 
-                    if pending_stop_reason is None:
+                    # A breakpoint on the line where a step completes takes
+                    # precedence, so that clients see that it was hit.
+                    if pending_stop_reason in (None, "step"):
                         pending_stop_reason = "breakpoint"
                         pending_stop_breakpoints = tuple(stop_bps)
                         pending_stop_frame = python_frame
