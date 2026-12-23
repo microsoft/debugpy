@@ -50,7 +50,12 @@ def main():
         port = adapter
     port = int(port)
 
-    launcher.connect(host, port)
+    # On Linux, it can be followed by the UID that the adapter runs as.
+    adapter_uid = None
+    if launcher_argv[1:2] == ["--adapter-uid"]:
+        adapter_uid = int(launcher_argv[2])
+
+    launcher.connect(host, port, adapter_uid)
     launcher.channel.wait()
 
     if debuggee.process is not None:

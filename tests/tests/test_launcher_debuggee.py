@@ -228,7 +228,7 @@ def test_launcher_describes_environment_before_connecting_without_packages(monke
         ),
     )
 
-    def fake_connect(host, port):
+    def fake_connect(host, port, adapter_uid=None):
         events.append(("connect", host, port))
         launcher.channel = SimpleNamespace(wait=lambda: events.append(("wait",)))
 
@@ -313,7 +313,13 @@ def test_launcher_startup_skips_wmi_and_package_enumeration(tmp_path):
         )
         try:
             conn, _ = listener.accept()
-            conn.close()
+            with conn:
+                # The launcher first verifies who holds this end of the connection, so
+                # only close it once the launcher responds to a message from it.
+                body = b'{"seq": 1, "type": "request", "command": "terminate"}'
+                conn.sendall(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+                conn.settimeout(15)
+                conn.recv(65536)
             stdout, stderr = proc.communicate(timeout=15)
         finally:
             if proc.poll() is None:

@@ -35,6 +35,11 @@ _connections = []
 _connections_changed = threading.Event()
 _pid_attach_requests = {}
 
+_injected_server_uids: set[int] = set()
+"""On Linux, UIDs of the processes that a debug server was injected into via inject(),
+which are allowed to connect in addition to the adapter's own user and root.
+"""
+
 _ORPHAN_RECOVERY_TIMEOUT = 5
 
 
@@ -99,6 +104,16 @@ class Connection(object):
     (e.g. "MainProcess", "Process-1", or a user-assigned name).
     """
 
+    peer_socket_inode: int | None = None
+    """On Linux, the inode of the server's end of the connection, or None if it
+    couldn't be determined.
+    """
+
+    peer_uid: int | None = None
+    """On Linux, the UID that owns the server's end of the connection, or None if it
+    couldn't be determined.
+    """
+
     channel: messaging.JsonMessageChannel
 
     def __init__(self, sock):
@@ -116,6 +131,8 @@ class Connection(object):
         self.process_name = None
         self.pid_attach = None
         self.receipt_complete = False
+
+        self.peer_socket_inode, self.peer_uid = sockets.get_peer_socket_info(sock)
 
         stream = messaging.JsonIOStream.from_socket(sock, str(self))
         self.channel = messaging.JsonMessageChannel(stream, self)
@@ -335,9 +352,46 @@ class Connection(object):
     def __str__(self):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
 
+    @property
+    def can_signal_reported_pid(self) -> bool:
+        """Whether the adapter may send a signal to the PID reported by this server.
+
+        The PID is self-reported. Non-positive PIDs are never trusted, since they
+        designate process groups or all processes of the user. On Windows and macOS,
+        other users can't read the access token from process command lines, so the
+        token is enough to trust the PID. Elsewhere, only trust it if that process is
+        the one holding the server's end of this connection, which can currently
+        only be verified on Linux.
+        """
+        if self.pid is None or self.pid <= 0:
+            return False
+        if sys.platform in ("win32", "darwin"):
+            return True
+        return (
+            sys.platform == "linux"
+            and self.peer_socket_inode is not None
+            and _process_has_socket(self.pid, self.peer_socket_inode)
+        )
+
     def authenticate(self):
         if access_token is None and adapter.access_token is None:
             return
+        # On Linux, other users can read the access token from process command lines,
+        # so also require a local server to run as the same user as the adapter, or as
+        # root, or as the owner of a process that the adapter injected it into. Check
+        # that before sending anything to the server.
+        if sys.platform == "linux" and self.peer_uid is not None:
+            with _lock:
+                allowed = (
+                    self.peer_uid in (0, os.geteuid())
+                    or self.peer_uid in _injected_server_uids
+                )
+            if not allowed:
+                self.channel.close()
+                user = "an unknown user" if self.peer_uid < 0 else f"UID {self.peer_uid}"
+                raise RuntimeError(
+                    f"Server runs as {user}, which isn't allowed; server not authorized."
+                )
         auth = self.channel.request(
             "debugpyAuthorize", {"debugServerAccessToken": access_token}
         )
@@ -605,6 +659,24 @@ class Server(components.Component):
         if replacement is not None:
             replacement._unblock_orphaned_subprocess()
         super().disconnect()
+
+
+def _process_has_socket(pid, inode) -> bool:
+    """On Linux, returns whether the process with the given PID has an open file
+    descriptor for the socket with the given inode.
+    """
+    target = f"socket:[{inode}]"
+    try:
+        fds = os.listdir(f"/proc/{int(pid)}/fd")
+    except Exception:
+        return False
+    for fd in fds:
+        try:
+            if os.readlink(f"/proc/{int(pid)}/fd/{fd}") == target:
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def serve(host=None, port=0):
@@ -943,6 +1015,21 @@ def inject(
     if diagnostics is None:
         raise ValueError("PID attach requires request-owned diagnostics and cleanup")
     host, port = sockets.get_address(listener)
+
+    if sys.platform == "linux":
+        # The injected debug server connects as the user that owns the target process.
+        try:
+            with open(f"/proc/{int(pid)}/status") as f:
+                for line in f:
+                    if line.startswith("Uid:"):
+                        # Real, effective, saved and filesystem UIDs. Sockets are owned
+                        # by the latter.
+                        with _lock:
+                            _injected_server_uids.add(int(line.split()[4]))
+                        break
+        except Exception:
+            log.swallow_exception("Failed to get the UID of process {0}", pid, level="info")
+
     config, log_to, linux_attach_prefer_lldb = parse_debugpy_args(debugpy_args)
     if sudo and sys.platform.startswith("linux"):
 
