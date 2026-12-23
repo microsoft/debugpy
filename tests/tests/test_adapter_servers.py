@@ -17,6 +17,7 @@ import pytest
 
 from debugpy import adapter
 from debugpy.adapter import clients, servers, sessions  # noqa: F401
+from debugpy.common import sockets
 from debugpy.server import attach_to_pid
 
 
@@ -81,11 +82,11 @@ def test_get_peer_socket_info_finds_other_end_of_connection(
     else:
         sock = FakePeerSocket(server_addr, peer_addr)
 
-    monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(
-        servers, "open", lambda path: io.StringIO(files[path]), raising=False
+        sockets, "open", lambda path: io.StringIO(files[path]), raising=False
     )
-    assert servers._get_peer_socket_info(sock) == (222, 1001)
+    assert sockets.get_peer_socket_info(sock) == (222, 1001)
 
 
 @pytest.mark.parametrize(
@@ -109,34 +110,34 @@ def test_get_peer_socket_info_of_closed_or_missing_peer(
         tcp += _proc_net_entry(peer_addr, server_addr, *peer_entry)
     files = {"/proc/net/tcp": tcp, "/proc/net/tcp6": _PROC_NET_HEADER}
 
-    monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(
-        servers, "open", lambda path: io.StringIO(files[path]), raising=False
+        sockets, "open", lambda path: io.StringIO(files[path]), raising=False
     )
-    assert servers._get_peer_socket_info(FakePeerSocket(server_addr, peer_addr)) == expected
+    assert sockets.get_peer_socket_info(FakePeerSocket(server_addr, peer_addr)) == expected
 
 
 def test_get_peer_socket_info_without_proc_net_tcp(monkeypatch):
     # E.g. on WSL1, where /proc/net/tcp[6] are empty.
-    monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(
-        servers, "open", lambda path: io.StringIO(_PROC_NET_HEADER), raising=False
+        sockets, "open", lambda path: io.StringIO(_PROC_NET_HEADER), raising=False
     )
     sock = FakePeerSocket(("127.0.0.1", 5678), ("127.0.0.1", 40000))
-    assert servers._get_peer_socket_info(sock) == (None, None)
+    assert sockets.get_peer_socket_info(sock) == (None, None)
 
 
 def test_get_peer_socket_info_ignores_non_tcp_sockets(monkeypatch):
-    monkeypatch.setattr(servers.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     swallowed = []
     monkeypatch.setattr(
-        servers.log, "swallow_exception", lambda *args, **kwargs: swallowed.append(args)
+        sockets.log, "swallow_exception", lambda *args, **kwargs: swallowed.append(args)
     )
-    assert servers._get_peer_socket_info(object()) == (None, None)
+    assert sockets.get_peer_socket_info(object()) == (None, None)
     if hasattr(socket, "AF_UNIX"):
         a, b = socket.socketpair(socket.AF_UNIX)
         try:
-            assert servers._get_peer_socket_info(a) == (None, None)
+            assert sockets.get_peer_socket_info(a) == (None, None)
         finally:
             a.close()
             b.close()
@@ -159,7 +160,7 @@ def test_get_peer_socket_info_of_real_connection(client_action):
             client.close()
         time.sleep(0.1)
 
-        inode, uid = servers._get_peer_socket_info(sock)
+        inode, uid = sockets.get_peer_socket_info(sock)
         if client_action == "close":
             assert (inode, uid) == (None, -1)
         else:
