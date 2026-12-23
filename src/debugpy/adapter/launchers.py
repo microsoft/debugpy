@@ -97,6 +97,17 @@ def spawn_debuggee(
         arguments["adapterAccessToken"] = adapter.access_token
 
     def on_launcher_connected(sock: socket.socket):
+        # On Linux, other local users can connect to this listener as well. Before
+        # closing the listener or sending anything, check that the launcher runs as
+        # the same user as the adapter, or as root, e.g. with "sudo":true.
+        if sys.platform == "linux":
+            _, peer_uid = sockets.get_peer_socket_info(sock)
+            if peer_uid is not None and peer_uid not in (0, os.geteuid()):
+                user = "an unknown user" if peer_uid < 0 else f"UID {peer_uid}"
+                log.warning("Rejected launcher connection from {0}.", user)
+                sockets.close_socket(sock)
+                return
+
         if listener is not None:
             listener.close()
         stream = messaging.JsonIOStream.from_socket(sock)
@@ -120,7 +131,12 @@ def spawn_debuggee(
             if launcher_host == localhost
             else f"{launcher_host}:{launcher_port}"
         )
-        cmdline += [str(launcher_addr), "--"]
+        cmdline += [str(launcher_addr)]
+        if sys.platform == "linux":
+            # Lets the launcher verify that it connects to this adapter even if it runs
+            # as another user, e.g. as root via "sudo".
+            cmdline += ["--adapter-uid", str(os.geteuid())]
+        cmdline += ["--"]
         cmdline += args
 
         if log.log_dir is not None:
