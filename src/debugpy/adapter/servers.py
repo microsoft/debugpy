@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
+import struct
 import sys
 import textwrap
 import threading
@@ -34,6 +37,11 @@ _connections = []
 
 _connections_changed = threading.Event()
 _pid_attach_requests = {}
+
+_injected_server_uids: set[int] = set()
+"""On Linux, UIDs of the processes that a debug server was injected into via inject(),
+which are allowed to connect in addition to the adapter's own user and root.
+"""
 
 _ORPHAN_RECOVERY_TIMEOUT = 5
 
@@ -99,6 +107,16 @@ class Connection(object):
     (e.g. "MainProcess", "Process-1", or a user-assigned name).
     """
 
+    peer_socket_inode: int | None = None
+    """On Linux, the inode of the server's end of the connection, or None if it
+    couldn't be determined.
+    """
+
+    peer_uid: int | None = None
+    """On Linux, the UID that owns the server's end of the connection, or None if it
+    couldn't be determined.
+    """
+
     channel: messaging.JsonMessageChannel
 
     def __init__(self, sock):
@@ -116,6 +134,8 @@ class Connection(object):
         self.process_name = None
         self.pid_attach = None
         self.receipt_complete = False
+
+        self.peer_socket_inode, self.peer_uid = _get_peer_socket_info(sock)
 
         stream = messaging.JsonIOStream.from_socket(sock, str(self))
         self.channel = messaging.JsonMessageChannel(stream, self)
@@ -335,9 +355,46 @@ class Connection(object):
     def __str__(self):
         return "Server" + ("[?]" if self.pid is None else f"[pid={self.pid}]")
 
+    @property
+    def can_signal_reported_pid(self) -> bool:
+        """Whether the adapter may send a signal to the PID reported by this server.
+
+        The PID is self-reported. Non-positive PIDs are never trusted, since they
+        designate process groups or all processes of the user. On Windows and macOS,
+        other users can't read the access token from process command lines, so the
+        token is enough to trust the PID. Elsewhere, only trust it if that process is
+        the one holding the server's end of this connection, which can currently
+        only be verified on Linux.
+        """
+        if self.pid is None or self.pid <= 0:
+            return False
+        if sys.platform in ("win32", "darwin"):
+            return True
+        return (
+            sys.platform == "linux"
+            and self.peer_socket_inode is not None
+            and _process_has_socket(self.pid, self.peer_socket_inode)
+        )
+
     def authenticate(self):
         if access_token is None and adapter.access_token is None:
             return
+        # On Linux, other users can read the access token from process command lines,
+        # so also require a local server to run as the same user as the adapter, or as
+        # root, or as the owner of a process that the adapter injected it into. Check
+        # that before sending anything to the server.
+        if sys.platform == "linux" and self.peer_uid is not None:
+            with _lock:
+                allowed = (
+                    self.peer_uid in (0, os.geteuid())
+                    or self.peer_uid in _injected_server_uids
+                )
+            if not allowed:
+                self.channel.close()
+                user = "an unknown user" if self.peer_uid < 0 else f"UID {self.peer_uid}"
+                raise RuntimeError(
+                    f"Server runs as {user}, which isn't allowed; server not authorized."
+                )
         auth = self.channel.request(
             "debugpyAuthorize", {"debugServerAccessToken": access_token}
         )
@@ -605,6 +662,103 @@ class Server(components.Component):
         if replacement is not None:
             replacement._unblock_orphaned_subprocess()
         super().disconnect()
+
+
+def _get_peer_socket_info(sock) -> tuple[int | None, int | None]:
+    """On Linux, returns the inode and the owner UID of the socket at the other end
+    of a local TCP connection, as recorded by the kernel in /proc/net/tcp[6].
+
+    Returns (None, None) if they can't be determined, or on other platforms. Returns
+    (None, -1) if the other end is on this host, but no process holds its socket
+    anymore, so whoever is behind it can't be identified.
+    """
+    if sys.platform != "linux":
+        return None, None
+    if getattr(sock, "family", None) not in (socket.AF_INET, socket.AF_INET6):
+        return None, None
+
+    def normalize(packed_ip, port):
+        # Treat IPv4-mapped IPv6 addresses as IPv4, since the two ends of the same
+        # connection can be in different address families.
+        if packed_ip[:12] == b"\0" * 10 + b"\xff\xff":
+            packed_ip = packed_ip[12:]
+        return packed_ip, port
+
+    def from_sockaddr(addr):
+        host, port = addr[0], addr[1]
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        return normalize(socket.inet_pton(family, host), port)
+
+    def from_proc(field):
+        ip_hex, port_hex = field.split(":")
+        # Every 32-bit word of the address is printed in host byte order.
+        packed_ip = b"".join(
+            struct.pack("=I", int(ip_hex[i : i + 8], 16))
+            for i in range(0, len(ip_hex), 8)
+        )
+        return normalize(packed_ip, int(port_hex, 16))
+
+    try:
+        local = from_sockaddr(sock.getsockname())
+        peer = from_sockaddr(sock.getpeername())
+        peer_is_loopback = ipaddress.ip_address(peer[0]).is_loopback
+        # Try twice, since /proc/net/tcp[6] isn't read atomically.
+        for _ in range(2):
+            listed = False
+            found = set()
+            for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+                try:
+                    with open(path) as f:
+                        lines = f.readlines()[1:]
+                except OSError:
+                    continue
+                for line in lines:
+                    # sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+                    fields = line.split()
+                    if len(fields) <= 9:
+                        continue
+                    listed = True
+                    # Look for the other end of this connection: same endpoints, but
+                    # swapped, in a state where it is connected or closing, but not yet
+                    # in TIME_WAIT: ESTABLISHED, FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT,
+                    # LAST_ACK or CLOSING.
+                    if (
+                        fields[3] in ("01", "04", "05", "08", "09", "0B")
+                        and from_proc(fields[1]) == peer
+                        and from_proc(fields[2]) == local
+                    ):
+                        found.add((int(fields[9]), int(fields[7])))
+            if len(found) == 1:
+                inode, uid = found.pop()
+                # An inode of 0 means that no process holds that socket anymore, and
+                # its UID is then not reliable.
+                return (inode, uid) if inode else (None, -1)
+            if not (listed and peer_is_loopback):
+                return None, None
+        # The other end of a loopback connection is on this host, and in the same
+        # network namespace, so it should have been listed if it were still open.
+        return None, -1
+    except Exception:
+        log.swallow_exception("Failed to find the peer socket of {0!r}", sock, level="info")
+        return None, None
+
+
+def _process_has_socket(pid, inode) -> bool:
+    """On Linux, returns whether the process with the given PID has an open file
+    descriptor for the socket with the given inode.
+    """
+    target = f"socket:[{inode}]"
+    try:
+        fds = os.listdir(f"/proc/{int(pid)}/fd")
+    except Exception:
+        return False
+    for fd in fds:
+        try:
+            if os.readlink(f"/proc/{int(pid)}/fd/{fd}") == target:
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def serve(host=None, port=0):
@@ -943,6 +1097,21 @@ def inject(
     if diagnostics is None:
         raise ValueError("PID attach requires request-owned diagnostics and cleanup")
     host, port = sockets.get_address(listener)
+
+    if sys.platform == "linux":
+        # The injected debug server connects as the user that owns the target process.
+        try:
+            with open(f"/proc/{int(pid)}/status") as f:
+                for line in f:
+                    if line.startswith("Uid:"):
+                        # Real, effective, saved and filesystem UIDs. Sockets are owned
+                        # by the latter.
+                        with _lock:
+                            _injected_server_uids.add(int(line.split()[4]))
+                        break
+        except Exception:
+            log.swallow_exception("Failed to get the UID of process {0}", pid, level="info")
+
     config, log_to, linux_attach_prefer_lldb = parse_debugpy_args(debugpy_args)
     if sudo and sys.platform.startswith("linux"):
 
