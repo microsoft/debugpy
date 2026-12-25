@@ -3,6 +3,7 @@ from collections import namedtuple
 import json
 from os.path import normcase
 import os.path
+import socket
 import sys
 import time
 
@@ -3851,6 +3852,74 @@ def test_breakpoint_adjustment(case_setup_dap):
         writer.finished_ok = True
 
 
+def test_breakpoint_adjustment_after_source_mapping(case_setup_dap):
+    from _pydevd_bundle._debug_adapter.pydevd_schema import Source
+    from _pydevd_bundle._debug_adapter.pydevd_schema import PydevdSourceMap
+
+    with case_setup_dap.test_file("_debugger_case_adjust_breakpoint.py") as writer:
+        json_facade = JsonFacade(writer)
+
+        json_facade.write_launch()
+
+        bp_requested = writer.get_line_index_with_content("requested")
+        bp_expected = writer.get_line_index_with_content("expected")
+
+        json_facade.write_set_breakpoints(bp_requested, expected_lines_in_response=[bp_expected])
+
+        # Setting the source mapping of any file reapplies all the breakpoints: the ones
+        # which were moved to a valid line must still be hit.
+        json_facade.write_set_pydevd_source_map(
+            Source(path=os.path.join(os.path.dirname(writer.TEST_FILE), "foo.py")),
+            pydevd_source_maps=[PydevdSourceMap(1, 2, Source(path="<cEll1>"), 1)],
+        )
+
+        json_facade.write_make_initial_run()
+
+        json_facade.wait_for_thread_stopped(line=bp_expected)
+        json_facade.write_continue()
+
+        writer.finished_ok = True
+
+
+@pytest.mark.parametrize("mapped_file, set_while_mapped", [("foo.py", False), ("target.py", False), ("target.py", True)])
+def test_breakpoint_not_adjusted_again_after_source_mapping(case_setup_dap, tmpdir, mapped_file, set_while_mapped):
+    from _pydevd_bundle._debug_adapter.pydevd_schema import Source
+    from _pydevd_bundle._debug_adapter.pydevd_schema import PydevdSourceMap
+
+    target = tmpdir.join("target.py")
+    target.write("a = 1\n# comment\nb = 2\nc = 3\nprint('TEST SUCEEDED!')\n")
+    source = Source(path=str(tmpdir.join(mapped_file)))
+    source_maps = [PydevdSourceMap(3, 3, Source(path="<cEll1>"), 1)]
+
+    with case_setup_dap.test_file(str(target)) as writer:
+        json_facade = JsonFacade(writer)
+
+        json_facade.write_launch()
+        json_facade.write_set_breakpoints([1, 3, 4])
+        json_facade.write_make_initial_run()
+        json_facade.wait_for_thread_stopped(line=1)
+
+        # The code is already loaded, so, line 3 must still be hit even if it's not a valid
+        # line in the file anymore when the breakpoints are reapplied.
+        json_facade.write_set_pydevd_source_map(source, pydevd_source_maps=source_maps)
+        target.write("a = 1\nb = 2\n# comment\nc = 3\nprint('TEST SUCEEDED!')\n")
+        if set_while_mapped:
+            json_facade.write_set_breakpoints([3, 4])
+        json_facade.write_set_pydevd_source_map(source, pydevd_source_maps=[])
+
+        json_facade.mark_messages(StoppedEvent)
+        json_facade.write_continue()
+        json_facade.wait_for_thread_stopped(line=3)
+        (stopped_event,) = json_facade.mark_messages(StoppedEvent)
+        assert stopped_event.body.hitBreakpointIds == [3 if set_while_mapped else 1]
+
+        json_facade.write_continue()
+        json_facade.wait_for_thread_stopped(line=4)
+        json_facade.write_continue()
+
+        writer.finished_ok = True
+
+
 @pytest.mark.skipif(IS_JYTHON, reason="No goto on Jython.")
 def test_goto(case_setup_dap):
     with case_setup_dap.test_file("_debugger_case_set_next_statement.py") as writer:
@@ -5084,6 +5153,49 @@ def test_case_django_line_validation(case_setup_django_dap):
         response = json_facade.write_set_breakpoints([1], file_doesnt_exist, verified=False)
         for bp in response.body.breakpoints:
             assert "Breakpoint in file that does not exist" in bp["message"]
+
+        json_facade.write_continue()
+        writer.finished_ok = True
+
+
+@pytest.mark.skipif(not TEST_DJANGO, reason="No django available")
+def test_case_django_line_validation_after_source_mapping(case_setup_django_dap):
+    from _pydevd_bundle._debug_adapter.pydevd_schema import Source
+    from _pydevd_bundle._debug_adapter.pydevd_schema import PydevdSourceMap
+
+    with case_setup_django_dap.test_file(EXPECTED_RETURNCODE="any") as writer:
+        json_facade = JsonFacade(writer)
+
+        json_facade.write_launch(debugOptions=["DebugStdLib", "Django"])
+        template_file = debugger_unittest._get_debugger_test_file(
+            os.path.join(writer.DJANGO_FOLDER, "my_app", "templates", "my_app", "index.html")
+        )
+
+        json_facade.write_set_breakpoints(4, template_file, verified=False)
+
+        # Setting the source mapping of any file reapplies all the breakpoints: changes in
+        # the state of the template breakpoints must still be notified.
+        json_facade.write_set_pydevd_source_map(
+            Source(path=os.path.join(os.path.dirname(template_file), "foo.py")),
+            pydevd_source_maps=[PydevdSourceMap(1, 2, Source(path="<cEll1>"), 1)],
+        )
+
+        writer.write_make_initial_run()
+
+        def is_accepting_connections():
+            try:
+                socket.create_connection(("127.0.0.1", writer.django_port), timeout=1).close()
+            except OSError:
+                return False
+            return True
+
+        wait_for_condition(is_accepting_connections, msg="Django did not start.")
+        writer.create_request_thread("my_app").start()
+
+        # Line 4 is moved to line 3 when the template is loaded.
+        json_facade.wait_for_thread_stopped(line=3)
+        breakpoint_events = json_facade.mark_messages(BreakpointEvent)
+        assert [(event.body.breakpoint.verified, event.body.breakpoint.line) for event in breakpoint_events] == [(True, 3)]
 
         json_facade.write_continue()
         writer.finished_ok = True

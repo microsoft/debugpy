@@ -428,6 +428,7 @@ class PyDevdAPI(object):
         is_logpoint,
         adjust_line=False,
         on_changed_breakpoint_state=None,
+        adjusted_line=None,
     ):
         """
         :param str original_filename:
@@ -481,6 +482,11 @@ class PyDevdAPI(object):
                 Note that the add_breakpoint_result should not be modified by the callback (the
                 implementation may internally reuse the same instance multiple times).
 
+        :param int adjusted_line:
+            Only passed when the breakpoint is being reapplied: the line to use if no source mapping
+            applies. It's used instead of adjusting the line again because the file may have changed
+            after its code was loaded.
+
         :return _AddBreakpointResult:
         """
         assert original_filename.__class__ == str, "Expected str, found: %s" % (
@@ -503,6 +509,8 @@ class PyDevdAPI(object):
             suspend_policy,
             hit_condition,
             is_logpoint,
+            adjust_line,
+            on_changed_breakpoint_state,
         )
 
         translated_filename = self.filename_to_server(original_filename)  # Apply user path mapping.
@@ -526,13 +534,19 @@ class PyDevdAPI(object):
             # If a multi-mapping was applied, consider it the canonical / source mapped version (translated to ipython cell).
             translated_absolute_filename = source_mapped_filename
             canonical_normalized_filename = pydevd_file_utils.normcase(source_mapped_filename)
+            if adjusted_line is None:
+                # The client was told that the breakpoint is at the requested line, so, that's the
+                # line to use if the source mapping is removed.
+                adjusted_line = line
             line = new_line
 
         else:
             translated_absolute_filename = pydevd_file_utils.absolute_path(translated_filename)
             canonical_normalized_filename = pydevd_file_utils.canonical_normalized_path(translated_filename)
 
-            if adjust_line and not translated_absolute_filename.startswith("<"):
+            if adjusted_line is not None:
+                line = adjusted_line
+            elif adjust_line and not translated_absolute_filename.startswith("<"):
                 # Validate file_to_line_to_breakpoints and adjust their positions.
                 try:
                     lines = sorted(_get_code_lines(translated_absolute_filename))
@@ -544,12 +558,13 @@ class PyDevdAPI(object):
                         idx = bisect.bisect_left(lines, line)
                         if idx > 0:
                             line = lines[idx - 1]
+            adjusted_line = line
 
             result = self._AddBreakpointResult(breakpoint_id, original_filename, line, original_line)
 
         py_db.api_received_breakpoints[(original_filename_normalized, breakpoint_id)] = (
             canonical_normalized_filename,
-            api_add_breakpoint_params,
+            api_add_breakpoint_params + (adjusted_line,),
         )
 
         if not translated_absolute_filename.startswith("<"):
