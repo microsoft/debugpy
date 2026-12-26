@@ -255,6 +255,140 @@ def test_hit_breakpoint_ids_same_location(pyfile, run, tracing_backend):
         session.request_continue()
 
 
+@pytest.mark.parametrize("condition", [None, "i >= 0"])
+@pytest.mark.parametrize(
+    "run,tracing_backend",
+    TRACING_BACKEND_RUNNERS,
+    indirect=["run", "tracing_backend"],
+)
+def test_step_onto_breakpoint_reports_breakpoint(
+    pyfile, run, tracing_backend, condition
+):
+    # Regression for https://github.com/microsoft/debugpy/issues/2144: stepping
+    # onto a line with a satisfied stopping breakpoint must report reason
+    # "breakpoint" with hitBreakpointIds, not reason "step".
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+        i = 0
+        for i in range(3):  # @loop
+            value = i  # @body
+        assert value == 2
+
+    lines = code_to_debug.lines
+    with debug.Session() as session:
+        with run(session, targets.Program(code_to_debug)):
+            bp = {"line": lines["loop"]}
+            if condition is not None:
+                bp["condition"] = condition
+            (breakpoint,) = session.request(
+                "setBreakpoints",
+                {"source": {"path": code_to_debug}, "breakpoints": [bp]},
+            )["breakpoints"]
+
+        stop = session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="loop")],
+        )
+        assert stop.body["hitBreakpointIds"] == [breakpoint["id"]]
+
+        session.request("next", {"threadId": stop.thread_id})
+        stop = session.wait_for_stop(
+            "step", expected_frames=[some.dap.frame(code_to_debug, line="body")]
+        )
+        assert not stop.body.get("hitBreakpointIds", [])
+
+        session.request("next", {"threadId": stop.thread_id})
+        stop = session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="loop")],
+        )
+        assert stop.body["hitBreakpointIds"] == [breakpoint["id"]]
+
+        # The completed step must be retired: continuing goes to the next
+        # breakpoint hit, not a step stop on the following line.
+        session.request_continue()
+        stop = session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="loop")],
+        )
+        assert stop.body["hitBreakpointIds"] == [breakpoint["id"]]
+
+        # The loop line is evaluated once more when the loop exits.
+        session.request_continue()
+        stop = session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="loop")],
+        )
+        assert stop.body["hitBreakpointIds"] == [breakpoint["id"]]
+        session.request_continue()
+        session.wait_for_exit()
+
+
+@pytest.mark.parametrize("kind", ["false_condition", "logpoint"])
+@pytest.mark.parametrize(
+    "run,tracing_backend",
+    TRACING_BACKEND_RUNNERS,
+    indirect=["run", "tracing_backend"],
+)
+def test_step_onto_non_stopping_breakpoint_reports_step(
+    pyfile, run, tracing_backend, kind
+):
+    # Companion to #2144: a false-condition breakpoint or a logpoint on the
+    # step target line does not turn the stop into a breakpoint stop.
+    @pyfile
+    def code_to_debug():
+        import debuggee
+
+        debuggee.setup()
+        for i in range(3):  # @loop
+            value = i  # @body
+        assert value == 2
+
+    lines = code_to_debug.lines
+    with debug.Session() as session:
+        session.config["redirectOutput"] = True
+        with run(session, targets.Program(code_to_debug)):
+            if kind == "logpoint":
+                body_bp = {"line": lines["body"], "logMessage": "body {i}"}
+            else:
+                body_bp = {"line": lines["body"], "condition": "i > 5"}
+            session.request(
+                "setBreakpoints",
+                {
+                    "source": {"path": code_to_debug},
+                    "breakpoints": [{"line": lines["loop"]}, body_bp],
+                },
+            )
+
+        for _ in range(3):
+            stop = session.wait_for_stop(
+                "breakpoint",
+                expected_frames=[some.dap.frame(code_to_debug, line="loop")],
+            )
+            session.request("next", {"threadId": stop.thread_id})
+            stop = session.wait_for_stop(
+                "step", expected_frames=[some.dap.frame(code_to_debug, line="body")]
+            )
+            assert not stop.body.get("hitBreakpointIds", [])
+            session.request_continue()
+        # The loop line is evaluated once more when the loop exits.
+        session.wait_for_stop(
+            "breakpoint",
+            expected_frames=[some.dap.frame(code_to_debug, line="loop")],
+        )
+        session.request_continue()
+        session.wait_for_exit()
+
+    if kind == "logpoint":
+        assert session.output("stdout") == some.str.matching(
+            r"body 0\r?\nbody 1\r?\nbody 2\r?\n"
+        )
+
+
+
 conditions = {
     ("condition", "i==5"): lambda i: i == 5,
     ("hitCondition", "5"): lambda i: i == 5,

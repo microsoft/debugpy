@@ -3350,7 +3350,7 @@ class Tracer:
                 if not hits or not thread.is_traced or self.adapter is not adapter:
                     return None
                 body["hitBreakpointIds"] = hits
-            if reason == "step" and expected_step is not None and self._step_manager.get_step(thread) is not expected_step:
+            if expected_step is not None and self._step_manager.get_step(thread) is not expected_step:
                 return None
             coordinator = self._stop_coordinator
             if expected_stop_token is not _ANY_STOP:
@@ -3362,7 +3362,10 @@ class Tracer:
                 ):
                     return None
             retired = []
-            if reason == "step":
+            # Retire a step that completed at this stop even when a satisfied
+            # breakpoint took precedence for the reported reason; otherwise
+            # the stale step would stop again on the next line after resume.
+            if reason == "step" or expected_step is not None:
                 retired.append(self._step_manager.complete_step(thread))
             completed_single_thread = thread in self._step_manager.completed_single_thread_steps
             self._step_manager.completed_single_thread_steps.discard(thread)
@@ -4222,7 +4225,12 @@ class Tracer:
                             [bp.__getstate__() for bp in stop_bps],
                         )
 
-                    if pending_stop_reason is None:
+                    # A satisfied stopping breakpoint takes precedence over a
+                    # step that completed on the same line, so the stop is
+                    # reported as a breakpoint hit (with hitBreakpointIds)
+                    # rather than a step. Pause and manual breakpoint()
+                    # stops keep their higher priority.
+                    if pending_stop_reason in (None, "step"):
                         pending_stop_reason = "breakpoint"
                         pending_stop_breakpoints = tuple(stop_bps)
                         pending_stop_frame = python_frame
