@@ -971,7 +971,12 @@ class SettraceEngine(TracingEngine):
                     pending_logpoint_messages,
                     pending_condition_errors,
                 )
-                if stop_bps and pending_stop_reason is None:
+                # A satisfied stopping breakpoint takes precedence over a
+                # step that completed on the same line, so the stop is
+                # reported as a breakpoint hit (with hitBreakpointIds)
+                # rather than a step. Pause and manual breakpoint()
+                # stops keep their higher priority.
+                if stop_bps and pending_stop_reason in (None, "step"):
                     pending_stop_reason = "breakpoint"
                     pending_stop_breakpoints = tuple(stop_bps)
                     pending_stop_frame = frame
