@@ -2661,6 +2661,11 @@ class PyDB(object):
                     self.__wait_for_threads_to_finish(timeout)
                 else:
                     pydev_log.debug("PyDB.dispose_and_kill_all_pydevd_threads (already disposed - no wait)")
+
+                # The thread that is disposing may not have gotten to this yet. Without it, a new
+                # settrace() would reuse this disposed instance and never connect.
+                if get_global_debugger() is self:
+                    set_global_debugger(None)
                 return
 
             pydev_log.debug("PyDB.dispose_and_kill_all_pydevd_threads (first call)")
