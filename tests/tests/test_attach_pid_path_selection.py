@@ -246,6 +246,27 @@ def test_native_failure_keeps_original_remote_context(orchestration):
     assert state.attachment.attempt.native_dispatches == 1
 
 
+def test_unclassified_remote_failure_omits_console_when_native_recovers(orchestration):
+    state = orchestration
+    error_message = (
+        "Failed to find the PyRuntime section in process 26276 on Windows platform"
+    )
+    state.failure = RuntimeError(error_message)
+    state.scenario = "scheduling-failure"
+
+    assert state.attachment.run()["backend"] == "native"
+    assert state.initialized == ["native"]
+    assert state.attachment.attempt.native_dispatches == 1
+
+    console_output = "\n".join(text for _, text in state.output)
+    assert "Unclassified remote-execution failure." not in console_output
+    assert error_message not in console_output
+
+    history = "\n".join(state.attachment.attempt.history)
+    assert "Unclassified remote-execution failure." in history
+    assert error_message in history
+
+
 @pytest.mark.parametrize("force_native", [False, True])
 def test_native_only_attach_requires_packaged_helpers(monkeypatch, force_native):
     monkeypatch.delenv(pid_attach.INHERITED_ACTION_ENV, raising=False)
