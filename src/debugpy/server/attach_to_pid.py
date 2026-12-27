@@ -396,11 +396,15 @@ class Attachment:
         token = self.setup["adapter_access_token"]
         return text.replace(token, "<redacted>") if token else text
 
-    def _report(self, text, category="console"):
+    def _record_history(self, text):
         text = (
             self._redact(text) if hasattr(self, "setup") else self.attempt.redact(text)
         )
         self.attempt.history.append(text)
+        return text
+
+    def _report(self, text, category="console"):
+        text = self._record_history(text)
         self._on_output(category, text + "\n")
 
     def _dispatch(self):
@@ -543,7 +547,17 @@ class Attachment:
                     if not result.get("ok"):
                         if self.attempt.backend == "remote_exec":
                             self.remote_failure = self._remote_error(result)
-                            self._report(self.remote_failure.format())
+                            if (
+                                state["admitted"] is None
+                                and self._native_available
+                                and self.remote_failure.facts.category == "unknown"
+                            ):
+                                text = self._record_history(
+                                    self.remote_failure.format()
+                                )
+                                log.info("{0}", text)
+                            else:
+                                self._report(self.remote_failure.format())
                             if state["admitted"] is None:
                                 if (
                                     sys.platform == "darwin"
